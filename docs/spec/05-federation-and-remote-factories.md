@@ -55,8 +55,13 @@ All peer credentials, pinned TLS fingerprints, and Ed25519 public keys are store
 | `/v1/federation/messages` | `POST` | `readonly` or `chat` | Exchange `faktri.msg/v1` inter-manager messages and `federated_chat_relay` threads between Factory Managers. |
 | `/v1/federation/bays/{id}/trigger` | `POST` | `trigger` | Start a run on a bay where `policy.allow_remote_trigger == true`. |
 | `/v1/federation/bays/{id}/config` | `PATCH` | `configure` | Push non-secret config overrides where `policy.allow_remote_config == true`. |
-| `/v1/federation/handoffs` | `POST` | `handoff` | Deliver a signed `faktri.handoff/v1` envelope to matching Dependent Bays. |
-| `/v1/federation/stream` | `GET` (WS) | `readonly` | Bidirectional stream for heartbeats, status updates, and log tailing. |
+| `/v1/federation/handoffs` | `POST` | `handoff` | Deliver a signed `faktri.handoff/v1` envelope (`release`, `deploy`, or `withdraw`, F7) to matching Dependent Bays. |
+| `/v1/federation/receipts` | `POST` | `receipt` | Return a signed `faktri.receipt/v1` pass/fail receipt back to the Provider Factory (F6). |
+| `/v1/federation/stream` | `GET` (WS) | `readonly` | Bidirectional stream for version handshake, heartbeats, status updates, and log tailing. |
+
+### Version Handshake (F16)
+
+Every federation REST request sends `X-Faktri-Protocol: faktri.fed/1` and every WebSocket session opens with `hello` / `hello_ack` negotiating common `protocol_versions`, `envelope_versions`, `receipt_versions`, and `capabilities`. Incompatible peers fail fast with HTTP `426 Upgrade Required` or WebSocket close code `4002` — see [10 — Operations, Platform & MCP](10-operations-platform-and-mcp.md#4-federation-version-handshake-f16).
 
 ---
 
@@ -70,7 +75,8 @@ A remote peer's effective permission is the **intersection** of:
 | --- | --- | --- |
 | `readonly` | Sync catalog, receive heartbeats, view runs, tail scrubbed logs, view ledger metadata | Granted at pairing |
 | `chat` | Relay user chat messages to/from the remote **External Factory Manager** (`federated_chat_relay`) | Granted at pairing |
-| `handoff` | Deliver signed `HandoffEnvelope` payloads to Dependent Bays declaring that remote Provider Bay in `deps:` | Dependency link must exist in `deps:` |
+| `handoff` | Deliver signed `HandoffEnvelope` payloads (`release`, `deploy`, `withdraw`) to Dependent Bays declaring that remote Provider Bay in `deps:` | Dependency link must exist in `deps:` |
+| `receipt` | Return signed `faktri.receipt/v1` outcome receipts for handoffs sent to this peer (F6) | Matching outbound handoff must exist |
 | `trigger` | Trigger manual/remote runs on a remote Bay | `policy.allow_remote_trigger: true` |
 | `configure` | Apply non-secret config overrides (e.g., toggle triggers, adjust `debounce`, override harness `model`, update non-secret `env`) | `policy.allow_remote_config: true` |
 
@@ -91,6 +97,7 @@ Connected Remote Factories send periodic heartbeats (default every `15s`) over W
   "active_runs": 1,
   "queued_handoffs": 0,
   "bays_count": 4,
+  "paused_scopes": ["link:build-box/design-tokens->web-app"],
   "catalog_hash": "a3f19e..."
 }
 ```
@@ -100,6 +107,11 @@ Connected Remote Factories send periodic heartbeats (default every `15s`) over W
 - **Offline:** No heartbeat for `> 120s`; Host Factory displays last-seen timestamp and switches outbound deliveries to store-and-forward mode.
 
 Whenever `catalog_hash` changes (a Bay manifest was edited or added on the Remote Factory), the Host Factory automatically re-fetches `/v1/federation/catalog` and re-runs cross-factory graph & contract checks.
+
+**Security & pause invariants across factories:**
+- **Data only (S2):** Remote handoff payloads and trigger bodies are delivered exclusively as structured JSON data (`.faktri/run-context/inputs.json`), never interpolated into shell commands or prompts.
+- **No remote privilege escalation (S5):** Remote config overlays (`PATCH /v1/federation/bays/{id}/config`) are strictly clamped by the target Factory's `[security.ceilings]` and cannot relax `deps[].mode`, `manager.autonomy`, `sandbox`, or `protected_paths`.
+- **Pause handling (F5):** When a remote `factory`, `bay`, or `dep` link is paused, incoming handoffs are acknowledged (`200 OK`) and stored durably as `paused_queued` until an `operator` or `admin` resumes that scope.
 
 ---
 

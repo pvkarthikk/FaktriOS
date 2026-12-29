@@ -46,10 +46,16 @@ When a Dependent Bay receives a `HandoffEnvelope`:
 2. **Verify signature (remote):** If received from a remote Factory, verify `signature` against the sender's pinned Ed25519 public key and confirm `payload_sha256` matches JCS-canonicalized `payload`.
 3. **Deduplicate:** Check `(target_bay_id, idempotency_key)`. Duplicate deliveries return `200 OK` (ACK) without triggering duplicate runs.
 4. **Validate consumer contract:** If `deps[].input_schema` is specified, validate `envelope.payload` against it. On mismatch, record delivery state as `schema_mismatch`, emit `on_failure` notification, and **block** auto-execution.
-5. **Map inputs:** Evaluate each key/expression pair in `deps[].map` against the envelope (e.g., `$.payload.api_version`, `$.source.release_tag`). If `map` is omitted, `envelope.payload` is passed through directly as `inputs`.
-6. **Apply reaction mode:**
+5. **Evaluate condition (`deps[].when`, F4):** If `when` is defined and evaluates to `false`, persist the delivery as `filtered_out` (no run, no approval noise) and still update `latest_handoffs` only if desired by policy.
+6. **Check pause state (F5):** If the `factory`, target `bay`, or specific `(target_bay_id, source_ref)` link is paused in `pause_states`, record delivery as `paused_queued`. Queued deliveries drain in order when resumed.
+7. **Map & hydrate multi-upstream inputs (F3, S2):**
+   - Update `latest_handoffs` for `(target_bay_id, dep_alias)` with the validated envelope.
+   - Evaluate `deps[].map` expressions and write `.faktri/run-context/inputs.json` containing the triggering dependency (`fresh: true`) plus sibling dependencies hydrated from `latest_handoffs` (`present`, `fresh: false`, `payload`, `mapped`).
+   - External values are written **strictly as JSON data**, never interpolated into `command` or `prompt` (S2).
+8. **Apply `deps_sync` & reaction mode:**
+   - If `deps_sync.strategy == "all"`, transition delivery to `waiting_sync` until every alias in `wait_for` has a fresh handoff within `window`.
    - `notify`: Record & send alerts to `notify_channels`.
-   - `approve`: Enqueue approval record, send alerts to `notify_channels`, pause until approved/rejected.
+   - `approve`: Enqueue approval record, send alerts to `notify_channels`, pause until an authenticated `approver`/`admin` decides.
    - `auto`: Apply `debounce` timer and `concurrency` rule (`queue`, `cancel-previous`, `drop`), then enqueue Run.
 
 ---
@@ -64,10 +70,10 @@ See [examples/handoff-sample.json](../../examples/handoff-sample.json) for a com
 | `handoff_id` | Yes | Unique ULID for traceability and replay. |
 | `idempotency_key` | Yes | `<factory_id>:<bay_id>:<run_id>:<event>` preventing duplicate side effects. |
 | `event` | Yes | `"release"` or `"deploy"`. |
-| `source` | Yes | `factory_id`, `bay_id`, `run_id`, `emitted_at`, optional `git_commit`, `git_ref`, `release_tag`. |
+| `source` | Yes | `factory_id`, `bay_id`, `run_id`, `emitted_at`, optional `git_commit`, `git_ref`, `release_tag`, and `landing` (`branch`, `pr_url`, `merge_commit`, F1). |
 | `contract` | Yes | `schema_id`, `schema_version` (semver), `payload_sha256`. |
 | `payload` | Yes | Validated JSON object emitted by the Provider Bay. |
-| `provenance` | No | `trigger_type`, per-stage summary (`id`, `role`, `harness`, `model`, `status`, `duration_ms`), `approver`. |
+| `provenance` | No | `trigger_type`, per-stage summary (`id`, `role`, `harness`, `model`, `status`, `rounds`, `duration_ms`, F2), and structured authenticated `approver` (`principal_id`, `display_name`, `role`, `auth_method`, `approved_at`, S1). |
 | `signature` | No | Detached Ed25519 signature (`algorithm`, `key_id`, `value`) required for cross-factory handoffs. |
 
 ---
@@ -100,7 +106,7 @@ To minimize boilerplate, Bays can reference built-in Draft 2020-12 presets by UR
 
 ---
 
-## 7. Durable SQLite Handoff Ledger & Replay
+## 7. Durable SQLite Handoff Ledger, Hydration & Pause Tables
 
 Every Factory persists handoffs locally in SQLite (WAL mode):
 
@@ -127,7 +133,7 @@ CREATE TABLE handoff_deliveries (
   target_factory_id TEXT NOT NULL,
   target_bay_id     TEXT NOT NULL,
   mode              TEXT NOT NULL CHECK (mode IN ('notify', 'approve', 'auto')),
-  status            TEXT NOT NULL, -- queued, retrying, delivered, awaiting_approval, triggered, schema_mismatch, dead_letter, dismissed
+  status            TEXT NOT NULL, -- queued, retrying, delivered, filtered_out, paused_queued, waiting_sync, awaiting_approval, triggered, schema_mismatch, dead_letter, dismissed
   attempt_count     INTEGER NOT NULL DEFAULT 0,
   next_attempt_at   TEXT,
   last_error        TEXT,
@@ -135,10 +141,89 @@ CREATE TABLE handoff_deliveries (
   updated_at        TEXT NOT NULL,
   UNIQUE (handoff_id, target_factory_id, target_bay_id)
 );
+
+-- Multi-upstream hydration cache (F3)
+CREATE TABLE latest_handoffs (
+  target_bay_id     TEXT NOT NULL,
+  dep_alias         TEXT NOT NULL,
+  handoff_id        TEXT NOT NULL REFERENCES handoffs(handoff_id),
+  mapped_json       TEXT NOT NULL,
+  updated_at        TEXT NOT NULL,
+  PRIMARY KEY (target_bay_id, dep_alias)
+);
+
+-- Pause scopes for factory, bay, or single dep link (F5)
+CREATE TABLE pause_states (
+  scope_kind        TEXT NOT NULL CHECK (scope_kind IN ('factory', 'bay', 'link')),
+  scope_id          TEXT NOT NULL, -- '*' for factory, '<bay-id>' for bay, '<source_ref>-><bay-id>' for link
+  paused_by         TEXT NOT NULL, -- authenticated principal_id (S1)
+  reason            TEXT,
+  paused_at         TEXT NOT NULL,
+  PRIMARY KEY (scope_kind, scope_id)
+);
 ```
 
 ### Replay Semantics
 `faktri replay <handoff-id> [--bay <bay-id>]`:
 - Re-dispatches the **exact immutable `envelope_json`** (never re-runs the Provider Bay).
 - Generates a new `delivery_id` / run attempt reference linked to the original `handoff_id` so provenance shows the run is a replay.
-- Re-validates against the Dependent Bay's **current** `input_schema` and `map` before running.
+- Re-validates against the Dependent Bay's **current** `input_schema`, `when`, and `map` before running.
+
+---
+
+## 8. Result Receipts (`faktri.receipt/v1`, F6)
+
+Dependent Bays report terminal outcomes back to the Provider Bay so teams can see `"2 of 3 dependents green"` directly on every release. Schema: [schemas/handoff-receipt.v1.schema.json](../../schemas/handoff-receipt.v1.schema.json); example: [examples/receipt-sample.json](../../examples/receipt-sample.json).
+
+- **Outcomes:** `succeeded`, `failed`, `rejected`, `schema_mismatch`, `filtered_out`, `rolled_back`.
+- **Signature:** Signed with the responder Factory's Ed25519 key when crossing factories (`POST /v1/federation/receipts`).
+- **SQLite table:**
+
+```sql
+CREATE TABLE handoff_receipts (
+  receipt_id         TEXT PRIMARY KEY,
+  handoff_id         TEXT NOT NULL REFERENCES handoffs(handoff_id),
+  delivery_id        TEXT NOT NULL,
+  responder_factory  TEXT NOT NULL,
+  responder_bay      TEXT NOT NULL,
+  responder_run_id   TEXT,
+  outcome            TEXT NOT NULL,
+  summary            TEXT,
+  pr_url             TEXT,
+  error_code         TEXT,
+  receipt_json       TEXT NOT NULL,
+  completed_at       TEXT NOT NULL,
+  UNIQUE (handoff_id, responder_factory, responder_bay)
+);
+```
+
+---
+
+## 9. Release Withdrawal (`withdraw` Event, F7)
+
+`faktri withdraw <bay-id> <handoff-id> [--reason <text>]` emits a signed `faktri.handoff/v1` envelope with:
+- `event: "withdraw"`
+- `supersedes_handoff_id: "<original-handoff-id>"`
+- Built-in preset `faktri://presets/withdraw/v1` (required: `reason`, `superseded_release_tag`; optional: `recommended_rollback_tag`, `severity`).
+
+When a Dependent Bay subscribing to `on: [..., withdraw]` receives a withdrawal:
+1. Any unstarted `awaiting_approval`, `waiting_sync`, or `paused_queued` deliveries referencing `supersedes_handoff_id` are canceled immediately.
+2. If the original release already ran, the Bay executes any matching `role: rollback` stage (`when: "trigger.event == 'withdraw'"`) and returns a receipt with `outcome: "rolled_back"`.
+
+---
+
+## 10. Cascade Preview (`faktri plan`, F8)
+
+`faktri plan <bay-id> [--event release|deploy|withdraw] [--payload <file>] [--json]` performs a **read-only** simulation across the multi-factory DAG:
+- Lists every transitive Dependent Bay (local and synced remote) that would be affected.
+- Evaluates `when` filters against the sample/current schema payload (`filtered_out` vs. `will_trigger`).
+- Shows each link's reaction mode (`notify`, `approve`, `auto`), `deps_sync` barrier status, active `pause_states`, contract compatibility warnings, and **every human approval gate required**.
+
+---
+
+## 11. Simulated Handoffs (`faktri simulate-handoff`, F9)
+
+`faktri simulate-handoff <bay-id> --from <dep-alias> --payload <file.json> [--dry-run]` tests a Dependent Bay end-to-end without waiting for a real upstream release:
+- Validates `<file.json>` against `deps[].input_schema`, evaluates `deps[].when` and `deps[].map`, and writes `.faktri/run-context/inputs.json`.
+- Marks the Run `simulated: true` in SQLite.
+- **Safety guarantee:** Simulated runs **never** emit real outbound handoffs, **never** send `Result Receipt`s to upstream Providers, **never** open/merge real PRs (`land` stops at dry-run diff), and are excluded from production `run_metrics` / daily failure rates.

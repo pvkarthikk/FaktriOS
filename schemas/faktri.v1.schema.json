@@ -41,6 +41,9 @@
         "$ref": "#/$defs/dependency"
       }
     },
+    "deps_sync": {
+      "$ref": "#/$defs/depsSync"
+    },
     "inputs": {
       "description": "JSON Schema (inline object or relative $ref) validating input payloads for manual or channel-triggered runs.",
       "oneOf": [
@@ -60,6 +63,16 @@
       "items": {
         "$ref": "#/$defs/stage"
       }
+    },
+    "environments": {
+      "type": "array",
+      "description": "Deployment environments and staging-to-production promotion gates (F12).",
+      "items": {
+        "$ref": "#/$defs/environment"
+      }
+    },
+    "budget": {
+      "$ref": "#/$defs/budget"
     },
     "notifications": {
       "$ref": "#/$defs/notifications"
@@ -119,6 +132,15 @@
               "type": "string",
               "default": "main",
               "description": "Default branch used when triggering runs without an explicit ref."
+            },
+            "root": {
+              "type": "string",
+              "default": ".",
+              "description": "Forward-slash relative root directory for this bay inside a monorepo (F11)."
+            },
+            "manifest_path": {
+              "type": "string",
+              "description": "Forward-slash relative path to this bay's `faktri.yml` inside a monorepo (F11)."
             }
           }
         },
@@ -143,8 +165,112 @@
             "workdir": {
               "type": "string",
               "description": "Relative working directory inside the workspace."
+            },
+            "sandbox": {
+              "$ref": "#/$defs/sandbox"
             }
           }
+        },
+        "landing": {
+          "$ref": "#/$defs/landing"
+        }
+      }
+    },
+    "sandbox": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "OS/container isolation policy applied when executing stages (mandatory `container` or `os-sandbox` for agentic builds unless overridden by admin ceiling).",
+      "properties": {
+        "isolation": {
+          "type": "string",
+          "enum": ["container", "os-sandbox", "none"],
+          "default": "container",
+          "description": "Runtime isolation boundary keeping keys, host filesystem, and sibling bays unreachable."
+        },
+        "network": {
+          "type": "string",
+          "enum": ["none", "allowlist", "full"],
+          "default": "allowlist",
+          "description": "Outbound network policy inside the sandbox."
+        },
+        "allowed_hosts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "description": "Permitted egress hostnames when `network` is `allowlist`."
+        },
+        "read_only_paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "description": "Workspace-relative paths mounted read-only inside the sandbox."
+        }
+      }
+    },
+    "landing": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Source control landing policy converting verified build edits into branches, commits, pull requests, and merges.",
+      "properties": {
+        "strategy": {
+          "type": "string",
+          "enum": ["pr-only", "pr-auto-merge", "direct-push"],
+          "default": "pr-only",
+          "description": "How verified changes land back onto the target branch."
+        },
+        "branch_prefix": {
+          "type": "string",
+          "minLength": 1,
+          "default": "faktri/",
+          "description": "Prefix for deterministic branch names created per run."
+        },
+        "merge_method": {
+          "type": "string",
+          "enum": ["squash", "merge", "rebase"],
+          "default": "squash"
+        },
+        "draft_pr": {
+          "type": "boolean",
+          "default": false
+        },
+        "commit_signoff": {
+          "type": "boolean",
+          "default": true
+        },
+        "delete_branch_on_merge": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "depsSync": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Multi-upstream synchronization policy controlling how multiple dependencies hydrate and trigger this bay.",
+      "properties": {
+        "strategy": {
+          "type": "string",
+          "enum": ["any", "all"],
+          "default": "any",
+          "description": "`any` runs when any dependency fires (hydrating others from their latest known handoff); `all` waits until every alias in `wait_for` has a fresh handoff."
+        },
+        "wait_for": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/slug"
+          },
+          "uniqueItems": true,
+          "description": "Dependency aliases that must deliver fresh handoffs before triggering in `all` mode."
+        },
+        "window": {
+          "$ref": "#/$defs/duration",
+          "description": "Optional maximum wait window for an `all` barrier before expiring pending arrivals."
         }
       }
     },
@@ -218,6 +344,18 @@
           "type": "string",
           "description": "Branch glob filter for git triggers."
         },
+        "paths": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true,
+          "description": "Forward-slash glob patterns matching changed files for monorepo git triggers (F11)."
+        },
+        "paths_ignore": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true,
+          "description": "Forward-slash glob patterns excluded from triggering runs (F11)."
+        },
         "schedule": {
           "type": "string",
           "description": "Cron expression (used by `cron` trigger)."
@@ -254,7 +392,7 @@
           "uniqueItems": true,
           "items": {
             "type": "string",
-            "enum": ["release", "deploy"]
+            "enum": ["release", "deploy", "withdraw"]
           },
           "description": "Upstream lifecycle events that notify this dependent bay."
         },
@@ -294,6 +432,16 @@
           "enum": ["queue", "cancel-previous", "drop"],
           "default": "queue",
           "description": "Behavior when a new upstream event arrives while a previous run triggered by this dependency is active."
+        },
+        "when": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Safe non-executable predicate evaluated against the incoming HandoffEnvelope (e.g. `$.payload.environment == 'production'`). Non-matching deliveries are recorded as `filtered_out`."
+        },
+        "required": {
+          "type": "boolean",
+          "default": false,
+          "description": "When `true` in `deps_sync.strategy: any` mode, at least one historical handoff from this dependency must exist before runs can start."
         }
       }
     },
@@ -323,29 +471,168 @@
     "outputs": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Typed output contracts emitted when this bay completes a release or deploy lifecycle event.",
+      "description": "Typed output contracts emitted when this bay completes a release, deploy, or withdraw lifecycle event.",
       "properties": {
         "release": {
           "$ref": "#/$defs/outputContract"
         },
         "deploy": {
           "$ref": "#/$defs/outputContract"
+        },
+        "withdraw": {
+          "$ref": "#/$defs/outputContract"
+        }
+      }
+    },
+    "environment": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "description": "Deployment environment and staging-to-production promotion gate configuration (F12).",
+      "properties": {
+        "name": {
+          "$ref": "#/$defs/slug"
+        },
+        "promotes_from": {
+          "$ref": "#/$defs/slug",
+          "description": "Prior environment slug that must have a passing deploy before promotion."
+        },
+        "require_approval": {
+          "type": "boolean",
+          "default": false,
+          "description": "Pause promotion until authenticated approvers sign off."
+        },
+        "required_approvers": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1
+        },
+        "approver_roles": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "enum": ["approver", "admin"]
+          },
+          "uniqueItems": true
+        },
+        "secrets": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true,
+          "description": "Environment-scoped local secret names injected only into stages targeting this environment."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Non-secret environment variables applied to stages targeting this environment."
+        },
+        "when": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional safe condition predicate gating promotion into this environment."
         }
       }
     },
     "budget": {
       "type": "object",
       "additionalProperties": false,
+      "description": "Per-run and per-day token/cost guardrails (F13).",
       "properties": {
         "max_tokens": {
           "type": "integer",
           "minimum": 1,
-          "description": "Maximum token budget permitted for an agentic stage."
+          "description": "Maximum token budget permitted per run/stage."
         },
         "max_usd": {
           "type": "number",
           "exclusiveMinimum": 0,
-          "description": "Maximum monetary spend (USD) permitted for an agentic stage."
+          "description": "Maximum monetary spend (USD) permitted per run/stage."
+        },
+        "max_daily_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum cumulative token spend per UTC day for this bay (F13)."
+        },
+        "max_daily_usd": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Maximum cumulative USD spend per UTC day for this bay (F13)."
+        },
+        "on_exceed": {
+          "type": "string",
+          "enum": ["cancel", "pause-bay", "notify"],
+          "default": "cancel",
+          "description": "Action taken when a budget threshold is crossed (F13)."
+        }
+      }
+    },
+    "stageProduces": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Structured values and file artifacts produced by this stage for downstream stages in the same run (F10).",
+      "properties": {
+        "values_file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Relative JSON file path written by the stage for downstream consumption."
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "path"],
+            "properties": {
+              "name": { "$ref": "#/$defs/slug" },
+              "path": { "type": "string", "minLength": 1 },
+              "required": { "type": "boolean", "default": true }
+            }
+          }
+        }
+      }
+    },
+    "stageConsume": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from_stage"],
+      "description": "Reference to structured values or an artifact produced by an upstream stage in the same run (F10).",
+      "properties": {
+        "from_stage": { "$ref": "#/$defs/slug" },
+        "artifact": { "$ref": "#/$defs/slug" },
+        "mount_as": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Relative read-only path inside `.faktri/run-context/` where the artifact is mounted."
+        }
+      }
+    },
+    "repair": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target_stage", "max_rounds"],
+      "description": "Bounded verify-to-build repair loop sending deterministic failure diagnostics back to a prior build stage.",
+      "properties": {
+        "target_stage": {
+          "$ref": "#/$defs/slug",
+          "description": "Prior `role: build` stage ID invoked to fix verification failures."
+        },
+        "max_rounds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 10,
+          "description": "Maximum repair rounds before failing the run."
+        },
+        "include_logs": {
+          "type": "boolean",
+          "default": true,
+          "description": "Include scrubbed failure logs in read-only `.faktri/run-context/repair-feedback.json`."
+        },
+        "max_log_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 262144,
+          "default": 32768,
+          "description": "Maximum bytes of failure logs captured per repair round."
         }
       }
     },
@@ -363,13 +650,17 @@
         },
         "role": {
           "type": "string",
-          "enum": ["build", "verify", "gate", "release", "deploy"],
-          "description": "Stage responsibility class. `build` stages may be agentic; `verify` stages must be deterministic or human-gated."
+          "enum": ["build", "verify", "gate", "land", "release", "deploy", "rollback"],
+          "description": "Stage responsibility class. `build` stages may be agentic; `verify` stages must be deterministic, loaded from the trusted base branch, and cannot set `allow_failure: true`."
+        },
+        "environment": {
+          "$ref": "#/$defs/slug",
+          "description": "Optional target environment slug from top-level `environments` (F12)."
         },
         "harness": {
           "type": "string",
           "minLength": 1,
-          "description": "Name of a configured harness in `harnesses`, or a built-in harness identifier such as `shell`, `docker`, or `human-gate`."
+          "description": "Name of a configured harness in `harnesses`, or a built-in harness identifier such as `shell`, `docker`, `git-land`, or `human-gate`."
         },
         "needs": {
           "type": "array",
@@ -379,13 +670,25 @@
           "uniqueItems": true,
           "description": "Stage IDs within this bay that must succeed before this stage runs."
         },
+        "when": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Safe non-executable condition predicate evaluated against trigger, run, and hydrated `deps` state. Non-matching stages are skipped."
+        },
         "command": {
           "type": "string",
-          "description": "Shell command executed by deterministic harnesses."
+          "description": "Static trusted shell command for deterministic harnesses. Untrusted `${inputs.*}`, `${deps.*}`, and `${trigger.*}` interpolations are FORBIDDEN — read data from `$FAKTRI_INPUT_FILE` or use `argv`."
+        },
+        "argv": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Shell-free executable and argument vector (`execve`) avoiding shell parsing and injection risks."
         },
         "prompt": {
           "type": "string",
-          "description": "Instruction prompt passed to agentic harnesses (supports `${inputs.*}` and `${deps.<alias>.*}` interpolation)."
+          "description": "Static trusted instruction prompt for agentic harnesses. Untrusted `${inputs.*}`, `${deps.*}`, and `${trigger.*}` interpolations are FORBIDDEN — external data is supplied separately as read-only structured data (`.faktri/run-context/inputs.json`)."
         },
         "args": {
           "type": "array",
@@ -418,8 +721,20 @@
           "minimum": 0,
           "default": 0
         },
+        "repair": {
+          "$ref": "#/$defs/repair"
+        },
         "budget": {
           "$ref": "#/$defs/budget"
+        },
+        "produces": {
+          "$ref": "#/$defs/stageProduces"
+        },
+        "consumes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/stageConsume"
+          }
         },
         "outputs_file": {
           "type": "string",
@@ -429,18 +744,37 @@
           "type": "boolean",
           "default": false
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "role": { "const": "verify" }
+            },
+            "required": ["role"]
+          },
+          "then": {
+            "properties": {
+              "allow_failure": { "const": false }
+            }
+          }
+        }
+      ]
     },
     "notifications": {
       "type": "object",
       "additionalProperties": false,
-      "description": "Outbound human notification routing for bay lifecycle events.",
+      "description": "Outbound human notification routing, approval reminders, escalations, and daily digests (F7, F14).",
       "properties": {
         "on_release": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
         },
         "on_deploy": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "on_withdraw": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
         },
@@ -451,6 +785,30 @@
         "on_approval_needed": {
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
+        },
+        "reminders": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Reminder and escalation schedule for waiting approvals (F14).",
+          "properties": {
+            "after": { "$ref": "#/$defs/duration" },
+            "repeat": { "$ref": "#/$defs/duration" },
+            "escalate_after": { "$ref": "#/$defs/duration" },
+            "escalate_to": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          }
+        },
+        "daily_digest": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional per-bay daily digest summary settings (F14).",
+          "properties": {
+            "enabled": { "type": "boolean", "default": true },
+            "schedule": { "type": "string", "minLength": 1 },
+            "channel": { "type": "string", "minLength": 1 }
+          }
         }
       }
     },
@@ -479,6 +837,15 @@
           "type": "boolean",
           "default": true,
           "description": "Scrub known secret values from logs, handoff payloads, and remote status reports."
+        },
+        "protected_paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "description": "Workspace paths/globs snapshotted from the trusted base branch and immutable to `role: build` stages (`faktri.yml` and `.faktri/**` are always implicitly protected)."
         }
       }
     },

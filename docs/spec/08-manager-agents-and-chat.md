@@ -108,7 +108,12 @@ If omitted, the Bay inherits a default Bay Manager backed by the Factory's defau
 | `supervised` *(default)* | All `assist` actions plus non-destructive diagnostics and dry-runs | Mutating `faktri.yml`/overrides, starting `release`/`deploy`, changing handoff links, approving gates |
 | `autonomous` | Executes permitted bay operations, retries, and non-breaking config adjustments within local `policy` | Any action touching `role: gate`, breaking contract changes, or disabled `policy.allow_remote_*` flags |
 
-> **Non-bypassable invariant:** Regardless of autonomy level, **neither** the Factory Manager **nor** any Bay Manager can skip deterministic `verify` stages, forge human `role: gate` approvals, bypass `policy.allow_remote_trigger` / `policy.allow_remote_config` consent, or leak secret values across handoffs or chat transcripts.
+> **Non-bypassable security invariants (see [09 — Security & Governance](09-security-and-governance.md)):**
+> - **Principal binding (S1):** Every mutating chat action or approval card executes strictly under the logged-in user's RBAC role (`viewer`, `operator`, `approver`, `admin`).
+> - **Least-privilege tools (S3):** Bay Managers receive **zero shell/filesystem tools** and a capability token scoped solely to their single `bay_id`'s FaktriOS API. Factory Managers receive zero direct stage/worktree tools.
+> - **Factory ceilings & escalation (S5):** Effective manager autonomy is `min(bay.manager.autonomy, [security.ceilings].max_manager_autonomy)`. Raising autonomy, relaxing `deps[].mode`, or removing a `gate`/`verify` stage enters `pending_admin_approval` until an `admin` approves.
+> - **Pause/resume control (F5):** Operators and admins may ask the Factory Manager (or Bay Manager for its own bay) to pause or resume a factory, bay, or dependency link while incoming handoffs queue safely as `paused_queued`.
+> - Regardless of autonomy level, **neither** manager can skip deterministic `verify` stages, forge human `role: gate` approvals, bypass `policy.allow_remote_*` consent, or leak secret values across handoffs or chat transcripts.
 
 ---
 
@@ -245,3 +250,12 @@ CREATE TABLE manager_messages (
 | `/api/v1/chats/{manager_id}/messages` | `GET` / `POST` | Fetch message history or send a new user message (or action-card confirmation). |
 | `/api/v1/chats/{manager_id}/stream` | `GET` (WS) | Stream manager replies, action cards, and status updates in real time. |
 | `/api/v1/managers/transcripts` | `GET` | Query audited inter-manager messages (`?correlation_id=`, `?bay_id=`, `?factory_id=`). |
+
+---
+
+## 5. Manager Operational Capabilities (F6, F7, F8, F14)
+
+- **Receipt Rollup Summaries (F6):** Bay Managers report live `"X of Y dependents green"` receipt status for every release/deploy; Factory Managers summarize cross-bay rollups directly in chat.
+- **Withdrawal Coordination (F7):** Operators can ask the Factory Manager (or owning Bay Manager) to draft a `withdraw` envelope pulling a faulty release — showing every downstream bay that will cancel queued deliveries or run `role: rollback`.
+- **Cascade Preview in Chat (F8):** Asking *"what happens if `payments-api` releases v2.5.0?"* runs read-only `faktri plan` and renders an inline Cascade Preview card listing triggered bays, `when` skips, pauses, and required approvals.
+- **Daily Digest (F14):** The Factory Manager posts a scheduled daily digest (configured via `[digest]` in `config.toml` and `notifications.daily_digest`) covering releases, receipt rollups, waiting approvals/escalations, paused queues, spend vs. daily budget, and failure trends.

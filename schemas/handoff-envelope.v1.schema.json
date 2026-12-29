@@ -31,8 +31,13 @@
     },
     "event": {
       "type": "string",
-      "enum": ["release", "deploy"],
+      "enum": ["release", "deploy", "withdraw"],
       "description": "Bay lifecycle event that produced this handoff."
+    },
+    "supersedes_handoff_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "For `withdraw` events, the `handoff_id` of the original release/deploy handoff being pulled."
     },
     "source": {
       "type": "object",
@@ -73,6 +78,28 @@
           "type": "string",
           "minLength": 1,
           "description": "Release tag (e.g. `v2.4.0`) if applicable."
+        },
+        "landing": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Source control landing metadata produced by a `role: land` stage.",
+          "properties": {
+            "branch": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Deterministic branch name created for the landed change."
+            },
+            "pr_url": {
+              "type": "string",
+              "format": "uri",
+              "description": "Pull request URL opened for review or auto-merge."
+            },
+            "merge_commit": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{7,64}$",
+              "description": "Resulting commit SHA after PR merge or direct push."
+            }
+          }
         }
       }
     },
@@ -121,7 +148,7 @@
               "id": { "type": "string", "minLength": 1 },
               "role": {
                 "type": "string",
-                "enum": ["build", "verify", "gate", "release", "deploy"]
+                "enum": ["build", "verify", "gate", "land", "release", "deploy", "rollback"]
               },
               "harness": { "type": "string", "minLength": 1 },
               "model": { "type": "string" },
@@ -129,13 +156,47 @@
                 "type": "string",
                 "enum": ["succeeded", "failed", "skipped"]
               },
+              "rounds": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 1,
+                "description": "Total execution rounds including any verify-to-build repair loops."
+              },
               "duration_ms": { "type": "integer", "minimum": 0 }
             }
           }
         },
         "approver": {
-          "type": "string",
-          "description": "Identity of the human or policy actor who approved the release/gate stage."
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["principal_id", "role", "auth_method", "approved_at"],
+          "description": "Authenticated human principal who approved the release/gate stage (never free text).",
+          "properties": {
+            "principal_id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Verified immutable principal identifier from the Factory identity store."
+            },
+            "display_name": {
+              "type": "string",
+              "description": "Human-readable name cached at approval time."
+            },
+            "role": {
+              "type": "string",
+              "enum": ["approver", "admin"],
+              "description": "RBAC role held by the principal when granting approval."
+            },
+            "auth_method": {
+              "type": "string",
+              "enum": ["cli-session", "web-session", "oidc", "chat-verified", "mcp-session"],
+              "description": "Authentication mechanism verified by the Factory daemon."
+            },
+            "approved_at": {
+              "type": "string",
+              "format": "date-time",
+              "description": "RFC 3339 UTC timestamp when approval was recorded."
+            }
+          }
         }
       }
     },

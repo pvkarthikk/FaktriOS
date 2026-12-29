@@ -1,0 +1,20 @@
+{
+  "receipt_version": "faktri.receipt/v1",
+  "receipt_id": "01JGF9R2W8K4P1M6Q9N3T7V5Y2",
+  "handoff_id": "01JGF9A8M3K2Q7W9X5Z1B4C6D8",
+  "delivery_id": "01JGF9B1D5C7E9G2H4J6K8M0N2",
+  "responder": {
+    "factory_id": "laptop-main",
+    "bay_id": "web-app",
+    "run_id": "run-20261229-0058",
+    "completed_at": "2026-12-29T08:59:41Z"
+  },
+  "outcome": "succeeded",
+  "summary": "Updated @acme/payments-sdk to 2.4.0, passed typecheck/build, and opened preview PR.",
+  "pr_url": "https://github.com/acme/web-app/pull/842",
+  "signature": {
+    "algorithm": "ed25519",
+    "key_id": "ed25519:laptop-main:2026-01",
+    "value": "c2FtcGxlLXJlY2VpcHQtc2lnbmF0dXJlLWZvci1kb2NzLW9ubHk"
+  }
+}

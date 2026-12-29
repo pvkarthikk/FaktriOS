@@ -56,12 +56,16 @@ flowchart LR
 | **Factory Manager** | Single manager agent per Factory. Configures Bays and cross-bay handoffs; talks **only** to users, local Bay Managers, and external Factory Managers (never bypasses Bay Managers to run stages directly). | Configured in `~/.faktri/config.toml`; messages stored in SQLite. |
 | **Bay** | A single repo/project directory containing `faktri.yml`. Owns its `manager`, `harnesses`, `triggers`, `deps`, `inputs`, `outputs`, `flow`, `notifications`, and `policy`. | Registered in a Factory; version-controlled in Git. |
 | **Bay Manager** | Dedicated owner agent per Bay. Owns its Bay, knows live status/inputs/outputs/handoff triggers, and talks directly to users and its Factory Manager (never directly to external Factory Managers). | Configured via `manager:` in `faktri.yml` (or inherited default). |
+| **Principal** | Authenticated human identity (`viewer`, `operator`, `approver`, `admin`) or mapped external chat user. Bound to every mutation and approval (S1). | Stored in SQLite `principals` & `sessions`. |
+| **PauseState** | Operator/admin pause scope targeting a `factory`, a `bay`, or a single `dep` link while incoming handoffs queue safely (F5). | Stored in SQLite `pause_states`. |
+| **Environment** | Named deployment target (e.g., `staging`, `production`) defining promotion order, approver gates, and scoped secrets (F12). | Defined in `faktri.yml`. |
 | **Flow** | A directed acyclic graph (DAG) of **Stages** executed during a Run. | Defined in `faktri.yml`. |
-| **Stage** | One unit of work with a `role` (`build`, `verify`, `gate`, `release`, `deploy`) executed by a **Harness**. | Defined in `faktri.yml`; recorded per Run. |
-| **Harness** | Execution adapter translating a Stage invocation into a deterministic command, container run, agent session, or human gate pause. | Built-in or external JSON-RPC plugin. |
+| **Stage** | One unit of work with a `role` (`build`, `verify`, `gate`, `land`, `release`, `deploy`, `rollback`) executed by a **Harness**. | Defined in `faktri.yml`; recorded per Run. |
+| **Harness** | Execution adapter translating a Stage invocation into a deterministic command, container run, agent session, git landing step, or human gate pause. | Built-in or external JSON-RPC plugin. |
 | **Trigger / Channel** | Inbound event source (`cli`, `git`, `webhook`, `cron`, `slack`, `discord`, `telegram`, or `bay-handoff`) and outbound notification sink. | Configured per Bay; routed by Factory daemon. |
-| **Handoff** | Typed JSON payload wrapped in a `faktri.handoff/v1` envelope emitted on `release` or `deploy`. | Immutable row in SQLite ledger with SHA-256 digest and optional Ed25519 signature. |
-| **Run** | One concrete execution of a Bay's Flow, bound to a trigger source, validated input payload, workspace snapshot, and stage results. | State-tracked in SQLite ledger with streamed logs. |
+| **Handoff** | Typed JSON payload wrapped in a `faktri.handoff/v1` envelope emitted on `release`, `deploy`, or `withdraw` (F7). | Immutable row in SQLite ledger with SHA-256 digest and optional Ed25519 signature. |
+| **Result Receipt** | Immutable `faktri.receipt/v1` message sent by a Dependent Bay back to its Provider Bay reporting pass/fail outcome (F6). | Stored in SQLite `handoff_receipts`. |
+| **Run** | One concrete execution of a Bay's Flow, bound to a trigger source, validated input payload, sandboxed workspace snapshot, and stage results. | State-tracked in SQLite ledger with streamed logs. |
 
 ---
 
@@ -77,7 +81,7 @@ A Bay declares what it depends on via `deps[]`:
 1. **No self-dependency:** A Bay cannot list its own `<bay-id>` (or `<own-factory-id>/<bay-id>`) in `deps`.
 2. **Global DAG acyclicity:** `faktri validate` and `faktri graph` run Kahn's topological sort across all locally registered Bays (and cached remote Bay catalogs). Any cycle across local or federated edges is rejected with exit code `2`.
 3. **Unresolved remote refs:** If a remote Factory is paired but currently offline, validation warns against the last synced catalog rather than hard-failing local edits; `faktri check-contracts --strict` turns unresolved refs into errors.
-4. **Fan-out & fan-in:** One Provider Bay release may notify N Dependent Bays independently. Each Dependent Bay applies its own `mode`, `debounce`, and `concurrency` rules.
+4. **Fan-out & fan-in:** One Provider Bay release may notify N Dependent Bays independently. Each Dependent Bay applies its own `when`, `mode`, `debounce`, `concurrency`, and `deps_sync` (`any` or `all`) rules.
 
 ---
 
@@ -88,11 +92,20 @@ A Bay declares what it depends on via `deps[]`:
 ```mermaid
 stateDiagram-v2
     [*] --> Pending : Triggered (CLI / Channel / Handoff)
+    Pending --> PendingAdminApproval : Privilege escalation detected (S5)
+    PendingAdminApproval --> Queued : Admin policy approve
+    PendingAdminApproval --> Rejected : Admin denied
     Pending --> WaitingApproval : mode=approve or gate stage
-    WaitingApproval --> Queued : Approved by human/policy
+    WaitingApproval --> Queued : Approved by approver/admin
     WaitingApproval --> Rejected : Rejected or timed out
     Pending --> Queued : mode=auto or direct trigger
-    Queued --> Running : Workspace ready + slot acquired
+    Queued --> Running : Sandboxed workspace ready + slot acquired
+    Running --> Repairing : verify failed with repair loop (F2)
+    Repairing --> Running : Repair round started (max_rounds)
+    Repairing --> Failed : max_rounds exhausted or protected_path_modified
+    Running --> Landing : role=land (branch / PR / merge, F1)
+    Landing --> Running : Landed (commit SHA bound)
+    Landing --> Failed : Merge conflict / push error
     Running --> WaitingApproval : Reached gate stage
     Running --> Succeeded : All required stages passed
     Running --> Failed : Stage failed (retries exhausted)
@@ -113,8 +126,14 @@ stateDiagram-v2
     QueuedOutbox --> Retrying : Remote offline / transient error
     Retrying --> Delivered : Backoff retry succeeds
     Retrying --> DeadLetter : Max attempts exceeded
+    Delivered --> FilteredOut : dep.when evaluated false (F4)
+    Delivered --> PausedQueued : Factory, bay, or link paused (F5)
+    PausedQueued --> AwaitingApproval : Resumed (mode=approve)
+    PausedQueued --> RunTriggered : Resumed (mode=auto)
     Delivered --> NotifiedOnly : Consumer mode=notify
     Delivered --> AwaitingApproval : Consumer mode=approve
+    Delivered --> WaitingSync : deps_sync=all waiting on peers (F3)
+    WaitingSync --> RunTriggered : All required fresh handoffs arrived
     Delivered --> RunTriggered : Consumer mode=auto
     AwaitingApproval --> RunTriggered : Approved
     AwaitingApproval --> Dismissed : Rejected

@@ -1,0 +1,110 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://faktrios.dev/schemas/handoff-receipt.v1.schema.json",
+  "title": "FaktriOS Handoff Result Receipt (faktri.receipt/v1)",
+  "description": "Immutable receipt sent by a Dependent (Parent) Bay back to a Provider Bay reporting the pass/fail outcome of processing a release, deploy, or withdraw handoff.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "receipt_version",
+    "receipt_id",
+    "handoff_id",
+    "delivery_id",
+    "responder",
+    "outcome"
+  ],
+  "properties": {
+    "receipt_version": {
+      "const": "faktri.receipt/v1",
+      "description": "Wire format version of the result receipt."
+    },
+    "receipt_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Globally unique ULID/UUID identifying this receipt."
+    },
+    "handoff_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "ID of the originating HandoffEnvelope being acknowledged."
+    },
+    "delivery_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "ID of the specific handoff_deliveries record on the responder."
+    },
+    "responder": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["factory_id", "bay_id", "completed_at"],
+      "properties": {
+        "factory_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+          "description": "Identifier of the responding FaktriOS factory node."
+        },
+        "bay_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+          "description": "Identifier of the responding dependent bay."
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Run ID executed by the dependent bay, if a run was triggered."
+        },
+        "completed_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC 3339 UTC timestamp when processing finished."
+        }
+      }
+    },
+    "outcome": {
+      "type": "string",
+      "enum": [
+        "succeeded",
+        "failed",
+        "rejected",
+        "schema_mismatch",
+        "filtered_out",
+        "rolled_back"
+      ],
+      "description": "Terminal result of consuming the handoff."
+    },
+    "summary": {
+      "type": "string",
+      "description": "Concise human-readable status summary (secret-scrubbed)."
+    },
+    "pr_url": {
+      "type": "string",
+      "format": "uri",
+      "description": "Pull request URL created by the dependent bay's landing stage, if applicable."
+    },
+    "error_code": {
+      "type": "string",
+      "description": "Machine-readable failure code when outcome is failed or schema_mismatch."
+    },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "key_id", "value"],
+      "properties": {
+        "algorithm": {
+          "const": "ed25519",
+          "description": "Detached signature algorithm covering the canonical receipt (excluding `signature`)."
+        },
+        "key_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Key fingerprint/ID matching the responder factory's registered public key."
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Base64url-encoded Ed25519 signature bytes."
+        }
+      }
+    }
+  }
+}

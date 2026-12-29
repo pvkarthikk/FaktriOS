@@ -23,8 +23,9 @@ FaktriOS brings structure, ownership, and conversation to multi-repo delivery:
 
 - **Factory Manager** — One coordinator per factory. It configures bays, wires cross-bay handoffs, talks with you and external Factory Managers, and delegates exclusively to Bay Managers.
 - **Bay Managers** — One dedicated owner per repository ("Bay"). Each Bay Manager owns its project, knows its live status, inputs, outputs, and handoff triggers, and talks directly with both you and the Factory Manager.
-- **Typed Handoffs** — When a bay releases or deploys, it passes a schema-verified contract to dependent bays. Each link chooses how to react: **notify**, **wait for approval**, or **run automatically**.
-- **Bring Any Harness & Channel** — Mix AI coding agents and deterministic build/test tools inside the same flow, triggered from CLI, Git, webhooks, cron, or chat — with deterministic checks and human gates protecting every release.
+- **Typed Handoffs & Pause Controls** — When a bay releases or deploys, it passes a schema-verified contract to dependent bays with conditional filtering and multi-upstream sync. Each link chooses to **notify**, **wait for approval**, or **run automatically** — and you can pause a factory, bay, or single link anytime while handoffs queue safely.
+- **Self-Repairing & PR-Ready Flows** — Mix AI coding agents and deterministic build/test tools inside the same flow, with bounded verify-to-build repair loops and clean branch/PR landing built in.
+- **Security by Default** — Role-based logins on every action, sandboxed agents, immutable verification rules, safe data-only handoffs, and admin approval for any privilege increase.
 - **Federated Across Machines** — Pair factories running on laptops, team build boxes, and cloud servers over encrypted connections, with offline queueing and strict secret isolation so credentials never leave home.
 
 ---
@@ -100,5 +101,7 @@ Ready to dive into the architecture, schemas, and protocol details?
   - [06 — CLI & Local Web UI](docs/spec/06-cli-and-web-ui.md)
   - [07 — Roadmap & Tech Stack ADR](docs/spec/07-roadmap-and-tech-stack.md)
   - [08 — Manager Agents & Chat UI](docs/spec/08-manager-agents-and-chat.md)
-- **JSON Schemas:** [faktri.v1.schema.json](schemas/faktri.v1.schema.json) · [handoff-envelope.v1.schema.json](schemas/handoff-envelope.v1.schema.json)
-- **Examples:** [payments-api/faktri.yml](examples/payments-api/faktri.yml) · [web-app/faktri.yml](examples/web-app/faktri.yml) · [handoff-sample.json](examples/handoff-sample.json)
+  - [09 — Security & Governance](docs/spec/09-security-and-governance.md)
+  - [10 — Operations, Platform & MCP](docs/spec/10-operations-platform-and-mcp.md)
+- **JSON Schemas:** [faktri.v1.schema.json](schemas/faktri.v1.schema.json) · [handoff-envelope.v1.schema.json](schemas/handoff-envelope.v1.schema.json) · [handoff-receipt.v1.schema.json](schemas/handoff-receipt.v1.schema.json)
+- **Examples:** [payments-api/faktri.yml](examples/payments-api/faktri.yml) · [web-app/faktri.yml](examples/web-app/faktri.yml) · [handoff-sample.json](examples/handoff-sample.json) · [receipt-sample.json](examples/receipt-sample.json)

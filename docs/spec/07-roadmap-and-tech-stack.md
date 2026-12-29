@@ -14,7 +14,7 @@ Build **FaktriOS** as:
 
 | Criterion | Go + Embedded React/TS *(Chosen)* | TypeScript / Node.js *(Alternative)* |
 | --- | --- | --- |
-| **Distribution for a local OS/daemon** | Single static binary (`faktri`) — zero runtime version issues across dev laptops, CI runners, and remote build boxes. | Requires Node.js runtime + `node_modules` management on every remote factory host. |
+| **Distribution for a local OS/daemon** | Single static binary (`faktri`) for Linux, macOS, and Windows (F17) — zero runtime version issues, native Named Pipe/Unix socket support. | Requires Node.js runtime + `node_modules` management on every remote factory host. |
 | **Concurrency & process supervision** | First-class goroutines/channels for managing parallel harness subprocesses, worktrees, cron, timeouts, and WebSocket streams. | Single-threaded event loop; subprocess/worker supervision and stream backpressure take more care. |
 | **Federation & security** | Mature stdlib `crypto/tls`, `crypto/ed25519`, mTLS, and low memory footprint (~15–30 MB idle daemon). | Higher idle RAM footprint; native TLS/mTLS tooling is workable but heavier. |
 | **Web UI DX** | Full React/TypeScript ecosystem for rich DAG graphs (e.g., React Flow) and live log viewers, served with zero extra process via `go:embed`. | Shares one language with backend, simplifying early full-stack prototyping. |
@@ -32,18 +32,20 @@ FaktriOS/
 │   └── faktri/                  # CLI entrypoint & daemon bootstrap
 ├── internal/
 │   ├── manifest/                # faktri.yml loader, JSON Schema validator, expression evaluator
-│   ├── graph/                   # Cross-bay DAG builder, Kahn cycle check, contract compat checker
-│   ├── engine/                  # Run scheduler, stage executor, git-worktree manager, budgets
-│   ├── manager/                 # Factory Manager, Bay Manager runtimes, faktri.msg/v1 bus, chat threads
-│   ├── harness/                 # Built-in adapters (shell, docker, claude-code, codex, human-gate) + JSON-RPC host
+│   ├── graph/                   # Cross-bay DAG builder, Kahn cycle check, cascade preview, contract checker
+│   ├── engine/                  # Run scheduler, stage executor, artifacts, environments, worktrees, budgets
+│   ├── manager/                 # Factory Manager, Bay Manager runtimes, faktri.msg/v1 bus, chat threads, digest
+│   ├── harness/                 # Built-in adapters (shell, docker, git-land, claude-code, codex, human-gate) + JSON-RPC host
 │   ├── channel/                 # Trigger & notification adapters (git, webhook, cron, slack, discord, telegram)
-│   ├── handoff/                 # Envelope sealing, JCS hash, Ed25519 sign/verify, secret scanner, replay
-│   ├── store/                   # SQLite migrations, runs/handoffs/deliveries/approvals/chat repositories
-│   ├── federation/              # Pairing, HTTPS REST handlers, WS stream multiplexer, outbox/inbox worker
-│   └── api/                     # Local Unix-socket & loopback HTTP/WS server for CLI and Web UI
+│   ├── handoff/                 # Envelope & receipt sealing, withdraw, simulate, JCS hash, Ed25519, secret scanner
+│   ├── metrics/                 # Cost/delivery telemetry, daily budgets, reminders & escalation scheduler (F13, F14)
+│   ├── mcp/                     # Authenticated MCP server exposing tools & resources (F18)
+│   ├── store/                   # SQLite migrations, backup/restore, doctor integrity checks (F15)
+│   ├── federation/              # Pairing, version handshake (F16), HTTPS REST/WS, outbox/inbox worker
+│   └── api/                     # Local Unix-socket / Windows Named Pipe & loopback HTTP/WS server
 ├── web/                         # Phase 2 React + TypeScript + Vite SPA (embedded via go:embed)
 ├── schemas/                     # Authoritative Draft 2020-12 JSON Schemas
-├── examples/                    # Reference multi-bay manifests & sample handoff envelopes
+├── examples/                    # Reference multi-bay manifests, handoff & receipt samples
 └── docs/spec/                   # This specification suite
 ```
 
@@ -51,15 +53,18 @@ FaktriOS/
 
 ## 3. Security & Governance Threat Model
 
+See [09 — Security & Governance](09-security-and-governance.md) for the authoritative contract covering **S1–S5**:
+
 | Threat | Mitigation |
 | --- | --- |
-| **Agentic stage approves its own release** | Static rule in `faktri validate`: `verify` stages must use deterministic harnesses; `gate` stages require human/policy decision. |
-| **Prompt injection or unauthorized mutation via Manager Chat** | Schema validation on all proposed changes, `supervised` confirmation cards by default, strict `Factory Manager ↔ Bay Manager` hierarchy, non-bypassable `verify`/`gate` stages, and Bay `policy` boundaries. |
+| **Unauthenticated local actions or spoofed approver (S1)** | Mandatory auth on `~/.faktri/faktri.sock` (`0600`) / Windows Named Pipe (F17) and `127.0.0.1:7421`; RBAC roles (`viewer`, `operator`, `approver`, `admin`); structured `provenance.approver`; verified chat ID and `mcp-session` mapping (F18). |
+| **Shell or prompt injection via handoffs/triggers (S2)** | Hard ban on `${inputs.*}`/`${deps.*}`/`${trigger.*}` in `command` and `prompt`; read-only `.faktri/run-context/inputs.json`, `stage.argv` (`execve`), and out-of-band `data_payload`. |
+| **Host/key/sibling-bay exposure or over-privileged manager (S3)** | Mandatory `container`/`os-sandbox` isolation for agent builds with allowlisted egress; Manager Agents get zero shell/FS tools and strictly scoped API tokens. |
+| **Build agent weakens tests or manifest (S4)** | `faktri.yml`, `.faktri/**`, and `policy.protected_paths` snapshotted from trusted base branch; edits hard-fail (`protected_path_modified`); `allow_failure: true` forbidden on `verify`; `land`/`release`/`deploy` require passing `verify`. |
+| **Silent privilege escalation in `faktri.yml` (S5)** | Admin-only `[security.ceilings]` clamp runtime permissions; manifest escalations (incl. `environments`, `budget`, `autonomy`) enter `pending_admin_approval` until `faktri policy approve`. |
 | **Secret leaked inside a handoff payload** | Recursive runtime secret scan on `outputs.<event>.source`; hard-fails emission if any active secret value is found. |
-| **Unwanted remote trigger or config overwrite** | Deny-by-default: `allow_remote_trigger` and `allow_remote_config` both default to `false`; peer scopes intersect with Bay policy. |
-| **Forged or replayed cross-factory handoff** | Detached Ed25519 signature verification against pinned peer pubkey + `payload_sha256` digest check + timestamp/nonce replay window + `idempotency_key` dedup. |
-| **Runaway agent token/cost loop** | Hard wall-clock `timeout`, `retries` cap, and real-time `budget.max_tokens` / `budget.max_usd` cancellation. |
-| **Corrupted local git working tree** | Default `workspace.strategy: git-worktree` isolates every Run from the developer's active checkout. |
+| **Forged or replayed cross-factory handoff/receipt** | Detached Ed25519 signature verification against pinned peer pubkey + `payload_sha256` digest check + version handshake (F16) + timestamp/nonce replay window + `idempotency_key` dedup. |
+| **Runaway agent token/cost loop** | Hard wall-clock `timeout`, `retries` cap, bounded `repair.max_rounds`, and per-run + per-day `budget` caps (`on_exceed: cancel \| pause-bay`, F13). |
 | **Silent breaking contract change** | `faktri check-contracts` detects removed/incompatible fields against all registered local & synced remote Dependent Bays before release. |
 
 ---
@@ -67,34 +72,33 @@ FaktriOS/
 ## 4. Phased Implementation Roadmap
 
 ### M0 — Spec & Schema Freeze *(Current)*
-- Modular `docs/spec/` suite (including Manager Agents & Chat UI) reviewed and approved.
-- `schemas/faktri.v1.schema.json` and `schemas/handoff-envelope.v1.schema.json` finalized.
-- Concrete examples (`payments-api` → `web-app`, remote `build-box/design-tokens`).
+- Modular `docs/spec/` suite (`01`–`10`) covering Manager Agents, Chat UI, Security **S1–S5**, and Features **F1–F18**.
+- `schemas/faktri.v1.schema.json`, `schemas/handoff-envelope.v1.schema.json`, and `schemas/handoff-receipt.v1.schema.json` finalized.
+- Concrete examples (`payments-api` → `web-app`, `handoff-sample.json`, `receipt-sample.json`).
 - **Exit criterion:** Schema and terminology agreed with zero open structural contradictions.
 
-### M1 — Local CLI, Single-Bay Runner & Bay Manager
-- `faktri init`, `register`, `validate`, `graph`, `run`, `status`, `logs`.
-- SQLite store for Bays, Runs, Stages, and basic chat transcripts.
-- `git-worktree` isolation + `shell` and `docker` harnesses + `human-gate` (`approve`/`reject`).
-- Per-bay **Bay Manager** runtime tracking live status, inputs, outputs, and triggers (`faktri chat <bay-id>` baseline).
-- **Exit criterion:** One Bay executes end-to-end `build → verify → gate → release` locally with `--json` output, scrubbed logs, and an interactive Bay Manager aware of its run state.
+### M1 — Authenticated CLI, Sandboxed Runner, Repair Loop, Artifacts & Landing
+- `faktri admin init`, `login`, `logout`, `whoami`, `users`, `init`, `register [--scan]`, `validate`, `graph`, `run`, `promote`, `pause`, `resume`, `doctor`, `backup`, `status`, `logs`.
+- Mandatory auth/RBAC on Unix socket & Windows Named Pipe (F17) + SQLite store, online backup/restore & `doctor` (F15).
+- `git-worktree` (monorepo `repo.root` + path filters, F11) + sandboxing (S3), trusted `verify` & `protected_paths` (S4), `produces`/`consumes` artifacts (F10), `environments` promotion (F12), `git-land` (F1), bounded `repair` loops (F2), and `human-gate`.
+- Per-bay **Bay Manager** runtime with strictly scoped API tools (`faktri chat <bay-id>` baseline).
+- **Exit criterion:** One monorepo Bay executes end-to-end `build → verify (with repair) → land → gate → release → promote` locally with authenticated RBAC, artifacts, and `doctor` green.
 
-### M2 — Typed Handoffs, Factory Manager & Agentic Harnesses
-- `outputs` validation, JCS SHA-256 hashing, secret leak scanner, immutable `handoffs` ledger, `replay`.
-- Local cross-bay wiring (`deps[]` with `notify`, `approve`, `auto`, `debounce`, `concurrency`, `map`).
-- **Factory Manager** runtime and `faktri.msg/v1` inter-manager bus (configuring bays & handoffs exclusively through Bay Managers) plus full `faktri chat`.
-- Static compatibility checker (`faktri check-contracts`).
-- Built-in `claude-code`, `codex`, and stdio JSON-RPC `custom` harness adapters with `budget` enforcement.
-- **Exit criterion:** Running `faktri release payments-api` emits a validated envelope that pauses `web-app` for approval and passes mapped SDK fields to a coding agent upon `faktri approve` — all inspectable via `faktri chat`.
+### M2 — Typed Handoffs, Receipts, Withdraw, Metrics & Factory Manager
+- `outputs` validation, JCS SHA-256 hashing, secret leak scanner, immutable `handoffs` + `handoff_receipts` (F6), `withdraw` + `rollback` (F7), `plan` cascade preview (F8), `simulate-handoff` (F9), `latest_handoffs` hydration, `replay`.
+- Local cross-bay wiring (`deps[]` with `when`, `deps_sync` `any`/`all`, `notify`/`approve`/`auto`, `debounce`, `concurrency`, `map`, S2 safe `.faktri/run-context/inputs.json`).
+- Per-run & per-day `budget` caps + `faktri metrics` (F13), approval `reminders` / escalations & daily digest (F14).
+- **Factory Manager** runtime, `faktri.msg/v1` bus, S5 `[security.ceilings]` + `faktri policy approve`, full `faktri chat`, and `faktri mcp serve` (F18).
+- **Exit criterion:** `faktri plan` predicts downstream cascade; `faktri release payments-api` emits a validated envelope, receives `"succeeded"` receipts from dependents, supports `withdraw`, and enforces daily budgets.
 
 ### M3 — Channels & Remote Factory Federation
-- Daemon scheduler (`cron`), `git`/generic `webhook` triggers, and `slack`/`discord`/`telegram` adapters bridged to managers.
+- Daemon scheduler (`cron`), `git`/generic `webhook` triggers (path-filtered, F11), and `slack`/`discord`/`telegram` adapters with verified user-ID mapping (S1) and approval reminders (F14).
 - `faktri remote init / add / approve / list / config / rm`.
-- `Factory Manager ↔ External Factory Manager` HTTPS REST + WebSocket stream with Ed25519 tokens (plus optional mTLS), `federated_chat_relay` (`chat` scope), heartbeats, catalog sync, store-and-forward outbox/inbox, DLQ, and opt-in remote config overlays.
-- **Exit criterion:** A Bay on Factory B (`build-box`) releases while Factory A (`laptop-main`) is offline; on reconnect, Factory A's Factory Manager receives, verifies, deduplicates, and routes the handoff to the owning Bay Manager automatically.
+- `Factory Manager ↔ External Factory Manager` HTTPS REST + WebSocket stream with **Version Handshake** (`hello`/`hello_ack`, `426`, F16), Ed25519 tokens (plus optional mTLS), `receipt`/`withdraw` propagation, `federated_chat_relay`, heartbeats with `paused_scopes`, store-and-forward outbox/inbox, DLQ, and ceiling-clamped remote config overlays.
+- **Exit criterion:** Factory B releases/withdraws while Factory A is offline or paused; on reconnect/resume, Factory A negotiates protocol version, verifies, deduplicates, runs dependents, and returns signed receipts.
 
-### M4 — Local Web UI & Multi-Manager Chat (`faktri ui`)
-- Embedded React/TypeScript SPA served over `127.0.0.1:7421`.
-- **Manager Chat Workspace** (unified chat for local Factory Manager, every Bay Manager, and External Factory Managers with inline action cards) + **Inter-Manager Transcript Inspector**.
-- Multi-Factory Topology DAG, Bay Flow Inspector, Handoff Ledger & Schema Diff Viewer, Approval Inbox, Remote Factories Manager, Live Run Log Streamer.
-- **Exit criterion:** Full local and federated workflow (chat with every manager, inspect inter-manager transcripts, view DAG, approve handoff, tail logs, replay DLQ, toggle remote config override) usable from the browser with zero separate server install.
+### M4 — Authenticated Local Web UI & Multi-Manager Chat (`faktri ui`)
+- Embedded React/TypeScript SPA served over `127.0.0.1:7421` with mandatory login, `HttpOnly`/`SameSite=Strict` cookies, and CSRF protection (S1).
+- **Manager Chat Workspace** + **Inter-Manager Transcript Inspector** + Daily Digest cards.
+- Topology DAG with **Pause/Resume** (F5) & **Cascade Preview** (F8), Bay Flow Inspector (`repair`, `artifacts`, **Environment Promotion**, F12), Handoff Ledger with **Receipt Rollup Badges** (F6), **Cost & Delivery Dashboard** (F13), Approval & **Admin Escalation Inbox** (S5), Remote Factories Manager (showing protocol version, F16), and Live Run Log Streamer.
+- **Exit criterion:** Full local, federated, and MCP-assisted workflow usable securely from the browser across Linux, macOS, and Windows with zero separate server install.
