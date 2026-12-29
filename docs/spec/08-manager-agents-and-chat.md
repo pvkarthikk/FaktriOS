@@ -158,6 +158,8 @@ All communication between a Factory Manager and a Bay Manager (or between two Fa
 | `handoff_emitted` | BM → FM | Report that the Bay sealed and emitted a `release` or `deploy` `HandoffEnvelope`. |
 | `approval_needed` | BM → FM | Escalate a paused `gate` stage or `mode: approve` handoff delivery for operator awareness. |
 | `contract_mismatch` | BM → FM | Alert that an incoming or proposed schema change breaks the Bay's `input_schema` or `map`. |
+| `evolution_proposed` | BM → FM | Report a threshold-passing `faktri.evolve/v1` optimization proposal upward for cross-bay review and user reporting (F20). |
+| `evolution_decision` | FM → BM | Deliver user's approve/reject/snooze/revert decision so the Bay Manager applies or reverts the diff and logs memory (F20). |
 
 ### 3.3 Message Types: `Factory Manager ↔ External Factory Manager`
 
@@ -254,10 +256,11 @@ CREATE TABLE manager_messages (
 
 ---
 
-## 5. Manager Operational Capabilities (F6, F7, F8, F14, F19)
+## 5. Manager Operational Capabilities (F6, F7, F8, F14, F19, F20)
 
 - **Guided Bay Creation & Configuration Interviews (F19):** The **Factory Manager** interviews users step-by-step to create and wire new Bays (using shipped or user-supplied factory templates across languages, frameworks, and app types), previews a validated `faktri.yml` diff, and delegates ownership via `create_bay`. Each **Bay Manager** also interviews users directly to configure or evolve its own Bay using bay/factory/built-in templates. See [11 — Bay Templates & Guided Onboarding](11-bay-templates-and-onboarding.md).
+- **Memory & Governed Self-Evolution (F20):** Each Bay Manager and Factory Manager maintains its own 3-tier memory (`episodic`, `semantic`, `procedural`). Once accumulated evidence crosses configured thresholds (`min_episodes`, `min_confidence`, `min_impact_pct`), a Bay Manager escalates a structured `EvolutionProposal` (`faktri.evolve/v1`) to the Factory Manager via `evolution_proposed`; the Factory Manager reviews cross-bay impact and presents an interactive proposal card to the user (and runs the same loop across factory-wide data). Privileged changes set `requires_admin: true` (S5), and managers never silently self-modify. See [12 — Memory & Governed Self-Evolution](12-memory-and-evolution.md).
 - **Receipt Rollup Summaries (F6):** Bay Managers report live `"X of Y dependents green"` receipt status for every release/deploy; Factory Managers summarize cross-bay rollups directly in chat.
 - **Withdrawal Coordination (F7):** Operators can ask the Factory Manager (or owning Bay Manager) to draft a `withdraw` envelope pulling a faulty release — showing every downstream bay that will cancel queued deliveries or run `role: rollback`.
 - **Cascade Preview in Chat (F8):** Asking *"what happens if `payments-api` releases v2.5.0?"* runs read-only `faktri plan` and renders an inline Cascade Preview card listing triggered bays, `when` skips, pauses, and required approvals.
-- **Daily Digest (F14):** The Factory Manager posts a scheduled daily digest (configured via `[digest]` in `config.toml` and `notifications.daily_digest`) covering releases, receipt rollups, waiting approvals/escalations, paused queues, spend vs. daily budget, and failure trends.
+- **Daily Digest (F14):** The Factory Manager posts a scheduled daily digest (configured via `[digest]` in `config.toml` and `notifications.daily_digest`) covering releases, receipt rollups, waiting approvals/escalations, paused queues, spend vs. daily budget, failure trends, and open evolution proposals.

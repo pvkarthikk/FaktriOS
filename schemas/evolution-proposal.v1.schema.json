@@ -1,0 +1,197 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://faktrios.dev/schemas/evolution-proposal.v1.schema.json",
+  "title": "FaktriOS Evolution Proposal (faktri.evolve/v1)",
+  "description": "Evidence-backed, threshold-gated optimization proposal emitted by a Bay Manager (reported to Factory Manager -> User) or Factory Manager (reported directly to User).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "proposal_version",
+    "proposal_id",
+    "scope",
+    "factory_id",
+    "proposed_by",
+    "category",
+    "title",
+    "summary",
+    "evidence",
+    "diff",
+    "requires_admin",
+    "status",
+    "created_at"
+  ],
+  "properties": {
+    "proposal_version": {
+      "const": "faktri.evolve/v1",
+      "description": "Schema version of the evolution proposal."
+    },
+    "proposal_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Unique identifier for this proposal (e.g. `EV-0014` or ULID)."
+    },
+    "scope": {
+      "type": "string",
+      "enum": ["bay", "factory"],
+      "description": "Whether the proposal targets a single bay or factory-wide behavior."
+    },
+    "factory_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+      "description": "Identifier of the originating FaktriOS factory node."
+    },
+    "bay_id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+      "description": "Identifier of the target bay when `scope` is `bay`."
+    },
+    "proposed_by": {
+      "type": "string",
+      "enum": ["bay-manager", "factory-manager"],
+      "description": "Manager agent that generated this proposal from accumulated memory."
+    },
+    "category": {
+      "type": "string",
+      "enum": [
+        "verify-speed",
+        "repair-prevention",
+        "cost-optimization",
+        "handoff-tuning",
+        "template-refinement",
+        "schedule-reminders",
+        "playbook"
+      ],
+      "description": "Optimization domain targeted by the proposal."
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Concise human-readable title."
+    },
+    "summary": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Plain-language explanation of the observed pattern and proposed improvement."
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["episode_count", "confidence", "episode_ids"],
+      "properties": {
+        "episode_count": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Number of distinct episodic records supporting this proposal."
+        },
+        "confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "description": "Estimated statistical/pattern confidence in [0, 1]."
+        },
+        "episode_ids": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "IDs of supporting rows in `memory_episodes`."
+        },
+        "baseline_metrics": {
+          "type": "object",
+          "description": "Measured baseline metrics prior to applying the proposal."
+        },
+        "projected_metrics": {
+          "type": "object",
+          "description": "Expected post-adoption metrics justifying the change."
+        }
+      }
+    },
+    "diff": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["target_kind", "target_path", "patch"],
+      "properties": {
+        "target_kind": {
+          "type": "string",
+          "enum": ["faktri-yml", "factory-config", "playbook", "template"],
+          "description": "Artifact type modified if approved."
+        },
+        "target_path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Forward-slash relative path or config key target."
+        },
+        "patch": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Unified diff or JSON patch text reviewed before confirmation."
+        }
+      }
+    },
+    "requires_admin": {
+      "type": "boolean",
+      "description": "True when the change touches S5-protected settings (`autonomy`, `mode`, `verify`, `protected_paths`, `sandbox`, `environments`, or budget ceilings)."
+    },
+    "eval_window_runs": {
+      "type": "integer",
+      "minimum": 1,
+      "description": "Number of post-adoption trial runs evaluated against `baseline_metrics`."
+    },
+    "status": {
+      "type": "string",
+      "enum": [
+        "observing",
+        "proposed",
+        "reported_to_factory",
+        "awaiting_user",
+        "trial",
+        "adopted",
+        "reverted",
+        "rejected",
+        "snoozed"
+      ],
+      "description": "Current lifecycle state of the evolution proposal."
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 UTC timestamp when the proposal crossed thresholds."
+    },
+    "decided_by": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["principal_id", "role", "decided_at"],
+      "description": "Authenticated principal who approved, rejected, snoozed, or reverted this proposal (S1).",
+      "properties": {
+        "principal_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "role": {
+          "type": "string",
+          "enum": ["operator", "approver", "admin"]
+        },
+        "decided_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "scope": { "const": "bay" }
+        },
+        "required": ["scope"]
+      },
+      "then": {
+        "required": ["bay_id"]
+      }
+    }
+  ]
+}

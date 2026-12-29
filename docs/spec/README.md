@@ -45,6 +45,8 @@ FaktriOS is a decentralized, federated **Software Factory-as-a-Service** framewo
 | **MCP Server** | Authenticated `faktri mcp serve` exposing daemon read/write actions as Model Context Protocol tools and resources (F18). |
 | **Bay Template** | Declarative `faktri.template/v1` blueprint (composable `language`, `framework`, `app-type`, and `combo` layers) shipped built-in or supplied by users (F19). |
 | **Guided Interview** | Adaptive step-by-step Q&A led by the Factory Manager (create & wire a bay) or Bay Manager (configure/evolve a bay) producing a validated `faktri.yml` diff (F19). |
+| **Episodic / Semantic / Procedural Memory** | Scoped 3-tier memory per Bay and per Factory storing concrete run episodes, confidence-weighted facts, and reusable read-only playbooks (F20). |
+| **Evolution Proposal** | Threshold-gated, evidence-backed `faktri.evolve/v1` optimization diff reported upward (`Bay Manager → Factory Manager → User`) and evaluated in a trial window (F20). |
 | **Harness** | A pluggable runner adapter executing a stage (e.g., `shell`, `docker`, `git-land`, `claude-code`, `codex`, `openhands`, or `custom` JSON-RPC plugin). |
 | **Trigger / Channel** | An inbound event source that starts a Bay run (`cli`, `git`, `webhook`, `cron`, `slack`, `discord`, `telegram`, or `bay-handoff`) or an outbound notification target. |
 | **Handoff Envelope** | The immutable, JSON-Schema-validated, optionally Ed25519-signed message (`faktri.handoff/v1`) transmitted from a Provider Bay to Dependent Bays. |
@@ -60,16 +62,17 @@ FaktriOS is a decentralized, federated **Software Factory-as-a-Service** framewo
 | Document | Scope |
 | --- | --- |
 | [01 — Overview & Domain Model](01-overview-and-domain-model.md) | Vision, problem statement, core entities, dependency graph semantics, run/handoff state machines, v1 non-goals |
-| [02 — `faktri.yml` Manifest Specification](02-faktri-yml-spec.md) | Field-by-field reference matching `faktri/v1`, `bay.template`, `environments`, `budget`, `produces`/`consumes`, monorepo paths, walkthrough |
+| [02 — `faktri.yml` Manifest Specification](02-faktri-yml-spec.md) | Field-by-field reference matching `faktri/v1`, `bay.template`, `environments`, `budget`, `memory`, `evolve`, walkthrough |
 | [03 — Typed Handoff Protocol](03-typed-handoff-protocol.md) | Producer emission, consumer ingestion, receipts (F6), withdraw (F7), cascade preview (F8), simulated handoffs (F9), ledger & replay |
 | [04 — Harnesses & Channels](04-harnesses-and-channels.md) | Harness contract, sandboxing, trusted verify, repair loops, landing, stage artifacts (F10), monorepo (F11), environments (F12) |
 | [05 — Federation & Remote Factories](05-federation-and-remote-factories.md) | Enrollment, version handshake (F16), HTTPS/WS protocol, receipts/withdraw propagation, offline queue, pause states |
-| [06 — CLI & Local Web UI](06-cli-and-web-ui.md) | Phase 1 CLI (auth, bay create, template, plan, withdraw, promote, metrics, doctor, backup, mcp), Phase 2 Web UI, local API |
+| [06 — CLI & Local Web UI](06-cli-and-web-ui.md) | Phase 1 CLI (auth, bay create, template, memory, evolve, plan, doctor, mcp), Phase 2 Web UI, local API |
 | [07 — Roadmap & Tech Stack ADR](07-roadmap-and-tech-stack.md) | Go + embedded React/TS ADR (incl. Windows), repo layout, threat model & governance table, milestones M0–M4 |
-| [08 — Manager Agents & Chat UI](08-manager-agents-and-chat.md) | Factory Manager & Bay Manager hierarchy, guided interviews, daily digest, receipt rollups, CLI & Web Manager Chat UI |
+| [08 — Manager Agents & Chat UI](08-manager-agents-and-chat.md) | Factory Manager & Bay Manager hierarchy, guided interviews, evolution reporting, daily digest, CLI & Web Manager Chat UI |
 | [09 — Security & Governance](09-security-and-governance.md) | S1 identity/RBAC (incl. `mcp-session`), S2 injection prevention, S3 sandboxing, S4 trusted verify, S5 ceilings & escalations |
 | [10 — Operations, Platform & MCP](10-operations-platform-and-mcp.md) | F13 cost/delivery metrics & daily budgets, F14 reminders/digest, F15 doctor/backup, F16 handshake, F17 Windows, F18 MCP server |
 | [11 — Bay Templates & Guided Onboarding](11-bay-templates-and-onboarding.md) | F19 manual vs. manager-interviewed setup, 3-axis composable templates (`lang × framework × app_type`), built-in & user template precedence |
+| [12 — Memory & Governed Self-Evolution](12-memory-and-evolution.md) | F20 3-tier per-bay & per-factory memory, threshold-gated evolution proposals, trial windows, regression revert |
 
 ---
 
@@ -81,8 +84,10 @@ FaktriOS is a decentralized, federated **Software Factory-as-a-Service** framewo
 | [schemas/handoff-envelope.v1.schema.json](../../schemas/handoff-envelope.v1.schema.json) | Draft 2020-12 JSON Schema for `faktri.handoff/v1` envelopes |
 | [schemas/handoff-receipt.v1.schema.json](../../schemas/handoff-receipt.v1.schema.json) | Draft 2020-12 JSON Schema for `faktri.receipt/v1` result receipts |
 | [schemas/template.v1.schema.json](../../schemas/template.v1.schema.json) | Draft 2020-12 JSON Schema for `faktri.template/v1` composable bay templates |
+| [schemas/evolution-proposal.v1.schema.json](../../schemas/evolution-proposal.v1.schema.json) | Draft 2020-12 JSON Schema for `faktri.evolve/v1` evolution proposals |
 | [examples/payments-api/faktri.yml](../../examples/payments-api/faktri.yml) | Provider bay example emitting typed `release` and `deploy` outputs |
 | [examples/web-app/faktri.yml](../../examples/web-app/faktri.yml) | Dependent (parent) bay depending on local `payments-api` and remote `build-box/design-tokens` |
 | [examples/handoff-sample.json](../../examples/handoff-sample.json) | Sample `HandoffEnvelope` emitted by `payments-api` |
 | [examples/receipt-sample.json](../../examples/receipt-sample.json) | Sample `HandoffReceipt` returned by `web-app` to `payments-api` |
 | [examples/templates/rust-tauri-desktop.template.json](../../examples/templates/rust-tauri-desktop.template.json) | Sample composable `faktri.template/v1` template (`rust` + `tauri` + `desktop`) |
+| [examples/evolution-proposal-sample.json](../../examples/evolution-proposal-sample.json) | Sample `faktri.evolve/v1` proposal reported by `web-app` Bay Manager |

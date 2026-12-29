@@ -47,6 +47,8 @@ FaktriOS ships **CLI-first (Phase 1)** followed by a **local self-hosted Web UI 
 | `faktri reject` | `<approval-id> [--reason <text>]` | Reject a paused gate or handoff delivery (requires `approver` or `admin` role, S1). |
 | `faktri replay` | `<handoff-id> [--bay <bay-id>]` | Re-dispatch an immutable stored `HandoffEnvelope` to a Dependent Bay (or retry a dead-letter delivery). |
 | `faktri metrics` | `[bay-id] [--since 7d] [--json]` | Show spend per bay/day, lead time, failure rate, repair recovery, and budgets (F13). |
+| `faktri memory` | `list \| show <id> \| pin <id> \| forget <id>` | Inspect, pin, or forget scoped Bay/Factory episodic, semantic, and procedural memories (F20). |
+| `faktri evolve` | `list \| show <id> \| approve <id> \| reject <id> \| snooze <id> \| revert <id>` | Review, approve, snooze, reject, or revert threshold-gated optimization proposals (F20). |
 | `faktri doctor` | `[--fix]` | Diagnose SQLite integrity, orphaned worktrees, sandbox readiness, harness CLIs, ACLs, clock skew, and queues (F15). |
 | `faktri backup` | `create [--out <path>] \| restore <file> [--dry-run]` | Online SQLite backup (`VACUUM INTO`) and verified atomic restore (F15). |
 | `faktri mcp serve` | `[--stdio \| --http <addr>] [--bay <id>]` | Run authenticated MCP server exposing daemon actions as tools/resources (F18). |
@@ -72,8 +74,9 @@ The Web UI is a single-page app compiled to static assets and embedded inside th
 
 | View | Key Capabilities |
 | --- | --- |
-| **Manager Chat Workspace** | Unified chat UI for **all managers** — local Factory Manager, every Bay Manager, and paired External Factory Managers — with unread badges, streaming replies, and inline action cards (config diffs, interview forms, approval gates, handoff envelopes, pause/resume controls, daily digest, run progress). |
+| **Manager Chat Workspace** | Unified chat UI for **all managers** — local Factory Manager, every Bay Manager, and paired External Factory Managers — with unread badges, streaming replies, and inline action cards (config diffs, interview forms, evolution proposals, approval gates, handoff envelopes, pause/resume controls, daily digest, run progress). |
 | **Guided Bay Setup & Template Picker** | Filterable template catalog (`lang × framework × app_type` + `builtin` / `factory` / `bay` user templates) paired with Factory/Bay Manager interview cards and live `faktri.yml` diff preview (F19). |
+| **Memory & Evolution Center** | Scoped episodic timeline, distilled semantic facts with confidence bars, versioned playbooks, threshold-gated Evolution Proposal Cards (`Evidence`, `Diff`, `Projected Impact`), and active trial scorecards with revert (F20). |
 | **Inter-Manager Transcript Inspector** | Audited side panel showing live `Factory Manager ↔ Bay Manager` and `Factory Manager ↔ External Factory Manager` (`faktri.msg/v1`) exchanges. |
 | **Multi-Factory Topology DAG & Cascade Preview** | Interactive graph grouping Bays by Factory node (local + remote); edges show `release`/`deploy`/`withdraw`, `when` filter, `notify`/`approve`/`auto`, **Pause/Resume toggle with queued count badge** (F5), and **Cascade Preview** overlay (F8). |
 | **Bay Flow Inspector & Environment Promotion** | Visual DAG of a single Bay's stages (`build`, `verify`, `gate`, `land`, `release`, `deploy`, `rollback`), `repair` loop indicator, `produces`/`consumes` artifacts (F10), and **Environment Promotion Pipeline** (`staging` → `production`, F12). |
@@ -97,6 +100,12 @@ Served over a Unix domain socket (`~/.faktri/faktri.sock`, mode `0600`) on Linux
 | `/api/v1/templates` | `GET` / `POST` | List built-in and user templates or register a custom template pack (`operator`+ for `POST`, F19). |
 | `/api/v1/interviews` | `POST` | Start a Factory Manager or Bay Manager guided setup interview (F19). |
 | `/api/v1/interviews/{id}/answer` | `POST` | Submit an interview answer and receive the next question or validated `faktri.yml` diff card (F19). |
+| `/api/v1/memory` | `GET` | Query scoped episodic/semantic/procedural memory (`?scope=`, `?bay_id=`, `?tier=`, F20). |
+| `/api/v1/memory/{id}/pin` | `POST` | Pin a memory entry exempting it from retention expiry (`operator`+, F20). |
+| `/api/v1/memory/{id}` | `DELETE` | Forget a stale or incorrect memory entry (`operator`+, F20). |
+| `/api/v1/evolve/proposals` | `GET` | List evolution proposals filtered by status, scope, or bay (F20). |
+| `/api/v1/evolve/proposals/{id}/decision` | `POST` | Approve, reject, or snooze a proposal (`admin` when `requires_admin: true`, F20). |
+| `/api/v1/evolve/proposals/{id}/revert` | `POST` | Revert a trial or adopted proposal and record negative episode (`operator`+, F20). |
 | `/api/v1/pause` / `/api/v1/resume` | `POST` | Pause or resume a `factory`, `bay`, or single `link` scope (`operator`+, F5). |
 | `/api/v1/policy/approvals` | `GET` | List Bays in `pending_admin_approval` with privilege escalation diffs (`admin`, S5). |
 | `/api/v1/policy/approvals/{id}/decision` | `POST` | Approve or deny a privilege escalation baseline (`admin`, S5). |

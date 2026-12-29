@@ -248,3 +248,20 @@ manager:
     You own the web-app bay. Monitor incoming handoffs from payments-api and build-box/design-tokens, summarize impact before approval, and report build/preview status to users and the Factory Manager.
   chat_channels:
     - slack:#web-app-deploys
+
+memory:
+  enabled: true
+  retention_days: 90
+  max_episodes: 1000
+  redact_secrets: true
+  share_patterns_with_factory: true
+
+evolve:
+  enabled: true
+  min_episodes: 5
+  min_confidence: 0.8
+  min_impact_pct: 15
+  cooldown: 168h
+  max_open_proposals: 5
+  eval_window_runs: 5
+  auto_revert_on_regression: false

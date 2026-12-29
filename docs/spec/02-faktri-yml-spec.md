@@ -24,6 +24,8 @@ Unknown top-level keys are rejected (`additionalProperties: false`) so typos are
 | `budget` | `object` | No | Bay-level per-run (`max_tokens`, `max_usd`) and per-day (`max_daily_tokens`, `max_daily_usd`, `on_exceed`) spend caps (F13). |
 | `notifications` | `object` | No | Outbound routing (`on_release`, `on_deploy`, `on_withdraw`, `on_failure`, `on_approval_needed`), `reminders`, and `daily_digest` (F14). |
 | `policy` | `object` | No | Remote consent, concurrency cap, secret redaction, and `protected_paths` (S4). |
+| `memory` | `object` | No | Per-bay episodic/semantic/procedural memory retention, redaction, and sharing settings (F20). |
+| `evolve` | `object` | No | Threshold-gated self-evolution settings (`min_episodes`, `min_confidence`, `min_impact_pct`, `cooldown`, `eval_window_runs`) (F20). |
 
 ---
 
@@ -169,6 +171,13 @@ Optional configuration for the **Bay Manager** agent that owns this Bay, tracks 
 | `autonomy` | `"assist" \| "supervised" \| "autonomous"` | No | `"supervised"` | Clamped by admin-only `[security.ceilings].max_manager_autonomy`; raising autonomy requires `admin` approval (S5). |
 | `instructions` | `string` | No | `""` | Bay-specific domain instructions, guardrails, and persona. |
 | `chat_channels` | `string[]` | No | `[]` | External chat surfaces bridged to this Bay Manager (e.g., `"slack:#payments-releases"`). |
+
+### 2.9 `memory` & `evolve`
+
+Optional configuration for per-bay 3-tier memory and threshold-gated self-evolution. See [12 — Memory & Governed Self-Evolution](12-memory-and-evolution.md).
+
+- **`memory`:** `enabled` (default `true`), `retention_days` (`90`), `max_episodes` (`1000`), `redact_secrets` (`true`), `share_patterns_with_factory` (`true`).
+- **`evolve`:** `enabled` (default `true`), `min_episodes` (`5`), `min_confidence` (`0.8`), `min_impact_pct` (`15`), `cooldown` (`168h`), `max_open_proposals` (`5`), `eval_window_runs` (`5`), `auto_revert_on_regression` (`false`).
 
 ---
 

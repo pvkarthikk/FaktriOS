@@ -89,6 +89,7 @@ Configured factory-wide in `~/.faktri/config.toml` (`[digest]`: `enabled`, `sche
 - Receipt rollup status per release (e.g., `"payments-api v2.4.0 — 2 of 3 dependents green"`)
 - Approvals currently waiting and oldest wait time
 - Paused scopes and queued handoff counts (F5)
+- Open threshold-gated evolution proposals and active trial scorecards (F20)
 - Spend vs. daily budget (`$34.20 / $50.00`) and failure rate trends
 
 ---
@@ -187,6 +188,9 @@ FaktriOS exposes its authenticated daemon actions as a **Model Context Protocol 
 | `promote_env` | `operator` | Promote a Bay run/commit to the next environment (F12). |
 | `pause_scope` / `resume_scope` | `operator` | Pause or resume a factory, bay, or link (F5). |
 | `approve_gate` | `approver` | Approve or reject a paused gate/handoff (recorded with `mcp-session`). |
+| `query_memory` | `viewer` | Query scoped `episodic`, `semantic`, or `procedural` memory for a Bay or factory (F20). |
+| `list_evolution_proposals` | `viewer` | List open, trial, or adopted `EvolutionProposal` records (F20). |
+| `review_evolution_proposal` | `operator` | Approve, reject, snooze, or revert an evolution proposal; requires `admin` when `requires_admin: true` (F20, S5). |
 | `chat_manager` | `viewer`+ | Send a message to the Factory Manager, a Bay Manager, or External Factory Manager. |
 
 ### 6.3 MCP Resources

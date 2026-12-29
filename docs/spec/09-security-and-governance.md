@@ -64,6 +64,7 @@ Untrusted external data — handoff payloads (local or remote), webhook bodies, 
 | **Deterministic `shell` / `docker` stages** | Daemon writes validated JSON to read-only `.faktri/run-context/inputs.json` and sets `$FAKTRI_INPUT_FILE` (plus `$FAKTRI_RUN_ID` metadata). Prefer `stage.argv` arrays (`execve`, no shell parsing) over `stage.command`. |
 | **Agentic `build` stages (`claude-code`, `codex`, `openhands`)** | `stage.prompt` holds **static trusted instructions** only. External data is mounted read-only at `.faktri/run-context/inputs.json` (and `.faktri/run-context/repair-feedback.json` during repair rounds) and passed out-of-band as a structured `data_payload` clearly demarcated as untrusted data. |
 | **Input schema hardening** | `bay.inputs` and `deps[].input_schema` enforce strict types, `enum`, `pattern`, `format`, and `maxLength` before any stage begins. |
+| **Memory taint & secret scrubbing (F20)** | Episodes derived from external handoffs/triggers are flagged `tainted = 1` (data-only, never interpolated); active secret values are hard-blocked from persisting into any memory table. |
 
 ---
 
@@ -86,8 +87,8 @@ Manager Agents (Factory Manager and Bay Managers) run with **zero shell executio
 
 | Agent | Granted Capability Token Scope | Explicitly Denied |
 | --- | --- | --- |
-| **Bay Manager** | Scoped FaktriOS API token restricted to **its own single `bay_id`**: read status/inputs/outputs/logs, validate manifest, propose diffs, request runs (within autonomy & RBAC). | Any other bay's API, external Factory Managers, shell/exec, host filesystem, secrets, `policy` ceiling edits. |
-| **Factory Manager** | Factory-level read API (registry, DAG, contract checks), `faktri.msg/v1` channel to local Bay Managers, and scoped federation relay to paired External Factory Managers. | Direct stage execution, harness invocation, direct bay worktree access, secret values, `admin` escalation approvals. |
+| **Bay Manager** | Scoped FaktriOS API token restricted to **its own single `bay_id`** (incl. its own bay memory tables only, F20): read status/inputs/outputs/logs, validate manifest, propose diffs/evolutions, request runs (within autonomy & RBAC). | Any other bay's API or memory, external Factory Managers, shell/exec, host filesystem, secrets, `policy` ceiling edits. |
+| **Factory Manager** | Factory-level read API (registry, DAG, contract checks), Factory memory + anonymized semantic facts, `faktri.msg/v1` channel to local Bay Managers, and scoped federation relay to paired External Factory Managers. | Direct stage execution, harness invocation, direct bay worktree access, secret values, `admin` escalation approvals. |
 
 ---
 
@@ -126,7 +127,7 @@ Effective runtime permissions are always `min(bay_manifest_value, factory_ceilin
 
 ### 5.2 Approved Privilege Baseline & Escalation Gate
 
-For every registered Bay, the Factory stores an immutable **approved privilege snapshot** in SQLite (`bay_privilege_baselines`). Whenever a `faktri.yml` sync or PR introduces any **privilege escalation**, the Bay enters `pending_admin_approval` (pausing runs and auto-triggers) until an authenticated `admin` runs `faktri policy approve <bay-id>`:
+For every registered Bay, the Factory stores an immutable **approved privilege snapshot** in SQLite (`bay_privilege_baselines`). Whenever a `faktri.yml` sync, PR, or **evolution proposal (`requires_admin: true`, F20)** introduces any **privilege escalation**, the change requires an authenticated `admin` (`faktri policy approve <bay-id>` or `faktri evolve approve <id>`):
 
 - Increasing `manager.autonomy` (e.g., `supervised` → `autonomous`)
 - Relaxing any `deps[].mode` (e.g., `notify` → `approve` or `approve` → `auto`)

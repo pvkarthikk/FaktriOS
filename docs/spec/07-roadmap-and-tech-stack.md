@@ -36,6 +36,8 @@ FaktriOS/
 │   ├── graph/                   # Cross-bay DAG builder, Kahn cycle check, cascade preview, contract checker
 │   ├── engine/                  # Run scheduler, stage executor, artifacts, environments, worktrees, budgets
 │   ├── manager/                 # Factory Manager, Bay Manager runtimes, faktri.msg/v1 bus, chat threads, digest
+│   ├── memory/                  # Scoped 3-tier memory (episodic, semantic, procedural) & secret scrubbing (F20)
+│   ├── evolve/                  # Threshold-gated evolution proposals, trial evaluator, regression revert (F20)
 │   ├── harness/                 # Built-in adapters (shell, docker, git-land, claude-code, codex, human-gate) + JSON-RPC host
 │   ├── channel/                 # Trigger & notification adapters (git, webhook, cron, slack, discord, telegram)
 │   ├── handoff/                 # Envelope & receipt sealing, withdraw, simulate, JCS hash, Ed25519, secret scanner
@@ -46,7 +48,7 @@ FaktriOS/
 │   └── api/                     # Local Unix-socket / Windows Named Pipe & loopback HTTP/WS server
 ├── web/                         # Phase 2 React + TypeScript + Vite SPA (embedded via go:embed)
 ├── schemas/                     # Authoritative Draft 2020-12 JSON Schemas
-├── examples/                    # Reference multi-bay manifests, handoff/receipt & template samples
+├── examples/                    # Reference multi-bay manifests, handoff/receipt, template & proposal samples
 └── docs/spec/                   # This specification suite
 ```
 
@@ -73,9 +75,9 @@ See [09 — Security & Governance](09-security-and-governance.md) for the author
 ## 4. Phased Implementation Roadmap
 
 ### M0 — Spec & Schema Freeze *(Current)*
-- Modular `docs/spec/` suite (`01`–`11`) covering Manager Agents, Chat UI, Security **S1–S5**, and Features **F1–F19**.
-- `schemas/faktri.v1.schema.json`, `schemas/handoff-envelope.v1.schema.json`, `schemas/handoff-receipt.v1.schema.json`, and `schemas/template.v1.schema.json` finalized.
-- Concrete examples (`payments-api` → `web-app`, `handoff-sample.json`, `receipt-sample.json`, `examples/templates/rust-tauri-desktop.template.json`).
+- Modular `docs/spec/` suite (`01`–`12`) covering Manager Agents, Chat UI, Security **S1–S5**, and Features **F1–F20**, plus `USERGUIDE.md`.
+- `schemas/faktri.v1.schema.json`, `schemas/handoff-envelope.v1.schema.json`, `schemas/handoff-receipt.v1.schema.json`, `schemas/template.v1.schema.json`, and `schemas/evolution-proposal.v1.schema.json` finalized.
+- Concrete examples (`payments-api` → `web-app`, `handoff-sample.json`, `receipt-sample.json`, `examples/templates/rust-tauri-desktop.template.json`, `evolution-proposal-sample.json`).
 - **Exit criterion:** Schema and terminology agreed with zero open structural contradictions.
 
 ### M1 — Authenticated CLI, Sandboxed Runner, Repair Loop, Artifacts & Landing
@@ -86,12 +88,13 @@ See [09 — Security & Governance](09-security-and-governance.md) for the author
 - Per-bay **Bay Manager** runtime with strictly scoped API tools & bay configuration interview (`faktri chat <bay-id>`, F19).
 - **Exit criterion:** One monorepo Bay created via template or guided interview executes end-to-end `build → verify (with repair) → land → gate → release → promote` locally with authenticated RBAC and `doctor` green.
 
-### M2 — Typed Handoffs, Receipts, Withdraw, Metrics & Factory Manager
+### M2 — Typed Handoffs, Receipts, Withdraw, Metrics, Memory & Factory Manager
 - `outputs` validation, JCS SHA-256 hashing, secret leak scanner, immutable `handoffs` + `handoff_receipts` (F6), `withdraw` + `rollback` (F7), `plan` cascade preview (F8), `simulate-handoff` (F9), `latest_handoffs` hydration, `replay`.
 - Local cross-bay wiring (`deps[]` with `when`, `deps_sync` `any`/`all`, `notify`/`approve`/`auto`, `debounce`, `concurrency`, `map`, S2 safe `.faktri/run-context/inputs.json`).
 - Per-run & per-day `budget` caps + `faktri metrics` (F13), approval `reminders` / escalations & daily digest (F14).
+- Scoped 3-tier **Memory** (`memory_episodes`, `memory_facts`, `memory_playbooks`) & threshold-gated **Self-Evolution** (`faktri memory`, `faktri evolve`, `evolution_proposed`, trial windows & rollback, F20).
 - **Factory Manager** runtime with guided bay creation & wiring interview (`create_bay`, F19), `faktri.msg/v1` bus, S5 `[security.ceilings]` + `faktri policy approve`, full `faktri chat`, and `faktri mcp serve` (F18).
-- **Exit criterion:** Factory Manager interviews a user to create and wire a new Bay from a template; `faktri plan` predicts downstream cascade; `faktri release payments-api` emits a validated envelope, receives `"succeeded"` receipts, supports `withdraw`, and enforces daily budgets.
+- **Exit criterion:** Factory Manager interviews a user to create and wire a new Bay from a template; `faktri plan` predicts downstream cascade; `faktri release payments-api` emits a validated envelope, receives `"succeeded"` receipts, supports `withdraw`, enforces daily budgets, and emits threshold-gated evolution proposals.
 
 ### M3 — Channels & Remote Factory Federation
 - Daemon scheduler (`cron`), `git`/generic `webhook` triggers (path-filtered, F11), and `slack`/`discord`/`telegram` adapters with verified user-ID mapping (S1) and approval reminders (F14).
@@ -101,6 +104,6 @@ See [09 — Security & Governance](09-security-and-governance.md) for the author
 
 ### M4 — Authenticated Local Web UI & Multi-Manager Chat (`faktri ui`)
 - Embedded React/TypeScript SPA served over `127.0.0.1:7421` with mandatory login, `HttpOnly`/`SameSite=Strict` cookies, and CSRF protection (S1).
-- **Manager Chat Workspace** + **Guided Bay Setup & Template Picker** (F19) + **Inter-Manager Transcript Inspector** + Daily Digest cards.
+- **Manager Chat Workspace** + **Guided Bay Setup & Template Picker** (F19) + **Memory & Evolution Center** (F20) + **Inter-Manager Transcript Inspector** + Daily Digest cards.
 - Topology DAG with **Pause/Resume** (F5) & **Cascade Preview** (F8), Bay Flow Inspector (`repair`, `artifacts`, **Environment Promotion**, F12), Handoff Ledger with **Receipt Rollup Badges** (F6), **Cost & Delivery Dashboard** (F13), Approval & **Admin Escalation Inbox** (S5), Remote Factories Manager (showing protocol version, F16), and Live Run Log Streamer.
 - **Exit criterion:** Full local, federated, and MCP-assisted workflow usable securely from the browser across Linux, macOS, and Windows with zero separate server install.

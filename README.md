@@ -26,6 +26,7 @@ FaktriOS brings structure, ownership, and conversation to multi-repo delivery:
 - **Typed Handoffs & Pause Controls** — When a bay releases or deploys, it passes a schema-verified contract to dependent bays with conditional filtering and multi-upstream sync. Each link chooses to **notify**, **wait for approval**, or **run automatically** — and you can pause a factory, bay, or single link anytime while handoffs queue safely.
 - **Guided Setup & Composable Templates** — Write `faktri.yml` by hand or let your Factory/Bay Manager interview you step-by-step using built-in or custom templates across languages (Go, Rust, TS/JS, Python, C++, and more), frameworks, and app types (web, API, desktop, CLI, TUI, VS Code extensions, and more).
 - **Self-Repairing & PR-Ready Flows** — Mix AI coding agents and deterministic build/test tools inside the same flow, with bounded verify-to-build repair loops and clean branch/PR landing built in.
+- **Memory & Self-Evolution** — Every Bay and Factory keeps its own episodic, semantic, and procedural memory. Once real run evidence crosses your thresholds, Bay Managers report concrete optimizations to the Factory Manager, which presents them to you with evidence, projected impact, and an exact diff — never silently changing rules on its own.
 - **Security by Default** — Role-based logins on every action, sandboxed agents, immutable verification rules, safe data-only handoffs, and admin approval for any privilege increase.
 - **Federated Across Machines** — Pair factories running on laptops, team build boxes, and cloud servers over encrypted connections, with offline queueing and strict secret isolation so credentials never leave home.
 
@@ -64,6 +65,8 @@ flowchart TB
 3. **When `payments-api` ships**, its Bay Manager runs deterministic tests, verifies the release contract, seals a typed handoff, and alerts `web-app`'s Bay Manager.
 4. **You chat right with `web-app`'s Bay Manager**, review the exact version and breaking-change summary, hit **Approve**, and let it update, test, and deploy a preview — while keeping full history and replayability.
 
+> **New here?** Walk through realistic commands, sample inputs, and terminal outputs in the **[FaktriOS User Guide (`USERGUIDE.md`)](USERGUIDE.md)**.
+
 ---
 
 ## Talk to Every Manager
@@ -73,7 +76,7 @@ FaktriOS is built around a **unified Chat UI for all managers** — starting in 
 - **Chat with your Factory Manager** to configure bays, wire handoffs, check factory-wide health, or coordinate across paired remote factories.
 - **Chat directly with any Bay Manager** to inspect live runs, inputs, outputs, handoff triggers, logs, and approvals for the bay it owns.
 - **Chat with External Factory Managers** through your local Factory Manager to track remote releases and coordinate cross-machine workflows.
-- **Full transparency** — inspect every message between managers, review proposed config diffs before they apply, and stay in control with configurable autonomy (`assist`, `supervised`, or `autonomous`).
+- **Full transparency** — inspect every message between managers, review proposed config diffs and memory-backed optimizations before they apply, and stay in control with configurable autonomy (`assist`, `supervised`, or `autonomous`).
 
 ---
 
@@ -91,8 +94,9 @@ FaktriOS is built around a **unified Chat UI for all managers** — starting in 
 
 ## Technical Specification & Reference
 
-Ready to dive into the architecture, schemas, and protocol details?
+Ready to start using FaktriOS or dive into the architecture, schemas, and protocol details?
 
+- **[User Guide (`USERGUIDE.md`)](USERGUIDE.md)** — End-to-end hands-on walkthrough with sample inputs and outputs
 - **[Specification Index (`0.1.0-draft`)](docs/spec/README.md)** — Glossary, guiding principles, and full doc map
   - [01 — Overview & Domain Model](docs/spec/01-overview-and-domain-model.md)
   - [02 — `faktri.yml` Manifest Specification](docs/spec/02-faktri-yml-spec.md)
@@ -105,5 +109,6 @@ Ready to dive into the architecture, schemas, and protocol details?
   - [09 — Security & Governance](docs/spec/09-security-and-governance.md)
   - [10 — Operations, Platform & MCP](docs/spec/10-operations-platform-and-mcp.md)
   - [11 — Bay Templates & Guided Onboarding](docs/spec/11-bay-templates-and-onboarding.md)
-- **JSON Schemas:** [faktri.v1.schema.json](schemas/faktri.v1.schema.json) · [handoff-envelope.v1.schema.json](schemas/handoff-envelope.v1.schema.json) · [handoff-receipt.v1.schema.json](schemas/handoff-receipt.v1.schema.json) · [template.v1.schema.json](schemas/template.v1.schema.json)
-- **Examples:** [payments-api/faktri.yml](examples/payments-api/faktri.yml) · [web-app/faktri.yml](examples/web-app/faktri.yml) · [handoff-sample.json](examples/handoff-sample.json) · [receipt-sample.json](examples/receipt-sample.json) · [rust-tauri-desktop.template.json](examples/templates/rust-tauri-desktop.template.json)
+  - [12 — Memory & Governed Self-Evolution](docs/spec/12-memory-and-evolution.md)
+- **JSON Schemas:** [faktri.v1.schema.json](schemas/faktri.v1.schema.json) · [handoff-envelope.v1.schema.json](schemas/handoff-envelope.v1.schema.json) · [handoff-receipt.v1.schema.json](schemas/handoff-receipt.v1.schema.json) · [template.v1.schema.json](schemas/template.v1.schema.json) · [evolution-proposal.v1.schema.json](schemas/evolution-proposal.v1.schema.json)
+- **Examples:** [payments-api/faktri.yml](examples/payments-api/faktri.yml) · [web-app/faktri.yml](examples/web-app/faktri.yml) · [handoff-sample.json](examples/handoff-sample.json) · [receipt-sample.json](examples/receipt-sample.json) · [evolution-proposal-sample.json](examples/evolution-proposal-sample.json) · [rust-tauri-desktop.template.json](examples/templates/rust-tauri-desktop.template.json)

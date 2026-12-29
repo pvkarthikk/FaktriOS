@@ -260,3 +260,20 @@ manager:
     You own the payments-api bay. Track OpenAPI compatibility closely, flag breaking schema changes before release, and coordinate with the Factory Manager and operators on release approvals.
   chat_channels:
     - slack:#payments-releases
+
+memory:
+  enabled: true
+  retention_days: 90
+  max_episodes: 1000
+  redact_secrets: true
+  share_patterns_with_factory: true
+
+evolve:
+  enabled: true
+  min_episodes: 5
+  min_confidence: 0.8
+  min_impact_pct: 15
+  cooldown: 168h
+  max_open_proposals: 5
+  eval_window_runs: 5
+  auto_revert_on_regression: false

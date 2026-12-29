@@ -79,6 +79,12 @@
     },
     "policy": {
       "$ref": "#/$defs/policy"
+    },
+    "memory": {
+      "$ref": "#/$defs/memoryConfig"
+    },
+    "evolve": {
+      "$ref": "#/$defs/evolveConfig"
     }
   },
   "$defs": {
@@ -924,6 +930,91 @@
           "enum": ["assist", "supervised", "autonomous"],
           "default": "supervised",
           "description": "Controls whether the Bay Manager only drafts proposals (`assist`), asks confirmation before mutations/triggers (`supervised`), or executes permitted bay operations automatically (`autonomous`)."
+        }
+      }
+    },
+    "memoryConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Per-bay episodic, semantic, and procedural memory settings (F20).",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "retention_days": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 90,
+          "description": "How long episodic records are retained before compaction/expiry."
+        },
+        "max_episodes": {
+          "type": "integer",
+          "minimum": 10,
+          "default": 1000,
+          "description": "Maximum episodic records retained for this bay."
+        },
+        "redact_secrets": {
+          "type": "boolean",
+          "default": true,
+          "description": "Hard-block persisting active secret values into any memory table."
+        },
+        "share_patterns_with_factory": {
+          "type": "boolean",
+          "default": true,
+          "description": "Permit anonymized semantic insights to inform the Factory Manager without leaking bay secrets."
+        }
+      }
+    },
+    "evolveConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Threshold-gated self-evolution settings controlling when the Bay Manager proposes optimizations upward to the Factory Manager (F20).",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        },
+        "min_episodes": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5,
+          "description": "Minimum supporting episodic records required before generating a proposal."
+        },
+        "min_confidence": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 1,
+          "default": 0.8,
+          "description": "Minimum pattern confidence score required before reporting."
+        },
+        "min_impact_pct": {
+          "type": "number",
+          "minimum": 0,
+          "default": 15,
+          "description": "Minimum projected improvement percentage required before proposing."
+        },
+        "cooldown": {
+          "$ref": "#/$defs/duration",
+          "default": "168h",
+          "description": "Cooldown window before re-proposing a rejected, snoozed, or reverted optimization."
+        },
+        "max_open_proposals": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5,
+          "description": "Cap on simultaneous unresolved proposals per bay."
+        },
+        "eval_window_runs": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 5,
+          "description": "Post-adoption trial window (in runs) evaluated against baseline metrics."
+        },
+        "auto_revert_on_regression": {
+          "type": "boolean",
+          "default": false,
+          "description": "Automatically revert a trial proposal if post-adoption metrics regress past tolerance."
         }
       }
     }

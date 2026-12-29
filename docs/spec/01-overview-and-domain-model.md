@@ -65,6 +65,8 @@ flowchart LR
 | **Trigger / Channel** | Inbound event source (`cli`, `git`, `webhook`, `cron`, `slack`, `discord`, `telegram`, or `bay-handoff`) and outbound notification sink. | Configured per Bay; routed by Factory daemon. |
 | **Handoff** | Typed JSON payload wrapped in a `faktri.handoff/v1` envelope emitted on `release`, `deploy`, or `withdraw` (F7). | Immutable row in SQLite ledger with SHA-256 digest and optional Ed25519 signature. |
 | **Result Receipt** | Immutable `faktri.receipt/v1` message sent by a Dependent Bay back to its Provider Bay reporting pass/fail outcome (F6). | Stored in SQLite `handoff_receipts`. |
+| **MemoryStore** | Scoped 3-tier memory (episodic, semantic, procedural) owned independently by each Bay and each Factory (F20). | Stored in SQLite `memory_episodes`, `memory_facts`, `memory_playbooks`. |
+| **EvolutionProposal** | Threshold-gated, evidence-backed `faktri.evolve/v1` optimization diff reported upward (`Bay Manager → Factory Manager → User`) with trial tracking and rollback (F20). | Stored in SQLite `evolution_proposals`. |
 | **Run** | One concrete execution of a Bay's Flow, bound to a trigger source, validated input payload, sandboxed workspace snapshot, and stage results. | State-tracked in SQLite ledger with streamed logs. |
 
 ---

@@ -1,0 +1,43 @@
+{
+  "proposal_version": "faktri.evolve/v1",
+  "proposal_id": "EV-0014",
+  "scope": "bay",
+  "factory_id": "laptop-main",
+  "bay_id": "web-app",
+  "proposed_by": "bay-manager",
+  "category": "handoff-tuning",
+  "title": "Increase design-tokens debounce to 180s and enable npm cache playbook",
+  "summary": "Across the last 7 runs triggered by build-box/design-tokens, 5 arrived within 150s of a prior deploy and canceled in-flight runs, while cold npm ci added ~4m10s per verify stage. Raising debounce to 180s and adopting the cached-install playbook is projected to cut wasted runs by 71% and verify duration by 38%.",
+  "evidence": {
+    "episode_count": 7,
+    "confidence": 0.91,
+    "episode_ids": [
+      "ep-0102",
+      "ep-0105",
+      "ep-0109",
+      "ep-0114",
+      "ep-0119",
+      "ep-0124",
+      "ep-0129"
+    ],
+    "baseline_metrics": {
+      "avg_verify_duration_sec": 342,
+      "canceled_by_burst_pct": 71.4,
+      "avg_usd_per_run": 1.84
+    },
+    "projected_metrics": {
+      "avg_verify_duration_sec": 212,
+      "canceled_by_burst_pct": 0.0,
+      "avg_usd_per_run": 1.12
+    }
+  },
+  "diff": {
+    "target_kind": "faktri-yml",
+    "target_path": "apps/web-app/faktri.yml",
+    "patch": "--- a/apps/web-app/faktri.yml\n+++ b/apps/web-app/faktri.yml\n@@ -93,7 +93,7 @@ deps:\n     on:\n       - deploy\n     mode: auto\n     required: false\n     when: \"$.payload.environment == 'production'\"\n-    debounce: 60s\n+    debounce: 180s\n     concurrency: cancel-previous"
+  },
+  "requires_admin": false,
+  "eval_window_runs": 5,
+  "status": "awaiting_user",
+  "created_at": "2026-12-29T10:15:00Z"
+}
