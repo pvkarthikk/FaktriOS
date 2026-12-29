@@ -2,6 +2,17 @@
 
 All notable changes to FaktriOS are documented in this file.
 
+## [v1.2.0] — 2026-12-29 (Phase 7 — M3 Exit: Multi-Factory Federation, S6–S9/S19, Attestations & Audit Anchor)
+
+### Added
+- 3 Phase 7 capability seams under `internal/seams/{federation,ratelimit,attest}` and SQLite migration `0008_federation.sql`.
+- `plugins/keys/ed25519`: `active → retiring → revoked` Ed25519 key lifecycle accepting retiring keys during rotation grace windows and immediately rejecting revoked keys (`S6`).
+- **Sealed** `plugins/ratelimit/guard` (`Prepend: true` on both `api/request` and `federation/inbound`): enforces per-bucket rate limits (`429`), max body size (`413`), and `max_cascade_depth` (`S19`).
+- `plugins/federation/transport`: TLS 1.3 federation listener & client with pairing/approval, `F16` version handshake (`faktri.fed/1`, HTTP `426` on incompatible major), store-and-forward outbox draining in order with receipts (`B12`), lexicographical `(epoch, sequence)` ordering (`S7`, `R16`), scoped `remote_untrusted` chat relay triggering taint lock (`S8`), disable-only remote trigger overlays (`S9`, `R12` returning `403` on `enabled=true`), and remote zero-secret pre-flight (`G3`).
+- `plugins/attest/intoto` (`in-toto-slsa-v1` DSSE) and independently unloadable `plugins/attest/cloudevents` (`cloudevents-1.0`) with Ed25519 verification (`G9`, `AC-7.13`).
+- `plugins/audit/anchor`: external Ed25519-signed audit checkpoint export & verification detecting rewritten local audit chains (`R15`).
+- `plugins/cli/cmd-federation` (`keys`, `remote`, `attest`, `audit-anchor`), unit tests, and the official two-daemon **M3 Exit Test** (`tests/acceptance/phase07_m3_exit_test.go`).
+
 ## [v1.1.0] — 2026-12-29 (Phase 6 — Operations, Withdraw, Rollouts, Environments, Windows Parity & MCP)
 
 ### Added

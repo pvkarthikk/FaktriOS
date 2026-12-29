@@ -7,6 +7,9 @@ import (
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	apihttp "github.com/pvkarthikk/FaktriOS/plugins/api/http"
 	approvalcombined "github.com/pvkarthikk/FaktriOS/plugins/approval/combined"
+	attestcloudevents "github.com/pvkarthikk/FaktriOS/plugins/attest/cloudevents"
+	attestintoto "github.com/pvkarthikk/FaktriOS/plugins/attest/intoto"
+	auditanchor "github.com/pvkarthikk/FaktriOS/plugins/audit/anchor"
 	auditchain "github.com/pvkarthikk/FaktriOS/plugins/audit/chain"
 	authrbac "github.com/pvkarthikk/FaktriOS/plugins/auth/rbac"
 	backupaesgcm "github.com/pvkarthikk/FaktriOS/plugins/backup/aesgcm"
@@ -22,6 +25,7 @@ import (
 	cmdcontracts "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-contracts"
 	cmddaemon "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-daemon"
 	cmddiscover "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-discover"
+	cmdfederation "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-federation"
 	cmdgraph "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-graph"
 	cmdimpact "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-impact"
 	cmdinit "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-init"
@@ -59,6 +63,7 @@ import (
 	enginerepair "github.com/pvkarthikk/FaktriOS/plugins/engine/repair"
 	enginerunner "github.com/pvkarthikk/FaktriOS/plugins/engine/runner"
 	envpromote "github.com/pvkarthikk/FaktriOS/plugins/env/promote"
+	fedtransport "github.com/pvkarthikk/FaktriOS/plugins/federation/transport"
 	graphcore "github.com/pvkarthikk/FaktriOS/plugins/graph/core"
 	handofflocal "github.com/pvkarthikk/FaktriOS/plugins/handoff/local"
 	harnessacp "github.com/pvkarthikk/FaktriOS/plugins/harness/acp"
@@ -72,6 +77,7 @@ import (
 	harnessshell "github.com/pvkarthikk/FaktriOS/plugins/harness/shell"
 	impactfmt "github.com/pvkarthikk/FaktriOS/plugins/impact/formatter"
 	interviewstarters "github.com/pvkarthikk/FaktriOS/plugins/interview/starters"
+	keysed25519 "github.com/pvkarthikk/FaktriOS/plugins/keys/ed25519"
 	keystoreos "github.com/pvkarthikk/FaktriOS/plugins/keystore/os"
 	managerbay "github.com/pvkarthikk/FaktriOS/plugins/manager/bay"
 	managerfactory "github.com/pvkarthikk/FaktriOS/plugins/manager/factory"
@@ -88,6 +94,7 @@ import (
 	platformos "github.com/pvkarthikk/FaktriOS/plugins/platform/os"
 	policyceilings "github.com/pvkarthikk/FaktriOS/plugins/policy/ceilings"
 	preflightlocal "github.com/pvkarthikk/FaktriOS/plugins/preflight/local"
+	ratelimitguard "github.com/pvkarthikk/FaktriOS/plugins/ratelimit/guard"
 	receiptrollup "github.com/pvkarthikk/FaktriOS/plugins/receipt/rollup"
 	redactdefault "github.com/pvkarthikk/FaktriOS/plugins/redact/default"
 	reminderdigest "github.com/pvkarthikk/FaktriOS/plugins/reminder/digest"
@@ -212,11 +219,21 @@ func DefaultLoader() *cordis.Loader {
 		},
 	})
 
-	// Phase 6–7: Production operations, withdraw, rollout, environments, Windows parity, Sealed MCP, OTLP & Federation.
+	// Phase 6–7: Production ops + Multi-Factory Federation, S6-S9/S19, Attestations, Audit Anchor (M3 Exit).
 	l.Register(cordis.Profile{
 		Name:    "federated",
 		Extends: []string{"local-daemon"},
 		Entries: []cordis.ProfileEntry{
+			// Phase 7 CLI & federation/provenance plugins
+			{Plugin: cmdfederation.Plugin},
+			{Plugin: auditanchor.Plugin},
+			{Plugin: attestcloudevents.Plugin},
+			{Plugin: attestintoto.Plugin},
+			{Plugin: fedtransport.Plugin},
+			{Plugin: ratelimitguard.Plugin},
+			{Plugin: keysed25519.Plugin},
+
+			// Phase 6 ops plugins
 			{Plugin: cmdops.Plugin},
 			{Plugin: trackerextra.Plugin},
 			{Plugin: channelextra.Plugin},
