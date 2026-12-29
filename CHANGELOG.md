@@ -2,6 +2,18 @@
 
 All notable changes to FaktriOS are documented in this file.
 
+## [v0.3.0] — 2026-12-29 (Phase 3 — M1 Exit: Single-Bay Engine, Sandbox, Assembly Lines & Landing)
+
+### Added
+- 5 Phase 3 capability seams under `internal/seams/{worktree,sandbox,harness,approval,engine}` plus `run/pre-stage`, `run/post-stage`, and `run/event` Cordis event channels.
+- SQLite migration `0004_runs_queue.sql` (`runs`, `run_stages`, `artifacts`, `approvals`).
+- `plugins/worktree/git`: real `git worktree` assembly line pool (`line-1..line-N`), branch stacking (`Q1`), base rebase with conflict detection (`Q2`), and provenance trailers (`F1`, `N4`).
+- `plugins/sandbox/{container,os}`: universal stage sandbox enforcing digest-pinned images (`R2`, `S14`), per-role `network_by_role` (`R2`), loopback daemon port blocks `7421`/`7422` (`N1`), and zero secrets in `build` stages (`S10`).
+- `plugins/harness/{registry,shell,docker,gitland,humangate,claudecode,codex}`: all 6 `v1-core` stage harnesses plus reversible `harness.registry`.
+- **Sealed** `plugins/approval/combined`: digest-bound combined `run_review` (`R1`, `S16` 409 Conflict), TTL expiry (`Q3`), and `team` no-self-approval with Git author mapping (`R13`).
+- `plugins/engine/{artifacts,repair,runner,queue}`: `F10` SHA-256 artifact integrity, `F2` repair loop (`repair-feedback.json`), `N5` two-tier `immutable_paths`/`protected_paths`, `F21`/`Q1`–`Q4` Assembly Line queue & parallel scheduling, `R10` human PR merge check, exit code `5` budget/timeout cap, and Phase 3 REST endpoints on `ipc.server`.
+- 5 Phase 3 CLI plugins (`run`/`release`/`deploy`, `queue`, `status`, `logs`, `approve`/`reject`/`merge-pr`), unit tests, and M1 Exit acceptance test (`tests/acceptance/phase03_test.go`).
+
 ## [v0.2.0] — 2026-12-29 (Phase 2 — Daemon, SQLite Store, Auth/RBAC, Policy, Trust & Audit)
 
 ### Added

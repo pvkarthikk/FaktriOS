@@ -6,9 +6,11 @@ package profiles
 import (
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	apihttp "github.com/pvkarthikk/FaktriOS/plugins/api/http"
+	approvalcombined "github.com/pvkarthikk/FaktriOS/plugins/approval/combined"
 	auditchain "github.com/pvkarthikk/FaktriOS/plugins/audit/chain"
 	authrbac "github.com/pvkarthikk/FaktriOS/plugins/auth/rbac"
 	cmdadmin "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-admin"
+	cmdapprove "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-approve"
 	cmdaudit "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-audit"
 	cmdauth "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-auth"
 	cmdcontracts "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-contracts"
@@ -16,10 +18,14 @@ import (
 	cmdgraph "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-graph"
 	cmdimpact "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-impact"
 	cmdinit "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-init"
+	cmdlogs "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-logs"
 	cmdplan "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-plan"
 	cmdplugins "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-plugins"
 	cmdpolicy "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-policy"
+	cmdqueue "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-queue"
 	cmdregister "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-register"
+	cmdrun "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-run"
+	cmdstatus "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-status"
 	cmdtrust "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-trust"
 	cmdusers "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-users"
 	cmdvalidate "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-validate"
@@ -29,7 +35,18 @@ import (
 	contractreg "github.com/pvkarthikk/FaktriOS/plugins/contract/registry"
 	"github.com/pvkarthikk/FaktriOS/plugins/core/schemas"
 	daemoncore "github.com/pvkarthikk/FaktriOS/plugins/daemon/core"
+	engineartifacts "github.com/pvkarthikk/FaktriOS/plugins/engine/artifacts"
+	enginequeue "github.com/pvkarthikk/FaktriOS/plugins/engine/queue"
+	enginerepair "github.com/pvkarthikk/FaktriOS/plugins/engine/repair"
+	enginerunner "github.com/pvkarthikk/FaktriOS/plugins/engine/runner"
 	graphcore "github.com/pvkarthikk/FaktriOS/plugins/graph/core"
+	harnessclaudecode "github.com/pvkarthikk/FaktriOS/plugins/harness/claudecode"
+	harnesscodex "github.com/pvkarthikk/FaktriOS/plugins/harness/codex"
+	harnessdocker "github.com/pvkarthikk/FaktriOS/plugins/harness/docker"
+	harnessgitland "github.com/pvkarthikk/FaktriOS/plugins/harness/gitland"
+	harnesshumangate "github.com/pvkarthikk/FaktriOS/plugins/harness/humangate"
+	harnessreg "github.com/pvkarthikk/FaktriOS/plugins/harness/registry"
+	harnessshell "github.com/pvkarthikk/FaktriOS/plugins/harness/shell"
 	impactfmt "github.com/pvkarthikk/FaktriOS/plugins/impact/formatter"
 	keystoreos "github.com/pvkarthikk/FaktriOS/plugins/keystore/os"
 	mloader "github.com/pvkarthikk/FaktriOS/plugins/manifest/loader"
@@ -39,8 +56,10 @@ import (
 	mvalidator "github.com/pvkarthikk/FaktriOS/plugins/manifest/validator"
 	policyceilings "github.com/pvkarthikk/FaktriOS/plugins/policy/ceilings"
 	redactdefault "github.com/pvkarthikk/FaktriOS/plugins/redact/default"
+	sandboxcontainer "github.com/pvkarthikk/FaktriOS/plugins/sandbox/container"
 	storesqlite "github.com/pvkarthikk/FaktriOS/plugins/store/sqlite"
 	trustgit "github.com/pvkarthikk/FaktriOS/plugins/trust/git"
+	worktreegit "github.com/pvkarthikk/FaktriOS/plugins/worktree/git"
 )
 
 // DefaultProfileName is the active default profile mounted by the CLI binary.
@@ -76,12 +95,19 @@ func DefaultLoader() *cordis.Loader {
 		},
 	})
 
-	// Phase 2+: local persistent daemon, SQLite store, auth/RBAC, policy, trust, and audit.
+	// Phase 2–3: local persistent daemon, auth/RBAC, policy, trust, audit, sandbox, harnesses & single-bay engine.
 	l.Register(cordis.Profile{
 		Name:    "local-daemon",
 		Extends: []string{"ci"},
 		Entries: []cordis.ProfileEntry{
-			// CLI consumers listed before domain providers.
+			// Phase 3 CLI consumers
+			{Plugin: cmdapprove.Plugin},
+			{Plugin: cmdlogs.Plugin},
+			{Plugin: cmdstatus.Plugin},
+			{Plugin: cmdqueue.Plugin},
+			{Plugin: cmdrun.Plugin},
+
+			// Phase 2 CLI consumers
 			{Plugin: cmdaudit.Plugin},
 			{Plugin: cmdpolicy.Plugin},
 			{Plugin: cmdtrust.Plugin},
@@ -91,7 +117,23 @@ func DefaultLoader() *cordis.Loader {
 			{Plugin: cmdadmin.Plugin},
 			{Plugin: cmddaemon.Plugin},
 
-			// Daemon, IPC, domain services, and Sealed security interceptors.
+			// Phase 3 execution engine, harnesses, sandbox, worktree, Sealed combined approval
+			{Plugin: enginequeue.Plugin},
+			{Plugin: enginerunner.Plugin},
+			{Plugin: engineartifacts.Plugin},
+			{Plugin: enginerepair.Plugin},
+			{Plugin: harnessclaudecode.Plugin},
+			{Plugin: harnesscodex.Plugin},
+			{Plugin: harnesshumangate.Plugin},
+			{Plugin: harnessgitland.Plugin},
+			{Plugin: harnessdocker.Plugin},
+			{Plugin: harnessshell.Plugin},
+			{Plugin: harnessreg.Plugin},
+			{Plugin: approvalcombined.Plugin},
+			{Plugin: sandboxcontainer.Plugin},
+			{Plugin: worktreegit.Plugin},
+
+			// Phase 2 daemon, IPC, domain services, and Sealed security interceptors
 			{Plugin: daemoncore.Plugin},
 			{Plugin: apihttp.Plugin},
 			{Plugin: trustgit.Plugin},
