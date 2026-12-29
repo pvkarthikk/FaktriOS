@@ -1,0 +1,9 @@
+# Build artifacts
+/dist/
+*.exe
+*.test
+*.out
+
+# OS junk
+.DS_Store
+Thumbs.db

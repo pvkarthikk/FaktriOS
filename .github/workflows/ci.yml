@@ -93,9 +93,102 @@ jobs:
         if: steps.go_present.outputs.exists == 'true'
         run: CGO_ENABLED=1 go test -race -count=1 ./...
 
+      - name: Run acceptance tests (Linux)
+        if: steps.go_present.outputs.exists == 'true'
+        run: |
+          if [ -d tests/acceptance ]; then
+            go test -v -tags=acceptance -count=1 ./tests/acceptance/...
+          else
+            echo "No tests/acceptance directory yet; skipping."
+          fi
+
       - name: Verify Linux and Windows .exe cross-builds
         if: steps.go_present.outputs.exists == 'true'
         run: |
           CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -o /tmp/faktri-linux-amd64 ./cmd/faktri
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o /tmp/faktri-windows-amd64.exe ./cmd/faktri
           file /tmp/faktri-windows-amd64.exe | grep -q "PE32+"
+
+  windows-test:
+    name: Test, Acceptance & Smoke (Windows)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check if Go module exists
+        id: go_present
+        shell: pwsh
+        run: |
+          if ((Test-Path "go.mod") -and (Test-Path "cmd/faktri")) {
+            "exists=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "exists=false" >> $env:GITHUB_OUTPUT
+            Write-Host "No go.mod yet (Phase 0 spec repo); skipping Windows Go tests."
+          }
+
+      - name: Set up Go
+        if: steps.go_present.outputs.exists == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check if Web UI exists
+        id: web
+        if: steps.go_present.outputs.exists == 'true'
+        shell: pwsh
+        run: |
+          if (Test-Path "web/package.json") {
+            "exists=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "exists=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Set up Node.js (Phase 8 Web UI)
+        if: steps.web.outputs.exists == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Web UI assets
+        if: steps.web.outputs.exists == 'true'
+        working-directory: web
+        shell: pwsh
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Go unit tests (Windows)
+        if: steps.go_present.outputs.exists == 'true'
+        shell: pwsh
+        run: go test -count=1 ./...
+
+      - name: Run acceptance tests (Windows)
+        if: steps.go_present.outputs.exists == 'true'
+        shell: pwsh
+        run: |
+          if (Test-Path "tests/acceptance") {
+            go test -v -tags=acceptance -count=1 ./tests/acceptance/...
+          } else {
+            Write-Host "No tests/acceptance directory yet; skipping."
+          }
+
+      - name: Build & smoke-test Windows .exe
+        if: steps.go_present.outputs.exists == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $env:CGO_ENABLED = "0"
+          go build -trimpath -o dist\faktri-windows-amd64.exe ./cmd/faktri
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\faktri-windows-amd64.exe version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\faktri-windows-amd64.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\faktri-windows-amd64.exe validate examples/core-only/api-service/faktri.yml --tier v1-core --ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\faktri-windows-amd64.exe validate examples/core-only/web-client/faktri.yml --tier v1-core --ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

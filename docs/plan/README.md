@@ -13,7 +13,7 @@
 2. **Pure-Go cross-compilation.** Prefer pure-Go dependencies (`CGO_ENABLED=0`) so Linux CI and developer machines reliably emit static Windows `.exe` binaries without cross-C toolchains.
 3. **`v1-core` before `later`.** Phases 1–5 deliver the entire `v1-core` product (Milestones M1–M2) and reach `v1.0.0`. Phases 6–8 add `later` capabilities (Milestones M3–M4) without destabilizing the core contract.
 4. **Offline-first security by construction.** Every security control enters alongside the code it protects — never deferred to a "hardening pass". Negative tests (rejected configs, blocked paths, denied roles, stale digests, tampered audit rows) are mandatory acceptance criteria in every phase.
-5. **Automated release discipline.** Pushing a `v*` tag triggers [`.github/workflows/release.yml`](../../.github/workflows/release.yml), which tests on both `ubuntu-latest` and `windows-latest`, builds all 6 binaries in `dist/`, smoke-tests both the Linux binary and the Windows `.exe`, generates SHA-256 checksums, and creates a GitHub Release with attached assets.
+5. **Automated CI & release discipline.** Every push/PR to `main` runs [`.github/workflows/ci.yml`](../../.github/workflows/ci.yml) on **both** `ubuntu-latest` (unit, `-race`, acceptance tests, cross-builds) and `windows-latest` (unit, acceptance tests, native `.exe` smoke tests) so regressions are caught before tagging. Pushing a `v*` tag triggers [`.github/workflows/release.yml`](../../.github/workflows/release.yml), which builds all 6 binaries in `dist/`, smoke-tests Linux and Windows `.exe`, generates SHA-256 checksums, and publishes the GitHub Release.
 
 ---
 
@@ -118,6 +118,7 @@ All release and cross-compile builds inject values via:
 | `github.com/spf13/cobra` | CLI command tree, flags, help, shell completion | P1 | Pure Go |
 | `gopkg.in/yaml.v3` | `faktri.yml` parsing with line/column diagnostics | P1 | Pure Go |
 | `github.com/santhosh-tekuri/jsonschema/v6` | Offline Draft 2020-12 JSON Schema validation | P1 | Pure Go |
+| `github.com/getkin/kin-openapi` | Offline OpenAPI 3.0/3.1 parsing (`IsExternalRefsAllowed: false`) for Phase 1 contract diffing (P2) | P1 | Pure Go |
 | `modernc.org/sqlite` | Embedded SQLite (WAL mode, `secure_delete`, migrations) | P2 | Pure Go (no CGO) |
 | `github.com/zalando/go-keyring` | OS keystore (Keychain / Secret Service / WinCred) | P2 | Pure Go (plus DPAPI wrapper in P6) |
 | `github.com/coder/websocket` | Local event stream, manager chat, and federation WS | P2 | Pure Go |

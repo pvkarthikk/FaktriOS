@@ -392,6 +392,12 @@
           "description": "Also run zero-secret pre-flight against the PR head (never for fork PRs, S13)."
         },
         "max_dependents_listed": { "type": "integer", "minimum": 1, "default": 20 },
+        "visibility": {
+          "type": "string",
+          "enum": ["names", "counts-only"],
+          "default": "names",
+          "description": "Controls whether PR impact comments list dependent bay names or only aggregate counts (T5, useful on public repos)."
+        },
         "block_merge_on_break": { "type": "boolean", "default": false }
       }
     },
