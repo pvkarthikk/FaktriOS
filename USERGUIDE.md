@@ -420,6 +420,27 @@ Bay: payments-api (assembly_lines: 2/2 busy | default_mode: queue | max_queue_de
     #1      run-20261229-0102  queue     reason: serial_busy
 ```
 
+### Tasks that build on each other, and base changes (`queue_gate`, `on_conflict`)
+
+A PR waiting for merge no longer lets the next serial task start from old code. By default the next task waits for the merge (`queue_gate: wait-merge`); `web-client` stacks it on the open PR instead (`queue_gate: stack`):
+
+```bash
+$ faktri queue api-service
+  WAITING QUEUE:
+    #1  run-20261229-0102  queue  reason: awaiting_merge:run-20261229-0101 (PR #418)
+
+$ faktri run web-client --input @task-b.json --stack
+Enqueued run-20261229-0110 -> started from open PR branch faktri/web-client/run-20261229-0109 (stack depth 2/2)
+```
+
+If `main` moves while a PR waits, FaktriOS rebases the branch itself, re-runs `verify`, and asks for review of the new tree. A textual conflict puts the task back at the head of the queue, rebuilt from the new `main` with a conflict report (up to `max_conflict_retries`).
+
+A queued task is re-checked when it starts. If you lost the role, the approval expired, or the handoff was withdrawn while it waited, it is canceled instead of run:
+
+```text
+run-20261229-0102 canceled before start: cancel_reason=handoff_withdrawn (audit event #4812)
+```
+
 ---
 
 ## 5. Talk to Your Managers

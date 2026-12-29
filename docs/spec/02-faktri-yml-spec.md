@@ -60,6 +60,8 @@ Unknown top-level keys are rejected (`additionalProperties: false`) so typos are
 | `assembly_lines.default_mode` | `"queue" \| "parallel"` | No | `"queue"` | Default task mode when none is specified (`queue` runs one-by-one in FIFO order; `parallel` allocates another free line up to `max_lines`). `in-place` forbids `"parallel"` (F21). |
 | `assembly_lines.max_queue_depth` | `integer` (`>= 1`) | No | `50` | Max pending tasks allowed in this Bay's queues before new submissions return HTTP `429 queue_full` (F21). |
 | `assembly_lines.worktree_cleanup` | `"on-finish" \| "retain-on-failure"` | No | `"on-finish"` | Whether to remove a line's `git-worktree` immediately on completion or retain failed worktrees up to `failed_worktree_hours` (S12, F21). |
+| `assembly_lines.queue_gate` | `"wait-merge" \| "stack"` | No | `"wait-merge"` | Serial tasks: wait for the previous PR to merge before starting, or stack on the open PR branch (`max_stack_depth`, default `3`, max `5`). Parallel tasks are not gated (Q1). |
+| `assembly_lines.on_conflict` | `"rebase" \| "requeue" \| "fail"` | No | `"rebase"` | When the trusted branch moved: daemon rebase + full re-verify (textual conflict falls back to requeue), requeue from the new head, or fail. `max_conflict_retries` default `2` (Q2). |
 | `template` | `{ id, version?, source?, stack? }` | No | — | Origin template metadata (`builtin`, `factory`, `bay`, `git`) and `lang`/`framework`/`app_type` stack (F19). |
 
 ### 2.2 `harnesses`
@@ -185,7 +187,6 @@ When a stage with `role: release` (or `deploy`) finishes successfully, FaktriOS 
 - **`policy`:**
   - `allow_remote_trigger` (default `false`): Remote factories may trigger runs only when `true` (and within factory ceiling, S5).
   - `allow_remote_config` (default `false`): Remote factories may push allowlisted non-secret config overrides only when `true` (and within factory ceiling, S5, S9).
-  - `max_concurrent_runs` (default `1`, *deprecated alias*): Upper bound retained for compatibility; superseded by `bay.assembly_lines.max_lines`. Effective limit is `min(max_lines, max_concurrent_runs, [security.ceilings].max_assembly_lines_per_bay)` (F21).
   - `redact_secrets` (default `true`): Scrubs known secret values before logs, prompts, `data_payload`, chat history, notifications, memory, and handoff payloads (S11).
   - `immutable_paths` (default `[]`): Control/checker paths snapshotted from `bay.repo.trusted_branch`; any `role: build` edit hard-fails (`immutable_path_modified`) without entering repair loops (`faktri.yml` and `.faktri/**` are always implicitly immutable, S4, S13, N5).
   - `protected_paths` (default `[]`): Dependency/manifest paths (e.g., `package.json`, `Cargo.toml`, `go.mod`) whose edits by `role: build` pause **before `role: verify`** for human diff approval (`protected_path_change`, S16, N2, N5) instead of hard-failing.

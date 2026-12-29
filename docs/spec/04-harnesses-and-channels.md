@@ -106,13 +106,23 @@ flowchart LR
 #### Scheduling & Isolation Rules
 1. **Serial FIFO default (`execution_mode: "queue"`):** At most **one** `queue`-mode task executes per Bay at any time, strictly in FIFO order, so continuous task assignments execute predictably one by one.
 2. **Parallel opt-in (`execution_mode: "parallel"` / `--parallel`):** Allocates a free Assembly Line (`line-2`, `line-3`, …) with its own `.faktri/worktrees/<bay_id>/<line_id>-<run_id>` and sandbox, running concurrently alongside active tasks up to the effective line limit:
-   `effective_max_lines = min(bay.assembly_lines.max_lines, policy.max_concurrent_runs, [security.ceilings].max_assembly_lines_per_bay)` (also bounded globally by `[security.limits].max_total_assembly_lines`).
+   `effective_max_lines = min(bay.assembly_lines.max_lines, [security.ceilings].max_assembly_lines_per_bay)` (also bounded globally by `[security.limits].max_total_assembly_lines`). `max_lines` defaults to `1`, so set it to `2` or more to enable parallel lines. The old `policy.max_concurrent_runs` setting was removed (Q4); `faktri validate` rejects it with a hint to use `bay.assembly_lines.max_lines`.
 3. **Overflow & fairness:** When all lines are busy (`active_lines == effective_max_lines`), incoming `parallel` tasks wait in the Bay's overflow queue (`Queued`, `queue_reason: "assembly_lines_full"`) instead of failing. As soon as a line frees, the scheduler dispatches fairly in FIFO order across serial (when no serial task is running) and parallel queues so neither starves. Submissions exceeding `max_queue_depth` return HTTP **`429 queue_full`**.
-4. **`awaiting_merge` releases the line (N4):** When `wait_for_merge: true` pauses a run in `awaiting_merge` after opening a PR, the build worktree is cleaned up and the Assembly Line slot returns to `idle`. When the PR merges, the post-merge `verify`/`release`/`deploy` phase re-acquires a free line at `merge_commit` ahead of newly queued tasks.
+4. **`awaiting_merge` frees the line but not the serial gate (N4, Q1):** When `wait_for_merge: true` pauses a run in `awaiting_merge`, its worktree is cleaned up and the Assembly Line slot returns to `idle`, so parallel tasks can use it. The **serial queue**, however, follows `assembly_lines.queue_gate`, so a task that builds on the previous one never starts from old code:
+   - `wait-merge` *(default)*: the next `queue`-mode task stays `Queued` (`queue_reason: "awaiting_merge:<run_id>"`) until the previous PR merges, then starts from the fresh `trusted_branch` head. If that PR is closed, rejected, or hits `merge_timeout`, the gate opens with a `previous_task_unlanded` notice and the next task starts from `trusted_branch`.
+   - `stack`: the next task starts from the **open PR branch head** (`base_commit` = previous branch head, `stack_parent_run_id` set) and opens a **stacked PR** targeting the previous branch, up to `max_stack_depth` (default `3`, further tasks wait). Stacked PRs merge strictly base-first; when the base merges, the daemon rebases the stacked branch onto `trusted_branch`, retargets its PR, and re-verifies (rule 9). If the base PR is closed, rejected, or its release is withdrawn, the stacked tasks go back to the head of the queue (`retry_reason: stack_base_lost`) and rebuild from `trusted_branch`.
+   - Per-task override: `faktri run --stack` or `--wait-merge`. `parallel` tasks are never gated; they branch from the current `trusted_branch` head and rely on rule 9.
+   - The post-merge `release`/`deploy` phase re-acquires a free line at `merge_commit` ahead of newly queued tasks.
 5. **Per-repo Git mutex (`repo_git_lock`):** All `git worktree add/remove/prune` and `git fetch` operations sharing a repository serialize behind a per-repo mutex so parallel Assembly Lines never collide on `.git/index.lock`.
 6. **Per-environment deploy mutex:** `role: deploy` stages targeting the same `(bay_id, environment)` serialize under an environment mutex so parallel lines never overwrite the same live environment concurrently.
 7. **`in-place` guard:** Bays using `workspace.strategy: "in-place"` cannot configure `max_lines > 1` or `default_mode: "parallel"` (`faktri validate` fails with exit code `2`).
 8. **Shared daily budgets & pause semantics (F5, F13, N14):** `budget.max_daily_usd` and `max_daily_tokens` aggregate atomically across all active Assembly Lines. Pausing a Bay stops dispatching from both serial and parallel queues while in-flight lines drain cleanly (unless `--cancel-running`).
+9. **Base moved: rebase, re-verify, or requeue (Q2):** The daemon compares the run branch with `trusted_branch` before the `land` commit, while a PR is `awaiting_merge` (including when the platform reports it not mergeable), and after a stacked base merges. When the base moved, `assembly_lines.on_conflict` decides:
+   - `rebase` *(default)*: the **daemon** (never the build agent) rebases the branch onto the new head under `repo_git_lock` and force-pushes with lease only to its own `landing.branch_prefix` branch. A clean rebase **invalidates earlier verification**: every `role: verify` stage re-runs on the rebased tree, and the `run_review` `bound_digest` is recomputed (S16), so the approver sees the new tree before merge. A textual conflict falls back to `requeue`.
+   - `requeue`: the worktree is discarded and the task returns to the **head** of its queue (`retry_reason: base_moved`) and restarts from the new `trusted_branch` head. A scrubbed read-only `.faktri/run-context/conflict-feedback.json` (conflicted paths, upstream commit subjects; untrusted data) lets the build agent resolve it.
+   - `fail`: the land stage fails `base_conflict` immediately.
+   Attempts are capped by `max_conflict_retries` (default `2`); beyond that the run fails `base_conflict` and notifies. Spend from retries counts toward budgets (F13).
+10. **Authority is re-checked when a queued run starts (Q3):** A task can wait for hours, so admission is evaluated again at dequeue time and again before the post-merge `release`/`deploy` phase. A run starts only if **all** hold: (a) the initiating principal still exists, is not disabled, and still holds the required bay-scoped role (service identities: still valid, trigger still enabled, manifest hash still trusted, S13); (b) every approval it depends on is still `granted`, unexpired, and digest-matched (S16); (c) the source handoff is not `withdrawn` or superseded, and still the accepted handoff for its link (N3); (d) the bay and factory are not paused and ceilings still allow the run (S5). Otherwise the run is `canceled` with `cancel_reason` of `principal_revoked`, `role_lost`, `approval_expired`, `handoff_withdrawn`, `handoff_superseded`, or `policy_changed`, audited (S17) and notified. The `authz_snapshot` stored at enqueue time is for audit only and is never used as authority. See [09 — S1.8](09-security-and-governance.md).
 
 #### SQLite Schema (`assembly_lines` & `runs` Scheduling Columns)
 
@@ -131,7 +141,13 @@ CREATE TABLE assembly_lines (
 --   execution_mode TEXT NOT NULL DEFAULT 'queue' CHECK (execution_mode IN ('queue', 'parallel'))
 --   assembly_line  TEXT           -- assigned line_id while active
 --   queue_position INTEGER        -- FIFO position while Queued (NULL when running/finished)
---   queue_reason   TEXT           -- e.g. 'serial_busy', 'assembly_lines_full', 'bay_paused'
+--   queue_reason   TEXT           -- e.g. 'serial_busy', 'assembly_lines_full', 'bay_paused', 'awaiting_merge:<run_id>'
+--   base_commit    TEXT           -- commit the worktree was created from (Q1, Q2)
+--   stack_parent_run_id TEXT      -- set when queue_gate: stack (Q1)
+--   retry_reason   TEXT           -- 'base_moved' | 'stack_base_lost' (Q1, Q2)
+--   conflict_retries INTEGER NOT NULL DEFAULT 0
+--   cancel_reason  TEXT           -- 'principal_revoked' | 'role_lost' | 'approval_expired' | 'handoff_withdrawn' | 'handoff_superseded' | 'policy_changed' (Q3)
+--   authz_snapshot TEXT           -- audit-only record of who/what authorized the enqueue (Q3)
 --   enqueued_at    TEXT NOT NULL
 ```
 

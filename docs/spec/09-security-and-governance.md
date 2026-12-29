@@ -92,6 +92,10 @@ Set during `faktri admin init --profile solo|team` (defaults to `solo` for singl
 - **One-time recovery key:** `faktri admin init` prints a 256-bit offline recovery key **once** and stores only its Argon2id/SHA-256 hash in SQLite `recovery_keys`. (`team` factories may also configure multiple `admin` principals or an OIDC admin group.)
 - **Recovery command:** `faktri admin recover --user <id>` requires the daemon to be **stopped** and prompts for the offline recovery key. On match it grants/restores `admin`, **immediately rotates the recovery key**, appends a signed `admin_break_glass_recovery` event to `audit_events` (exported to any external anchor, R15), and emits a high-priority alert to security channels on next daemon start.
 
+### 1.8 Authority Is Re-Checked When a Queued Run Starts (Q3)
+
+Queued tasks and runs paused in `awaiting_merge` can outlive the permission that created them. Authorization is therefore **evaluated at start, not only at enqueue**: before a run leaves `Queued`, and again before its post-merge `release`/`deploy` phase, the daemon re-verifies (a) the initiating principal still exists, is enabled, and holds the required bay/environment-scoped role (N7), or for service identities that the identity, trigger, and trusted manifest hash are still valid (S13); (b) every approval the run relies on is `granted`, unexpired, and matches its `bound_digest` (S16); (c) the source handoff is not withdrawn or superseded and remains the accepted handoff (N3, N11); and (d) pauses (N14) and factory ceilings (S5) still permit it. A failed check cancels the run with a `cancel_reason` and an `audit_events` row; the enqueue-time `authz_snapshot` is evidence only and never grants anything. A `withdraw` additionally cancels already queued runs immediately rather than waiting for their turn.
+
 ---
 
 ## S2 — Outside Data Is Never Code (Injection Prevention)

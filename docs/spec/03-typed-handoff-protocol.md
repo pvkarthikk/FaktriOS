@@ -276,7 +276,7 @@ CREATE TABLE handoff_receipts (
 When a Dependent Bay subscribing to `on: [..., withdraw]` receives a withdrawal:
 1. **Verify origin matches superseded release (N11):** Look up `supersedes_handoff_id` in `handoffs` and confirm `withdraw.source.factory_id == original.source_factory_id && withdraw.source.bay_id == original.source_bay_id`. Mismatches are rejected with `403 withdraw_origin_mismatch` and logged to `audit_events` (S17).
 2. **Evict from `latest_handoffs` (N3):** Mark `handoffs.withdrawn = 1` for `supersedes_handoff_id`. If `latest_handoffs` currently points to it for `(target_bay_id, dep_alias)`, immediately roll back to the most recent prior approved, non-withdrawn handoff (or delete the row so sibling-triggered runs see `present: false, withdrawn: true`).
-3. Any unstarted `awaiting_approval`, `waiting_sync`, or `paused_queued` deliveries referencing `supersedes_handoff_id` are canceled immediately.
+3. Any unstarted `awaiting_approval`, `waiting_sync`, or `paused_queued` deliveries referencing `supersedes_handoff_id` are canceled immediately. **Queued runs (Q3):** any `Queued` run started from `supersedes_handoff_id` is canceled with `cancel_reason: handoff_withdrawn`, and an in-flight run from it is stopped before its next `land`, `release`, or `deploy` stage. Start-time admission re-checks this as a backstop (see [04](04-harnesses-and-channels.md) §3.1 rule 10).
 4. If the original release already ran, the Bay executes any matching `role: rollback` stage (`when: "trigger.event == 'withdraw'"`, routed through `verify` and `land` via `needs_policy: allow-skipped`, N13) and returns a receipt with `outcome: "rolled_back"`.
 
 ---

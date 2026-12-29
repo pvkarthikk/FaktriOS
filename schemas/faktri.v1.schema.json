@@ -713,6 +713,32 @@
           "enum": ["on-finish", "retain-on-failure"],
           "default": "on-finish",
           "description": "When to remove an assembly line's `git-worktree` after a run finishes (bounded by `failed_worktree_hours`, S12)."
+        },
+        "queue_gate": {
+          "type": "string",
+          "enum": ["wait-merge", "stack"],
+          "default": "wait-merge",
+          "description": "How the next serial (`queue`-mode) task starts while the previous task's PR is awaiting merge: `wait-merge` holds it until the PR merges; `stack` starts it from the open PR branch and opens a stacked PR (Q1)."
+        },
+        "max_stack_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 5,
+          "default": 3,
+          "description": "Maximum number of stacked open PRs when `queue_gate: stack` (Q1)."
+        },
+        "on_conflict": {
+          "type": "string",
+          "enum": ["rebase", "requeue", "fail"],
+          "default": "rebase",
+          "description": "What happens when the trusted branch moved before landing or merge: daemon rebase then full re-verify (falling back to requeue on a textual conflict), requeue from the new head, or fail (Q2)."
+        },
+        "max_conflict_retries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5,
+          "default": 2,
+          "description": "Maximum automatic rebase/requeue attempts per task before failing with `base_conflict` (Q2)."
         }
       }
     },
@@ -1435,12 +1461,6 @@
           "type": "boolean",
           "default": false,
           "description": "Permit authorized remote factories to push non-secret config overrides to this bay."
-        },
-        "max_concurrent_runs": {
-          "type": "integer",
-          "minimum": 1,
-          "default": 1,
-          "description": "Deprecated alias / upper bound superseded by `bay.assembly_lines.max_lines`. Effective limit is `min(max_lines, max_concurrent_runs, [security.ceilings].max_assembly_lines_per_bay)` (F21)."
         },
         "redact_secrets": {
           "type": "boolean",

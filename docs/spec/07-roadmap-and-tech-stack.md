@@ -153,6 +153,37 @@ Before adding more controls or features, every existing security control (`S1–
 
 **Summary:** `10` `v1-core` · `4` `later`
 
+### 4.4 Base Product Capabilities (`B1–B14`)
+
+The tables above tier controls and features. This table tiers the **base product** itself, so `v1-core` is one complete, shippable scope.
+
+| ID | Capability | Tier | Milestone / Scope Note |
+| --- | --- | :---: | --- |
+| `B1` | Bay manifest, `faktri validate`, `register`, `trust` | `v1-core` | M1 |
+| `B2` | Single-bay run engine (flow DAG, stage roles, retries, budgets, logs) | `v1-core` | M1 |
+| `B3` | Typed handoffs (envelope, ledger, `deps`, replay, local signing) | `v1-core` | M2 |
+| `B4` | Bay Manager runtime (status, `faktri chat` in CLI, interview) | `v1-core` | M2 |
+| `B5` | Factory Manager runtime (bay interview and wiring, CLI chat) | `v1-core` | M2 |
+| `B6` | Web UI and manager chat workspace | `later` | M4 (`S18`) |
+| `B7` | Harnesses: `shell`, `docker`, `git-land`, `human-gate`, `claude-code`, `codex` | `v1-core` | M1 (`acp` is `G13`, M2) |
+| `B8` | Harnesses: `openhands` and the `custom` stdio plugin protocol | `later` | M3 |
+| `B9` | Triggers: `cli`, `cron`, `git` via local polling | `v1-core` | M1 (`cli`); M2 (`cron`, `git`) |
+| `B10` | Triggers: signed git/generic webhooks and Slack/Discord/Telegram | `later` | M3 |
+| `B11` | Notifications: `cli:stdout` and generic webhook | `v1-core` | M2 (Slack/Discord/Telegram `later`, M3) |
+| `B12` | Federation: pairing, remote handoffs, remote chat and config | `later` | M3 (`S6`–`S9`, `F16`) |
+| `B13` | Guided bay setup interview with three starter templates | `v1-core` | M2 (full catalog is `F19`, `later`) |
+| `B14` | SQLite state store, migrations, hash-chained audit | `v1-core` | M1 |
+
+**Summary:** `10` `v1-core` · `4` `later`
+
+### 4.5 Reference Examples & Exit Tests
+
+| Example | Tier | Use |
+| --- | :---: | --- |
+| [`examples/core-only/`](../../examples/core-only/README.md) (`api-service` → `web-client`) | `v1-core` only | **M1 and M2 exit tests.** `faktri validate --tier v1-core` must pass on it. |
+| [`examples/payments-api`](../../examples/payments-api/faktri.yml) | showcase | Uses `later` features: `F7` withdraw, `F11` monorepo paths, `F12` environments, `F14` reminders and digest, `F20` memory/evolve, `G6`, `G7`, `G9`, `G10`, Slack (`B10`, `B11`). |
+| [`examples/web-app`](../../examples/web-app/faktri.yml) | showcase | Uses `later` features: `F7` withdraw subscription, `F11` monorepo paths, remote dep `build-box/design-tokens` (`B12`), Slack. |
+
 ---
 
 ## 5. Phased Implementation Roadmap
@@ -160,7 +191,7 @@ Before adding more controls or features, every existing security control (`S1–
 ### M0 — Spec & Schema Freeze *(Current)*
 - Modular `docs/spec/` suite (`01`–`12`) covering Manager Agents, Chat UI, Security **S1–S21** & **N1–N21**, Review Fixes **R1–R16** & Consistency Fixes **C1–C5**, Features **F1–F21**, and Adoption/Contract Differentiators **G1–G14**, plus `USERGUIDE.md`.
 - `schemas/faktri.v1.schema.json`, `schemas/handoff-envelope.v1.schema.json`, `schemas/handoff-receipt.v1.schema.json`, `schemas/template.v1.schema.json`, and `schemas/evolution-proposal.v1.schema.json` finalized.
-- Concrete examples (`payments-api` → `web-app`, `handoff-sample.json`, `receipt-sample.json`, `examples/templates/rust-tauri-desktop.template.json`, `evolution-proposal-sample.json`).
+- Concrete examples (`examples/core-only/` v1-core reference, plus showcase `payments-api` → `web-app`, `handoff-sample.json`, `receipt-sample.json`, `examples/templates/rust-tauri-desktop.template.json`, `evolution-proposal-sample.json`).
 - **Exit criterion:** Schema, tier matrix, and terminology agreed with zero open structural contradictions.
 
 ### M1 — Lean `v1-core` Single-Bay Runner (Linux/macOS)
@@ -172,7 +203,7 @@ Before adding more controls or features, every existing security control (`S1–
 ### M2 — `v1-core` Local Multi-Bay & Managers
 - Local cross-bay handoffs (`outputs`, JCS SHA-256, secret scan, `handoffs`, `replay`), `deps_sync` (`any`/`all`, **F3**), `when` conditions (**F4**), `pause`/`resume` (**F5**), result receipts (**F6**), `faktri plan` (**F8**), `simulate-handoff` (**F9**), per-run/daily budgets + `faktri metrics` (**F13**), remaining contract adapters (`protobuf`/`graphql`/`ts-types`, **G2**), local **Downstream Pre-Flight** (**G3**), **One-Sided Adoption** watchers (**G4**), and **Migration Briefs** (**G5**).
 - Local **Bay Manager** & **Factory Manager** runtimes (`svc_manager:*`, taint lock `N10`, `faktri.msg/v1`, `faktri chat`).
-- **Exit criterion:** `payments-api` runs `preflight` (`"1 of 1 dependents pass"`), releases a validated envelope with a `migration_brief` to `web-app` (which also watches unmanaged `stripe-sdk`), and receipts report `"1 of 1 dependents green"`.
+- **Exit criterion:** Using only [`examples/core-only/`](../../examples/core-only/README.md) (`faktri validate --tier v1-core` green), `api-service` runs `preflight` (`"1 of 1 dependents pass"`), releases a validated envelope with a `migration_brief` to `web-client` (which stacks its next task on the open PR), and receipts report `"1 of 1 dependents green"`. The showcase examples are validated against the schemas but are not part of this test.
 - **Reach & trust (`G8`, `G11`, `G12`, `G13`, `G14`, `S21`):** PR impact report, GitHub Issues intake/write-back, `faktri discover`, ACP harness (protocol v1), and release badges; local `faktri trace`.
 
 ### M3 — `later`: Ops, Platform, Federation & MCP
