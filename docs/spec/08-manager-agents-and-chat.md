@@ -60,7 +60,7 @@ flowchart TB
   2. **Its local Factory Manager** (receives config/handoff directives and reports status upward).
 - **Owns & Knows:**
   - Its Bay's `faktri.yml`, stages, harnesses, workspaces, budgets, and local policy.
-  - Live **run status**, active/queued/failed runs, and scrubbed stage logs.
+  - Live **run status**, active **Assembly Lines** (`line-1..line-N`, `git-worktree` slots), **Task Queue** (`queue` vs. `parallel`, F21), and scrubbed stage logs.
   - **Inputs**, **outputs**, and emitted/received `HandoffEnvelope` payloads.
   - **Handoff triggers**, upstream dependency health, pending approvals, and contract mismatches.
 - **Hard Boundary:** A Bay Manager **never** communicates directly with External Factory Managers or reaches into sibling Bays outside typed handoffs and coordination through the Factory Manager.
@@ -165,7 +165,7 @@ All communication between a Factory Manager and a Bay Manager (or between two Fa
 | `configure_handoff` | FM → BM | Add, update, or remove a `deps[]` binding, reaction mode (`notify`/`approve`/`auto`), `input_schema`, or `map`. |
 | `query_status` | FM → BM | Request current run status, inputs, outputs, triggers, pending approvals, or recent errors. |
 | `dispatch_handoff` | FM → BM | Route an incoming validated `HandoffEnvelope` (local or remote) to the owning Bay Manager. |
-| `request_run` | FM → BM | Request that the Bay Manager start a Run (`run`, `release`, or `deploy`) with validated inputs. |
+| `request_run` | FM → BM | Request that the Bay Manager enqueue a Run (`run`, `release`, or `deploy`) with validated inputs and optional `execution_mode: "queue" \| "parallel"` (default `"queue"`, F21). |
 | `status_report` | BM → FM | Structured snapshot of Bay health, active runs, latest outputs, and dependency states. |
 | `handoff_emitted` | BM → FM | Report that the Bay sealed and emitted a `release` or `deploy` `HandoffEnvelope`. |
 | `approval_needed` | BM → FM | Escalate a paused `gate` stage or `mode: approve` handoff delivery for operator awareness. |
@@ -268,8 +268,9 @@ CREATE TABLE manager_messages (
 
 ---
 
-## 5. Manager Operational Capabilities (F6, F7, F8, F14, F19, F20)
+## 5. Manager Operational Capabilities (F6, F7, F8, F14, F19, F20, F21)
 
+- **Continuous Task Queueing & Parallel Assembly Lines (F21):** Users can assign multiple tasks continuously in chat to a Bay Manager (or via the Factory Manager). By default tasks enqueue in serial FIFO order (`execution_mode: "queue"`), executing one by one. Asking for a task *"in parallel"* sets `execution_mode: "parallel"`, allocating another free `git-worktree` Assembly Line up to `bay.assembly_lines.max_lines` (and reporting queue positions when lines are full).
 - **Guided Bay Creation & Configuration Interviews (F19):** The **Factory Manager** interviews users step-by-step to create and wire new Bays (using shipped or user-supplied factory templates across languages, frameworks, and app types), previews a validated `faktri.yml` diff, and delegates ownership via `create_bay`. Each **Bay Manager** also interviews users directly to configure or evolve its own Bay using bay/factory/built-in templates. See [11 — Bay Templates & Guided Onboarding](11-bay-templates-and-onboarding.md).
 - **Memory & Governed Self-Evolution (F20):** Each Bay Manager and Factory Manager maintains its own 3-tier memory (`episodic`, `semantic`, `procedural`). Once accumulated evidence crosses configured thresholds (`min_episodes`, `min_confidence`, `min_impact_pct`), a Bay Manager escalates a structured `EvolutionProposal` (`faktri.evolve/v1`) to the Factory Manager via `evolution_proposed`; the Factory Manager reviews cross-bay impact and presents an interactive proposal card to the user (and runs the same loop across factory-wide data). Privileged changes set `requires_admin: true` (S5), and managers never silently self-modify. See [12 — Memory & Governed Self-Evolution](12-memory-and-evolution.md).
 - **Receipt Rollup Summaries (F6):** Bay Managers report live `"X of Y dependents green"` receipt status for every release/deploy; Factory Managers summarize cross-bay rollups directly in chat.

@@ -57,9 +57,9 @@ To prevent unreviewed or self-approved agentic output from cascading across depe
 
 | Strategy | Behavior | When to Use |
 | --- | --- | --- |
-| `git-worktree` *(default)* | Creates `.faktri/worktrees/<run_id>` from the target commit/branch using `git worktree add`. Cleans up automatically on completion (configurable retain-on-failure bounded by `failed_worktree_hours`, S12). | Parallel runs, safe agent edits, zero corruption of developer's working tree. |
+| `git-worktree` *(default)* | Creates `.faktri/worktrees/<bay_id>/<line_id>-<run_id>` from the target commit/branch using `git worktree add` (serialized by `repo_git_lock`). Cleans up automatically on completion or PR wait (configurable `worktree_cleanup: retain-on-failure` bounded by `failed_worktree_hours`, S12, F21). | Parallel assembly lines, safe agent edits, zero corruption of developer's working tree. |
 | `ephemeral-dir` | Copies or clones into a fresh temp directory under `.faktri/runs/<run_id>`. | Non-git bays or fully clean builds. |
-| `in-place` | Executes directly inside the Bay's root directory (forces `max_concurrent_runs: 1`). | Local developer workflows with explicit opt-in only. |
+| `in-place` | Executes directly inside the Bay's root directory (forces `assembly_lines.max_lines: 1` and forbids `default_mode: parallel`, F21). | Local developer workflows with explicit opt-in only. |
 
 Because a Git worktree isolates branches but **not the host OS**, **EVERY stage executing commands or files from the workspace** (`build`, `verify`, `release`, `deploy`, `rollback`) MUST run inside `bay.workspace.sandbox` (`isolation: container` or `os-sandbox`, default `container`, **N1**). Only daemon-internal built-ins (`builtin/human-gate`, `builtin/git-land`) run outside the sandbox without executing workspace code:
 - **Allowed mounts:** Run worktree (`rw`), `.faktri/run-context/` (`ro`), and `sandbox.read_only_paths` (`ro`). All declared output, schema, artifact, and workdir paths are strictly contained inside the workspace root with symlink-escape checks (**S15**).
@@ -67,6 +67,52 @@ Because a Git worktree isolates branches but **not the host OS**, **EVERY stage 
 - **Network:** Default `allowlist` limited to `sandbox.allowed_hosts` (or `none`). Fork PR runs also block loopback, metadata (`169.254.169.254`), and RFC 1918 CIDRs (**S13**).
 
 See [09 — Security & Governance](09-security-and-governance.md#s3--agents-get-the-minimum-least-privilege-sandboxing) for full enforcement details.
+
+### 3.1 Bay Task Queue & Parallel Assembly Lines (F21)
+
+Operators can assign tasks **continuously** to a Bay without waiting for the previous run to finish. By default every task enters the Bay's **serial FIFO queue** (`execution_mode: "queue"`) so the Bay works one-by-one. Tasks explicitly marked **`parallel`** allocate another free **Assembly Line** (`line-1` .. `line-N`), each running in its own isolated **`git-worktree`** and sandbox up to `bay.assembly_lines.max_lines`.
+
+```mermaid
+flowchart LR
+    In["Continuous Tasks (CLI / Chat / API / Trigger / Handoff / MCP)"] --> Sched["Bay Task Scheduler"]
+    Sched -- "mode: queue (default)" --> SQ["Serial FIFO Queue (1 active at a time)"]
+    Sched -- "mode: parallel" --> PQ["Parallel Overflow Queue"]
+    SQ --> L1["Assembly Line 1 (git-worktree + sandbox)"]
+    PQ --> L2["Assembly Line 2 (git-worktree + sandbox)"]
+    PQ --> LN["Assembly Line N (up to max_lines)"]
+```
+
+#### Scheduling & Isolation Rules
+1. **Serial FIFO default (`execution_mode: "queue"`):** At most **one** `queue`-mode task executes per Bay at any time, strictly in FIFO order, so continuous task assignments execute predictably one by one.
+2. **Parallel opt-in (`execution_mode: "parallel"` / `--parallel`):** Allocates a free Assembly Line (`line-2`, `line-3`, …) with its own `.faktri/worktrees/<bay_id>/<line_id>-<run_id>` and sandbox, running concurrently alongside active tasks up to the effective line limit:
+   `effective_max_lines = min(bay.assembly_lines.max_lines, policy.max_concurrent_runs, [security.ceilings].max_assembly_lines_per_bay)` (also bounded globally by `[security.limits].max_total_assembly_lines`).
+3. **Overflow & fairness:** When all lines are busy (`active_lines == effective_max_lines`), incoming `parallel` tasks wait in the Bay's overflow queue (`Queued`, `queue_reason: "assembly_lines_full"`) instead of failing. As soon as a line frees, the scheduler dispatches fairly in FIFO order across serial (when no serial task is running) and parallel queues so neither starves. Submissions exceeding `max_queue_depth` return HTTP **`429 queue_full`**.
+4. **`awaiting_merge` releases the line (N4):** When `wait_for_merge: true` pauses a run in `awaiting_merge` after opening a PR, the build worktree is cleaned up and the Assembly Line slot returns to `idle`. When the PR merges, the post-merge `verify`/`release`/`deploy` phase re-acquires a free line at `merge_commit` ahead of newly queued tasks.
+5. **Per-repo Git mutex (`repo_git_lock`):** All `git worktree add/remove/prune` and `git fetch` operations sharing a repository serialize behind a per-repo mutex so parallel Assembly Lines never collide on `.git/index.lock`.
+6. **Per-environment deploy mutex:** `role: deploy` stages targeting the same `(bay_id, environment)` serialize under an environment mutex so parallel lines never overwrite the same live environment concurrently.
+7. **`in-place` guard:** Bays using `workspace.strategy: "in-place"` cannot configure `max_lines > 1` or `default_mode: "parallel"` (`faktri validate` fails with exit code `2`).
+8. **Shared daily budgets & pause semantics (F5, F13, N14):** `budget.max_daily_usd` and `max_daily_tokens` aggregate atomically across all active Assembly Lines. Pausing a Bay stops dispatching from both serial and parallel queues while in-flight lines drain cleanly (unless `--cancel-running`).
+
+#### SQLite Schema (`assembly_lines` & `runs` Scheduling Columns)
+
+```sql
+CREATE TABLE assembly_lines (
+  bay_id      TEXT NOT NULL,
+  line_id     TEXT NOT NULL,  -- line-1 .. line-N
+  state       TEXT NOT NULL CHECK (state IN ('idle', 'busy', 'draining')),
+  run_id      TEXT,
+  worktree    TEXT,
+  acquired_at TEXT,
+  PRIMARY KEY (bay_id, line_id)
+);
+
+-- Scheduling columns added to `runs`:
+--   execution_mode TEXT NOT NULL DEFAULT 'queue' CHECK (execution_mode IN ('queue', 'parallel'))
+--   assembly_line  TEXT           -- assigned line_id while active
+--   queue_position INTEGER        -- FIFO position while Queued (NULL when running/finished)
+--   queue_reason   TEXT           -- e.g. 'serial_busy', 'assembly_lines_full', 'bay_paused'
+--   enqueued_at    TEXT NOT NULL
+```
 
 ---
 

@@ -44,9 +44,10 @@ FaktriOS ships **CLI-first (Phase 1)** followed by a **local self-hosted Web UI 
 | `faktri pause` | `--factory \| --bay <id> \| --link <src->dst> [--cancel-running] [--reason <text>]` | Pause execution (graceful drain or `--cancel-running`); admin pause cannot be lifted by operators (F5, N14). |
 | `faktri resume` | `--factory \| --bay <id> \| --link <src->dst>` | Resume a paused scope and drain queued handoffs in order (`admin` required if paused by `admin`, F5, N14). |
 | `faktri graph` | `[--format ascii\|dot\|mermaid\|json] [--include-remote]` | Render the multi-bay and multi-factory dependency graph with reaction modes, conditions, and pause badges. |
-| `faktri run` | `<bay-id> [--input <json\|@file>] [--ref <git-ref>] [--dry-run] [--wait]` | Start a Bay run via the `cli` trigger (or validate plan without executing using `--dry-run`). |
-| `faktri release` | `<bay-id> [--ref <git-ref>] [--input <json\|@file>] [--wait]` | Execute a Bay's flow through its `role: release` stage and emit a typed `release` handoff. |
-| `faktri deploy` | `<bay-id> [--ref <git-ref>] [--input <json\|@file>] [--wait]` | Execute a Bay's flow through its `role: deploy` stage and emit a typed `deploy` handoff. |
+| `faktri run` | `<bay-id> [--input <json\|@file>] [--ref <git-ref>] [--mode queue\|parallel \| --parallel] [--dry-run] [--wait]` | Start a Bay run via `cli` trigger (defaults to `queue` one-by-one; `--parallel` allocates a free Assembly Line, F21). |
+| `faktri release` | `<bay-id> [--ref <git-ref>] [--input <json\|@file>] [--mode queue\|parallel \| --parallel] [--wait]` | Execute a Bay's flow through its `role: release` stage and emit a typed `release` handoff (F21). |
+| `faktri deploy` | `<bay-id> [--ref <git-ref>] [--input <json\|@file>] [--mode queue\|parallel \| --parallel] [--wait]` | Execute a Bay's flow through its `role: deploy` stage and emit a typed `deploy` handoff (F21). |
+| `faktri queue` | `<bay-id> [list \| cancel <run-id>]` | Inspect active Assembly Lines (`line-1..line-N`) and FIFO waiting queue for a Bay, or cancel a queued task (`operator`+, F21). |
 | `faktri approve` | `<approval-id> [--expected-digest <sha>] [--note <text>]` | Approve a paused `gate`, `mode: approve` handoff, or `protected_path_change` diff bound to its frozen digest (human-only CLI/UI/chat, never MCP; S1, S16, N2, N5). |
 | `faktri reject` | `<approval-id> [--reason <text>]` | Reject a paused gate, handoff, or protected-file diff (human `approver`/`admin`, S1, N2). |
 | `faktri replay` | `<handoff-id> [--bay <bay-id>]` | Re-dispatch an immutable stored `HandoffEnvelope` to a Dependent Bay (or retry a dead-letter delivery). |
@@ -56,7 +57,7 @@ FaktriOS ships **CLI-first (Phase 1)** followed by a **local self-hosted Web UI 
 | `faktri doctor` | `[--fix]` | Diagnose SQLite integrity, audit chain (S17), key expiry (S6), orphaned worktrees, sandbox readiness, harness CLIs, ACLs, clock skew, and queues (F15). |
 | `faktri backup` | `create [--out <path>] \| restore <file> [--dry-run] [--confirm-state-rollback]` | **`admin`-only** mandatory encrypted SQLite backup and rollback-checked audited restore (F15, S12, N20). |
 | `faktri mcp serve` | `[--stdio \| --http <addr>] [--bay <id>]` | Run authenticated MCP server **capped at `operator`** (no gate approvals, port `7422` blocked in sandboxes; F18, N2). |
-| `faktri status` | `[bay-id] [--approvals] [--dlq] [--paused] [--remotes]` | Show active runs, repair rounds, receipt rollups (`2 of 3 green`), approvals, paused queues, DLQ, and remotes. |
+| `faktri status` | `[bay-id] [--lines] [--queue] [--approvals] [--dlq] [--paused] [--remotes]` | Show active runs, Assembly Lines (`--lines`), queued tasks (`--queue`), repair rounds, receipt rollups (`2 of 3 green`), approvals, paused queues, DLQ, and remotes (F21). |
 | `faktri logs` | `<run-id> [--stage <id>] [--round <n>] [--follow]` | Stream or inspect scrubbed stdout/stderr logs for a local or remote run (per repair round). |
 | `faktri chat` | `[bay-id] [--factory <id>] [--ask <prompt>]` | Chat with the local Factory Manager (default), a Bay Manager (`<bay-id>`), or a paired External Factory Manager (`--factory`). |
 | `faktri daemon` | `start \| stop \| status` | Manage the local FaktriOS daemon (scheduler, webhook listener, outbox/inbox worker, federation stream). |
@@ -84,7 +85,7 @@ The Web UI is a single-page app compiled to static assets and embedded inside th
 | **Memory & Evolution Center** | Scoped episodic timeline, distilled semantic facts with confidence bars, versioned playbooks, threshold-gated Evolution Proposal Cards (`Evidence`, `Diff`, `Projected Impact`), and active trial scorecards with revert (F20). |
 | **Inter-Manager Transcript Inspector** | Audited side panel showing live `Factory Manager ↔ Bay Manager` and `Factory Manager ↔ External Factory Manager` (`faktri.msg/v1`) exchanges. |
 | **Multi-Factory Topology DAG & Cascade Preview** | Interactive graph grouping Bays by Factory node (local + remote); edges show `release`/`deploy`/`withdraw`, `when` filter, `notify`/`approve`/`auto`, **Pause/Resume toggle with queued count badge** (F5), and **Cascade Preview** overlay (F8). |
-| **Bay Flow Inspector & Environment Promotion** | Visual DAG of a single Bay's stages (`build`, `verify`, `gate`, `land`, `release`, `deploy`, `rollback`), `repair` loop indicator, `produces`/`consumes` artifacts (F10), and **Environment Promotion Pipeline** (`staging` → `production`, F12). |
+| **Bay Flow Inspector, Assembly Lines & Task Queue** | Visual DAG of a single Bay's stages (`build`, `verify`, `gate`, `land`, `release`, `deploy`, `rollback`), live **Assembly Lines (`line-1..line-N`)** side-by-side (each showing its `git-worktree`, stage, and budget), interactive **Task Queue** (continuous submission in `queue` or `parallel` mode, cancel queued tasks, F21), `repair` loop indicator, `produces`/`consumes` artifacts (F10), and **Environment Promotion Pipeline** (`staging` → `production`, F12). |
 | **Handoff Ledger & Receipt Rollup Viewer** | Searchable timeline of emitted/received `HandoffEnvelope` records, **Receipt Rollup Badges (`2 of 3 dependents green`, F6)**, SHA-256 + Ed25519 badge, structured `approver` provenance, **Withdraw**, and **Replay**. |
 | **Cost & Delivery Dashboard** | Per-bay and per-day spend vs. budgets, lead time, failure rate, first-pass vs. repair recovery rate, and approval wait times (F13). |
 | **Approval & Escalation Inbox** | Unified queue for (a) paused `gate` stages / `mode: approve` handoffs with reminder/escalation timers (F14) and (b) **Admin Privilege Escalation** requests (`pending_admin_approval`, `admin` only, S5). |
@@ -125,7 +126,9 @@ Served over a Unix domain socket (`~/.faktri/faktri.sock`, mode `0600`) on Linux
 | `/api/v1/bays/{id}/withdraw` | `POST` | Emit a `withdraw` envelope superseding a prior release (`operator`+, F7). |
 | `/api/v1/bays/{id}/promote` | `POST` | Promote a verified build to the next environment (`operator`+, F12). |
 | `/api/v1/graph` | `GET` | Return nodes, edges, pause badges, cycle status, and contract compatibility badges. |
-| `/api/v1/bays/{id}/runs` | `GET` / `POST` | List runs or trigger a new run for a Bay (`operator`+ for `POST`). |
+| `/api/v1/bays/{id}/runs` | `GET` / `POST` | List runs or enqueue a new run for a Bay (`execution_mode: "queue" \| "parallel"`, default `"queue"`; `operator`+ for `POST`, F21). |
+| `/api/v1/bays/{id}/queue` | `GET` | List active Assembly Lines (`line-1..line-N`) and waiting task queue for a Bay (`viewer`+, F21). |
+| `/api/v1/bays/{id}/queue/{run_id}` | `DELETE` | Cancel a pending queued task before it starts (`operator`+, F21). |
 | `/api/v1/runs/{id}` | `GET` | Run detail, stage statuses, repair rounds, landing PR metadata, artifacts, and emitted outputs. |
 | `/api/v1/runs/{id}/cancel` | `POST` | Cancel an active run (`operator`+). |
 | `/api/v1/handoffs` | `GET` | Filterable handoff ledger (direction, bay, event, status). |

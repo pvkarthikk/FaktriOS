@@ -48,6 +48,10 @@ Unknown top-level keys are rejected (`additionalProperties: false`) so typos are
 | `workspace.workdir` | `string` | No | `"."` | Relative subdirectory inside the workspace (no `..`/absolute/symlink escape, S15). |
 | `workspace.sandbox` | `{ isolation, network, allowed_hosts?, read_only_paths? }` | No | `container` / `allowlist` | OS/container boundary isolating **ALL** workspace-executing stages (`build`, `verify`, `release`, `deploy`, `rollback`), blocking host FS, daemon sockets/pipes, and loopback ports `7421`/`7422` (S3, N1, N2). |
 | `landing` | `{ strategy, wait_for_merge?, credential_ref?, branch_prefix?, merge_method?, draft_pr?, commit_signoff?, delete_branch_on_merge? }` | No | `pr-only` / `wait_for_merge: true` / `faktri/` / `squash` | How verified build edits become branches, commits, PRs, and merges using an OS-keystore bot account (`credential_ref`, N21); pauses in `awaiting_merge` before `release`/`deploy` run from `merge_commit` (F1, N4). |
+| `assembly_lines.max_lines` | `integer` (`>= 1`) | No | `1` | Max simultaneous Assembly Lines (each in its own isolated `git-worktree` and sandbox), clamped by `[security.ceilings].max_assembly_lines_per_bay` and `[security.limits].max_total_assembly_lines`. `workspace.strategy: "in-place"` forbids `max_lines > 1` (F21). |
+| `assembly_lines.default_mode` | `"queue" \| "parallel"` | No | `"queue"` | Default task mode when none is specified (`queue` runs one-by-one in FIFO order; `parallel` allocates another free line up to `max_lines`). `in-place` forbids `"parallel"` (F21). |
+| `assembly_lines.max_queue_depth` | `integer` (`>= 1`) | No | `50` | Max pending tasks allowed in this Bay's queues before new submissions return HTTP `429 queue_full` (F21). |
+| `assembly_lines.worktree_cleanup` | `"on-finish" \| "retain-on-failure"` | No | `"on-finish"` | Whether to remove a line's `git-worktree` immediately on completion or retain failed worktrees up to `failed_worktree_hours` (S12, F21). |
 | `template` | `{ id, version?, source?, stack? }` | No | — | Origin template metadata (`builtin`, `factory`, `bay`, `git`) and `lang`/`framework`/`app_type` stack (F19). |
 
 ### 2.2 `harnesses`
@@ -83,6 +87,7 @@ Stages may also reference built-in shorthand identifiers (`shell`, `docker`, `gi
 | `filter` | `string` | No | Optional predicate expression on trigger metadata. |
 | `allow_fork_prs` | `boolean` | No | Defaults to `false`. When `true`, fork PRs run zero-secret builds using `trusted_branch` manifest only (S13). |
 | `ignore_faktri_commits` | `boolean` | No | Defaults to `true`. Skips `git` pushes authored or merged by FaktriOS (`Faktri-Run:` / `landed_commits`) to prevent loops (N4). |
+| `execution_mode` | `"queue" \| "parallel"` | No | Defaults to `bay.assembly_lines.default_mode` (`"queue"`). Controls whether runs from this trigger serialize one-by-one or allocate a free parallel Assembly Line (F21). |
 | `enabled` | `boolean` | No | Defaults to `true`. |
 
 ### 2.4 `deps` & `deps_sync` (Cross-Bay Wiring)
@@ -94,7 +99,7 @@ Each item in `deps[]` binds this Dependent (Parent) Bay to an upstream Provider 
 | `bay` | `bayRef` | Yes | — | Local `<bay-id>` or remote `<factory-id>/<bay-id>`. |
 | `alias` | `slug` | No | derived from `bay` | Alias exposing this dependency inside `.faktri/run-context/inputs.json` and `when` predicates. |
 | `on` | `("release" \| "deploy" \| "withdraw")[]` | Yes | — | Non-empty unique list of upstream events that fire this link (F7 adds `withdraw`). |
-| `events` | `{ release?, deploy?, withdraw? }` | Conditional | — | Per-event overrides (`mode`, `when`, `input_schema`, `map`, `notify_channels`, `debounce`, `approve_supersede`, `concurrency`) so `withdraw` and `release` use distinct schemas and modes (N11). Required if top-level `mode` is omitted. |
+| `events` | `{ release?, deploy?, withdraw? }` | Conditional | — | Per-event overrides (`mode`, `when`, `input_schema`, `map`, `notify_channels`, `debounce`, `approve_supersede`, `concurrency`, `execution_mode`) so `withdraw` and `release` use distinct schemas and modes (N11, F21). Required if top-level `mode` is omitted. |
 | `mode` | `"notify" \| "approve" \| "auto"` | Conditional | — | Default reaction policy (clamped by factory `[security.ceilings].max_dep_mode`, S5). Required if `events` is omitted. |
 | `when` | `string` | No | — | Safe condition predicate evaluated against the incoming envelope (e.g., `"$.payload.environment == 'production'"`). Non-matches become `filtered_out` (F4). |
 | `required` | `boolean` | No | `false` | In `deps_sync.strategy: any`, requires at least one historical handoff from this dep before runs can start (F3). |
@@ -104,6 +109,7 @@ Each item in `deps[]` binds this Dependent (Parent) Bay to an upstream Provider 
 | `debounce` | `duration` | No | `0s` | Coalesces burst events for `auto`/`notify` modes only; **never** mutates an open `mode: approve` payload (S16). |
 | `approve_supersede` | `"supersede" \| "queue"` | No | `"supersede"` | On newer arrival while an approval is pending: `supersede` invalidates the old approval and opens a new one; `queue` holds it separately (S16). |
 | `concurrency` | `"queue" \| "cancel-previous" \| "drop"` | No | `"queue"` | Policy when a new handoff arrives while a run triggered by this same dependency is still running. |
+| `execution_mode` | `"queue" \| "parallel"` | No | `"queue"` | Inherits `bay.assembly_lines.default_mode`; determines whether runs triggered by this dependency queue serially or allocate a parallel Assembly Line (F21). |
 
 **`deps_sync` (F3):**
 - `strategy`: `"any"` *(default)* triggers immediately when any dependency fires and hydrates sibling deps from their latest known handoff (`present`, `fresh`, `mapped`); `"all"` waits until every alias in `wait_for` has delivered a fresh handoff.
@@ -165,7 +171,7 @@ When a stage with `role: release` (or `deploy`) finishes successfully, FaktriOS 
 - **`policy`:**
   - `allow_remote_trigger` (default `false`): Remote factories may trigger runs only when `true` (and within factory ceiling, S5).
   - `allow_remote_config` (default `false`): Remote factories may push allowlisted non-secret config overrides only when `true` (and within factory ceiling, S5, S9).
-  - `max_concurrent_runs` (default `1`): Per-bay concurrency ceiling.
+  - `max_concurrent_runs` (default `1`, *deprecated alias*): Upper bound retained for compatibility; superseded by `bay.assembly_lines.max_lines`. Effective limit is `min(max_lines, max_concurrent_runs, [security.ceilings].max_assembly_lines_per_bay)` (F21).
   - `redact_secrets` (default `true`): Scrubs known secret values before logs, prompts, `data_payload`, chat history, notifications, memory, and handoff payloads (S11).
   - `immutable_paths` (default `[]`): Control/checker paths snapshotted from `bay.repo.trusted_branch`; any `role: build` edit hard-fails (`immutable_path_modified`) without entering repair loops (`faktri.yml` and `.faktri/**` are always implicitly immutable, S4, S13, N5).
   - `protected_paths` (default `[]`): Dependency/manifest paths (e.g., `package.json`, `Cargo.toml`, `go.mod`) whose edits by `role: build` pause **before `role: verify`** for human diff approval (`protected_path_change`, S16, N2, N5) instead of hard-failing.

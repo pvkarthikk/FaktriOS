@@ -55,6 +55,7 @@ flowchart LR
 | **Factory** | Local daemon hosting a registry of Bays, credentials, SQLite ledger, HTTP/WS API, and remote peer table. Identified by a unique `factory_id` slug and Ed25519 keypair. | Persistent node config (`~/.faktri/config.toml` or `$FAKTRI_HOME`). |
 | **Factory Manager** | Single manager agent per Factory. Configures Bays and cross-bay handoffs; talks **only** to users, local Bay Managers, and external Factory Managers (never bypasses Bay Managers to run stages directly). | Configured in `~/.faktri/config.toml`; messages stored in SQLite. |
 | **Bay** | A single repo/project directory containing `faktri.yml`. Owns its `manager`, `harnesses`, `triggers`, `deps`, `inputs`, `outputs`, `flow`, `notifications`, and `policy`. | Registered in a Factory; version-controlled in Git. |
+| **Assembly Line** | One isolated execution slot (`line-1` .. `line-N`) inside a Bay, each running a single task inside its own `git-worktree` and sandbox up to `bay.assembly_lines.max_lines` (F21). | Tracked in SQLite `assembly_lines`; worktree cleaned on finish or merge wait. |
 | **Bay Manager** | Dedicated owner agent per Bay. Owns its Bay, knows live status/inputs/outputs/handoff triggers, and talks directly to users and its Factory Manager (never directly to external Factory Managers). | Configured via `manager:` in `faktri.yml` (or inherited default). |
 | **Principal** | Authenticated human identity with scoped RBAC roles (`factory`, `bay`, `environment`; no self-approval, N7) or fixed-scope non-human service identity (`svc_cron`, `svc_git`, `svc_handoff`, `svc_manager`; never `approver`/`admin`, N6). | Stored in SQLite `principals`, `principal_role_bindings` & `sessions`. |
 | **PauseState** | Operator/admin pause scope targeting a `factory`, `bay`, or single `dep` link with defined trigger semantics and admin pause lock (F5, N14). | Stored in SQLite `pause_states`. |
@@ -101,11 +102,13 @@ stateDiagram-v2
     WaitingApproval --> Queued : Approved by approver/admin
     WaitingApproval --> Rejected : Rejected or timed out
     Pending --> Queued : mode=auto or direct trigger
-    Queued --> Running : Sandboxed workspace ready + slot acquired
+    Queued --> Running : Assembly line acquired + sandboxed worktree ready (F21)
     Running --> Repairing : verify failed with repair loop (F2)
     Repairing --> Running : Repair round started (max_rounds)
-    Repairing --> Failed : max_rounds exhausted or protected_path_modified
+    Repairing --> Failed : max_rounds exhausted or immutable_path_modified
     Running --> Landing : role=land (branch / PR / merge, F1)
+    Landing --> AwaitingMerge : PR opened (frees assembly line, N4)
+    AwaitingMerge --> Queued : PR merged (re-acquires line at merge_commit)
     Landing --> Running : Landed (commit SHA bound)
     Landing --> Failed : Merge conflict / push error
     Running --> WaitingApproval : Reached gate stage

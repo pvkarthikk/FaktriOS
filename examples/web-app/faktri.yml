@@ -29,6 +29,11 @@ bay:
     commit_signoff: true
     delete_branch_on_merge: true
     credential_ref: git-landing-default
+  assembly_lines:
+    max_lines: 3
+    default_mode: queue
+    max_queue_depth: 50
+    worktree_cleanup: on-finish
 
 harnesses:
   codex-builder:
@@ -262,7 +267,6 @@ notifications:
 policy:
   allow_remote_trigger: false
   allow_remote_config: true
-  max_concurrent_runs: 2
   redact_secrets: true
   immutable_paths:
     - faktri.yml

@@ -75,15 +75,16 @@ See [09 — Security & Governance](09-security-and-governance.md) for the author
 ## 4. Phased Implementation Roadmap
 
 ### M0 — Spec & Schema Freeze *(Current)*
-- Modular `docs/spec/` suite (`01`–`12`) covering Manager Agents, Chat UI, Security **S1–S20** & **N1–N21**, and Features **F1–F20**, plus `USERGUIDE.md`.
+- Modular `docs/spec/` suite (`01`–`12`) covering Manager Agents, Chat UI, Security **S1–S20** & **N1–N21**, and Features **F1–F21**, plus `USERGUIDE.md`.
 - `schemas/faktri.v1.schema.json`, `schemas/handoff-envelope.v1.schema.json`, `schemas/handoff-receipt.v1.schema.json`, `schemas/template.v1.schema.json`, and `schemas/evolution-proposal.v1.schema.json` finalized.
 - Concrete examples (`payments-api` → `web-app`, `handoff-sample.json`, `receipt-sample.json`, `examples/templates/rust-tauri-desktop.template.json`, `evolution-proposal-sample.json`).
 - **Exit criterion:** Schema and terminology agreed with zero open structural contradictions.
 
 ### M1 — Authenticated CLI, Sandboxed Runner, Repair Loop, Artifacts & Landing
-- `faktri admin init`, `login`, `logout`, `whoami`, `users grant|revoke`, `keys`, `trust`, `audit`, `data purge`, `init`, `bay create`, `template add|update|diff|upgrade`, `register [--scan]`, `validate`, `graph`, `run`, `promote`, `pause [--cancel-running]`, `resume`, `doctor`, `backup create|restore`, `status`, `logs`.
+- `faktri admin init`, `login`, `logout`, `whoami`, `users grant|revoke`, `keys`, `trust`, `audit`, `data purge`, `init`, `bay create`, `template add|update|diff|upgrade`, `register [--scan]`, `validate`, `graph`, `run`, `queue`, `promote`, `pause [--cancel-running]`, `resume`, `doctor`, `backup create|restore`, `status`, `logs`.
 - Scoped human RBAC + no self-approval (N7), fixed-scope service identities (N6), Safe Defaults registration gate (N8), mandatory auth on Unix socket & Windows Named Pipe (F17), OS keystore (S6), mandatory encrypted admin-only backups (S12, N20), append-only hash-chained `audit_events` (S17), and `doctor` (F15).
 - 8 curated v1 combos + `compatible_with` rules + `admin`-pinned Git template packs + 3-way upgrades (F19, N15, N16, N18, N19).
+- **Bay Task Queue & Parallel Assembly Lines (`git-worktree`):** default serial FIFO queueing (`execution_mode: queue`), opt-in parallel Assembly Lines (`--parallel`) up to `bay.assembly_lines.max_lines`, `faktri queue`, per-repo Git mutex, per-env deploy mutex, and `awaiting_merge` slot release (F21).
 - `git-worktree` (monorepo `repo.root` + path filters, F11) + universal stage sandboxing blocking `7421`/`7422` (S3, N1, N2), trusted `verify` & `trusted_branch` / fork-PR isolation (S4, S13), two-tier `immutable_paths` vs. approval-gated `protected_paths` (N5), pinned plugins/images (S14), path containment & offline schemas (S15), `needs_policy` skipped stages (N13), `produces`/`consumes` artifacts (F10), `environments` promotion (F12), `git-land` with OS-keystore bot token (`credential_ref`, N21) + `wait_for_merge` + `ignore_faktri_commits` (F1, N4), bounded `repair` loops (F2), and human-only `human-gate` with bound approvals (S16, N2).
 - Per-bay **Bay Manager** runtime (`svc_manager:*`, N6) with daemon repo detection (`/api/v1/repo/detect`, N17), taint-gated mutation lock (N10), provider allowlist, universal redaction, budgets, & bay configuration interview (`faktri chat <bay-id>`, F19, S11, S19).
 - **Exit criterion:** One monorepo Bay created via template or guided interview executes end-to-end `build → verify (with repair) → land → gate → release → promote` locally with authenticated RBAC, `audit verify`, and `doctor` green.

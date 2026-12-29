@@ -268,6 +268,35 @@ Latest release: v2.4.0 (01JGF9A8M3K2Q7W9X5Z1B4C6D8)
 
 The returned receipt matches [`examples/receipt-sample.json`](examples/receipt-sample.json).
 
+### Continuous Task Queueing & Parallel Assembly Lines (`--parallel`)
+
+Assign tasks continuously to a bay without waiting. By default they **queue** and execute **one-by-one** in FIFO order; pass `--parallel` to spin up another isolated `git-worktree` **Assembly Line** (up to `bay.assembly_lines.max_lines`, which is `2` on `payments-api`):
+
+```bash
+# Task 1 starts immediately on line-1 (default mode: queue)
+$ faktri run payments-api --input @task-refunds.json
+Enqueued run-20261229-0101 on payments-api (mode: queue) -> started on line-1
+  worktree: .faktri/worktrees/payments-api/line-1-run-20261229-0101
+
+# Task 2 defaults to queue -> waits one-by-one behind Task 1
+$ faktri run payments-api --input @task-webhooks.json
+Enqueued run-20261229-0102 on payments-api (mode: queue) -> queued at position #1 (serial_busy)
+
+# Task 3 marked parallel -> allocates line-2 immediately in its own git-worktree
+$ faktri run payments-api --input @task-hotfix.json --parallel
+Enqueued run-20261229-0103 on payments-api (mode: parallel) -> started on line-2
+  worktree: .faktri/worktrees/payments-api/line-2-run-20261229-0103
+
+# Inspect active Assembly Lines (2/2 busy) and waiting tasks
+$ faktri queue payments-api
+Bay: payments-api (assembly_lines: 2/2 busy | default_mode: queue | max_queue_depth: 50)
+  ACTIVE LINES:
+    line-1  run-20261229-0101  queue     stage: implement      worktree: .../line-1-run-20261229-0101
+    line-2  run-20261229-0103  parallel  stage: verify-tests   worktree: .../line-2-run-20261229-0103
+  WAITING QUEUE:
+    #1      run-20261229-0102  queue     reason: serial_busy
+```
+
 ---
 
 ## 5. Talk to Your Managers
@@ -523,5 +552,5 @@ With `--bay web-app`, the MCP session has least-privilege access only to `web-ap
 ## Next Steps
 
 - [README.md](README.md) — High-level pitch and overview
-- [Specification Index (`docs/spec/README.md`)](docs/spec/README.md) — Full architecture, schemas, security controls (S1–S5), and features (F1–F20)
+- [Specification Index (`docs/spec/README.md`)](docs/spec/README.md) — Full architecture, schemas, security controls (S1–S20), and features (F1–F21)
 - [Reference Examples (`examples/`)](examples/) — Complete `faktri.yml` manifests, handoff envelope, receipt, template, and evolution proposal samples

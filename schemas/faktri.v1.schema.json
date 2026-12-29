@@ -185,6 +185,9 @@
         "landing": {
           "$ref": "#/$defs/landing"
         },
+        "assembly_lines": {
+          "$ref": "#/$defs/assemblyLines"
+        },
         "template": {
           "$ref": "#/$defs/bayTemplate"
         }
@@ -309,6 +312,40 @@
           "type": "string",
           "minLength": 1,
           "description": "Named OS-keystore Git landing credential profile used solely by daemon `builtin/git-land` (never exposed to sandboxes, N21)."
+        }
+      }
+    },
+    "executionMode": {
+      "type": "string",
+      "enum": ["queue", "parallel"],
+      "default": "queue",
+      "description": "Task execution mode: `queue` runs one-by-one in FIFO order (default); `parallel` allocates another free assembly line (`git-worktree`) up to `bay.assembly_lines.max_lines` (F21)."
+    },
+    "assemblyLines": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Per-bay task queueing and parallel assembly line (`git-worktree`) configuration (F21).",
+      "properties": {
+        "max_lines": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Maximum simultaneous assembly lines (isolated `git-worktree` slots) allowed for this bay, clamped by `[security.ceilings].max_assembly_lines_per_bay`."
+        },
+        "default_mode": {
+          "$ref": "#/$defs/executionMode"
+        },
+        "max_queue_depth": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 50,
+          "description": "Maximum number of pending tasks waiting in this bay's queues before returning HTTP 429 `queue_full`."
+        },
+        "worktree_cleanup": {
+          "type": "string",
+          "enum": ["on-finish", "retain-on-failure"],
+          "default": "on-finish",
+          "description": "When to remove an assembly line's `git-worktree` after a run finishes (bounded by `failed_worktree_hours`, S12)."
         }
       }
     },
@@ -451,6 +488,9 @@
           "default": true,
           "description": "Ignore inbound `git` pushes authored or merged by FaktriOS (`Faktri-Run:` trailer or `landed_commits` ledger) to prevent self-triggering loops (N4)."
         },
+        "execution_mode": {
+          "$ref": "#/$defs/executionMode"
+        },
         "enabled": {
           "type": "boolean",
           "default": true
@@ -494,6 +534,9 @@
         "concurrency": {
           "type": "string",
           "enum": ["queue", "cancel-previous", "drop"]
+        },
+        "execution_mode": {
+          "$ref": "#/$defs/executionMode"
         }
       }
     },
@@ -575,6 +618,9 @@
           "enum": ["queue", "cancel-previous", "drop"],
           "default": "queue",
           "description": "Behavior when a new upstream event arrives while a previous run triggered by this dependency is active."
+        },
+        "execution_mode": {
+          "$ref": "#/$defs/executionMode"
         },
         "when": {
           "type": "string",
@@ -985,7 +1031,7 @@
           "type": "integer",
           "minimum": 1,
           "default": 1,
-          "description": "Maximum simultaneous runs allowed for this bay."
+          "description": "Deprecated alias / upper bound superseded by `bay.assembly_lines.max_lines`. Effective limit is `min(max_lines, max_concurrent_runs, [security.ceilings].max_assembly_lines_per_bay)` (F21)."
         },
         "redact_secrets": {
           "type": "boolean",

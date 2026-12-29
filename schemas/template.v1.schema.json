@@ -118,6 +118,10 @@
         "landing": {
           "type": "object"
         },
+        "assembly_lines": {
+          "type": "object",
+          "description": "Default bay.assembly_lines configuration (max_lines, default_mode, max_queue_depth) for bays created from this template (F21)."
+        },
         "harnesses": {
           "type": "object"
         },

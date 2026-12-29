@@ -159,13 +159,14 @@ allowed_model_providers = ["anthropic", "openai"] # S11
 allowed_egress_hosts = ["api.anthropic.com", "api.openai.com", "registry.npmjs.org", "proxy.golang.org", "sum.golang.org", "crates.io", "static.crates.io", "pypi.org", "files.pythonhosted.org"] # N16
 max_daily_usd = 100.0                 # F13 daily spend cap ceiling
 max_manager_daily_usd = 20.0          # S19 manager spend cap ceiling
+max_assembly_lines_per_bay = 4        # F21 max parallel git-worktree assembly lines per bay
 ```
 
 Effective runtime permissions are always `min(bay_manifest_value, factory_ceiling)`.
 
 ### 5.2 Safe Defaults, Registration Gate (N8) & Approved Privilege Baseline
 
-A new Bay starts from **Factory Safe Defaults**: `manager.autonomy: supervised`, `deps[].mode: notify | approve`, `sandbox: container / allowlist` (default stack hosts only), `landing: pr-only`, `wait_for_merge: true`, `ignore_faktri_commits: true`, `allow_remote_*: false`, `allow_fork_prs: false`, `allow_agent_secrets: false`, `redact_secrets: true`, zero external `custom` plugins, and zero unpinned images.
+A new Bay starts from **Factory Safe Defaults**: `manager.autonomy: supervised`, `deps[].mode: notify | approve`, `bay.assembly_lines.max_lines: 1`, `bay.assembly_lines.default_mode: queue`, `sandbox: container / allowlist` (default stack hosts only), `landing: pr-only`, `wait_for_merge: true`, `ignore_faktri_commits: true`, `allow_remote_*: false`, `allow_fork_prs: false`, `allow_agent_secrets: false`, `redact_secrets: true`, zero external `custom` plugins, and zero unpinned images.
 
 - **Admin gate at registration (N8):** An `operator` registering a new Bay (`faktri register` / `bay create`) whose manifest exceeds Safe Defaults — **even if below `[security.ceilings]`** — enters `pending_admin_approval` until an `admin` approves (`faktri policy approve <bay-id>`). Removing and re-registering a Bay retains tombstoned baseline history in `audit_events` and re-evaluates from Safe Defaults so re-registration can never bypass admin approval.
 
@@ -240,7 +241,7 @@ When both peer scope `configure` and Bay `policy.allow_remote_config: true` are 
 | **Dependencies** | `deps[].debounce` (bounded `0s`–`1h`) | `deps[].mode`, `deps[].bay`, `deps[].when`, `deps[].input_schema`, `deps[].approve_supersede` |
 | **Harnesses** | `harnesses.<name>.model` (within `policy.allowed_model_providers` & ceiling), tightening `timeout` (reducing only) | `type`, `command`, `argv`, `prompt`, `plugin`, `plugin_sha256`, `image`, `args`, `env`, `secrets` |
 | **Notifications** | Adding non-security notification channels | Removing `on_failure`/`on_approval_needed`/`reminders` or lowering escalation settings |
-| **Governance & Runtime** | *(none)* | `policy.*`, `bay.repo.*`, `bay.workspace.*` (`sandbox`), `bay.landing.*`, `flow[].role`/`needs`/`allow_failure`/`allow_agent_secrets`, `environments.*`, `manager.autonomy`, raising `budget.*`, `memory.*`, `evolve.*` |
+| **Governance & Runtime** | *(none)* | `policy.*`, `bay.repo.*`, `bay.workspace.*` (`sandbox`), `bay.landing.*`, `bay.assembly_lines.*`, `flow[].role`/`needs`/`allow_failure`/`allow_agent_secrets`, `environments.*`, `manager.autonomy`, raising `budget.*`, `memory.*`, `evolve.*` |
 
 Every remote overlay change is attributed to both the peer factory identity and remote request metadata in `audit_events` (S17).
 
@@ -381,6 +382,8 @@ max_log_bytes_per_stage = 10485760   # 10 MiB scrubbed log cap (truncate + marke
 max_artifact_bytes = 104857600  # 100 MiB per stage artifact (F10)
 max_chat_message_bytes = 65536  # 64 KiB per chat message
 max_cascade_depth = 8           # max hops via source.cascade_depth
+max_total_assembly_lines = 16   # F21 global factory cap across all bays
+max_queue_depth_per_bay = 50    # F21 max queued tasks per bay before HTTP 429
 ```
 
 - **Cascade depth enforcement:** Every derived handoff increments `source.cascade_depth = incoming.source.cascade_depth + 1` and preserves `source.root_run_id`. Any envelope exceeding `max_cascade_depth` is halted (`cascade_limit_exceeded`), preventing infinite ping-pong loops across bays or federated factories.

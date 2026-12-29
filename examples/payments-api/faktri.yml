@@ -29,6 +29,11 @@ bay:
     commit_signoff: true
     delete_branch_on_merge: true
     credential_ref: git-landing-default
+  assembly_lines:
+    max_lines: 2
+    default_mode: queue
+    max_queue_depth: 50
+    worktree_cleanup: on-finish
 
 budget:
   max_usd: 10.0
@@ -251,7 +256,6 @@ notifications:
 policy:
   allow_remote_trigger: true
   allow_remote_config: false
-  max_concurrent_runs: 1
   redact_secrets: true
   immutable_paths:
     - faktri.yml

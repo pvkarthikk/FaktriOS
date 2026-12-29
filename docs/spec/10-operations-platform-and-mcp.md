@@ -183,7 +183,8 @@ FaktriOS exposes its authenticated daemon actions as a **Model Context Protocol 
 | `get_receipts` | `viewer` | Fetch result receipts and `"X of Y green"` rollup (F6). |
 | `get_metrics` | `viewer` | Query spend, lead time, failure rate, and budgets (F13). |
 | `start_bay_interview` | `operator` | Start a Factory Manager or Bay Manager guided onboarding interview (F19). |
-| `trigger_run` | `operator` | Start a `run`, `release`, or `deploy` for a Bay. |
+| `trigger_run` | `operator` | Start or enqueue a `run`, `release`, or `deploy` for a Bay (`execution_mode: "queue" \| "parallel"`, default `"queue"`, F21). |
+| `get_bay_queue` | `viewer` | Inspect active Assembly Lines (`line-1..line-N`) and FIFO waiting task queue for a Bay (F21). |
 | `simulate_handoff` | `operator` | Test a dependent Bay from a JSON payload file (F9). |
 | `withdraw_release` | `operator` | Emit a `withdraw` event superseding a prior release (F7). |
 | `promote_env` | `operator` | Request promotion of a Bay run/commit to the next environment (human approval gates still apply, F12, N2). |
