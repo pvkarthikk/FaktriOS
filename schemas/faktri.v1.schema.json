@@ -1,0 +1,483 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://faktrios.dev/schemas/faktri.v1.schema.json",
+  "title": "FaktriOS Bay Manifest (faktri/v1)",
+  "description": "Declarative manifest defining a FaktriOS Bay, its harnesses, triggers, upstream dependencies, typed JSON Schema inputs/outputs, execution flow, notifications, and governance policy.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "bay", "flow"],
+  "properties": {
+    "apiVersion": {
+      "const": "faktri/v1",
+      "description": "Manifest schema version identifier."
+    },
+    "bay": {
+      "$ref": "#/$defs/bay"
+    },
+    "harnesses": {
+      "type": "object",
+      "description": "Named harness configurations available to stages in this bay's flow.",
+      "propertyNames": {
+        "$ref": "#/$defs/slug"
+      },
+      "additionalProperties": {
+        "$ref": "#/$defs/harness"
+      }
+    },
+    "triggers": {
+      "type": "array",
+      "description": "Inbound triggers and channels that can start runs for this bay.",
+      "items": {
+        "$ref": "#/$defs/trigger"
+      }
+    },
+    "deps": {
+      "type": "array",
+      "description": "Upstream provider bays (local or remote) whose release/deploy events notify or trigger this dependent (parent) bay.",
+      "items": {
+        "$ref": "#/$defs/dependency"
+      }
+    },
+    "inputs": {
+      "description": "JSON Schema (inline object or relative $ref) validating input payloads for manual or channel-triggered runs.",
+      "oneOf": [
+        {
+          "type": "object",
+          "description": "Inline JSON Schema object or $ref pointer."
+        }
+      ]
+    },
+    "outputs": {
+      "$ref": "#/$defs/outputs"
+    },
+    "flow": {
+      "type": "array",
+      "description": "Ordered DAG of stages executed inside this bay.",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/stage"
+      }
+    },
+    "notifications": {
+      "$ref": "#/$defs/notifications"
+    },
+    "policy": {
+      "$ref": "#/$defs/policy"
+    }
+  },
+  "$defs": {
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+      "description": "Lowercase alphanumeric slug (3-64 chars, hyphens allowed internally)."
+    },
+    "bayRef": {
+      "type": "string",
+      "pattern": "^([a-z0-9][a-z0-9-]{1,62}[a-z0-9]/)?[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+      "description": "Local bay ID (`<bay-id>`) or remote factory-qualified bay ID (`<factory-id>/<bay-id>`)."
+    },
+    "duration": {
+      "type": "string",
+      "pattern": "^([0-9]+(ms|s|m|h))+$",
+      "description": "Duration string such as `30s`, `5m`, `1h30m`, or `500ms`."
+    },
+    "semver": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$",
+      "description": "Semantic version string (e.g. `1.0.0`)."
+    },
+    "bay": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/slug"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Human-readable display name for this bay."
+        },
+        "description": {
+          "type": "string",
+          "description": "Short summary of the bay's responsibility."
+        },
+        "repo": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "url": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Git repository URL or local path."
+            },
+            "default_branch": {
+              "type": "string",
+              "default": "main",
+              "description": "Default branch used when triggering runs without an explicit ref."
+            }
+          }
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "workspace": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "strategy": {
+              "type": "string",
+              "enum": ["git-worktree", "ephemeral-dir", "in-place"],
+              "default": "git-worktree",
+              "description": "Isolation strategy for each bay run."
+            },
+            "workdir": {
+              "type": "string",
+              "description": "Relative working directory inside the workspace."
+            }
+          }
+        }
+      }
+    },
+    "harness": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "type": "string",
+          "enum": ["shell", "docker", "claude-code", "codex", "openhands", "custom"],
+          "description": "Adapter implementation used to execute stages referencing this harness."
+        },
+        "image": {
+          "type": "string",
+          "description": "OCI container image (used by `docker` harness)."
+        },
+        "command": {
+          "type": "string",
+          "description": "Executable or shell binary path."
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Default CLI arguments passed to the harness."
+        },
+        "model": {
+          "type": "string",
+          "description": "Default model identifier for agentic harnesses."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Non-secret environment variables applied to stages using this harness."
+        },
+        "timeout": {
+          "$ref": "#/$defs/duration"
+        },
+        "plugin": {
+          "type": "string",
+          "description": "Plugin binary or JSON-RPC adapter path (used by `custom` harness)."
+        }
+      }
+    },
+    "trigger": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "type"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/slug"
+        },
+        "type": {
+          "type": "string",
+          "enum": ["cli", "git", "webhook", "cron", "slack", "discord", "telegram"],
+          "description": "Inbound channel/trigger type."
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Event names accepted by this trigger (e.g. `push`, `pull_request`, `tag`, `mention`)."
+        },
+        "branch": {
+          "type": "string",
+          "description": "Branch glob filter for git triggers."
+        },
+        "schedule": {
+          "type": "string",
+          "description": "Cron expression (used by `cron` trigger)."
+        },
+        "channel": {
+          "type": "string",
+          "description": "Chat channel identifier (used by `slack`, `discord`, `telegram`)."
+        },
+        "filter": {
+          "type": "string",
+          "description": "Optional predicate expression filtering inbound events."
+        },
+        "enabled": {
+          "type": "boolean",
+          "default": true
+        }
+      }
+    },
+    "dependency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["bay", "on", "mode"],
+      "properties": {
+        "bay": {
+          "$ref": "#/$defs/bayRef"
+        },
+        "alias": {
+          "$ref": "#/$defs/slug",
+          "description": "Local alias referencing this upstream dependency inside expressions."
+        },
+        "on": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": ["release", "deploy"]
+          },
+          "description": "Upstream lifecycle events that notify this dependent bay."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["notify", "approve", "auto"],
+          "description": "Reaction policy when the upstream bay emits a matching event."
+        },
+        "input_schema": {
+          "description": "Consumer-side JSON Schema (inline object or relative file path) validating the incoming handoff payload.",
+          "oneOf": [
+            { "type": "object" },
+            { "type": "string", "minLength": 1 }
+          ]
+        },
+        "map": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Mapping of local input keys to JSONPath/dot-path expressions against the incoming envelope (e.g. `$.payload.api_version`)."
+        },
+        "notify_channels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "description": "Channels alerted when this dependency fires (especially in `notify` or `approve` mode)."
+        },
+        "debounce": {
+          "$ref": "#/$defs/duration",
+          "description": "Coalesce burst events from the upstream bay within this window before starting a run."
+        },
+        "concurrency": {
+          "type": "string",
+          "enum": ["queue", "cancel-previous", "drop"],
+          "default": "queue",
+          "description": "Behavior when a new upstream event arrives while a previous run triggered by this dependency is active."
+        }
+      }
+    },
+    "outputContract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "source", "schema"],
+      "properties": {
+        "version": {
+          "$ref": "#/$defs/semver",
+          "description": "Semantic version of this output contract."
+        },
+        "source": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Relative path inside the workspace where the emitted JSON payload file is written (e.g. `.faktri/outputs/release.json`)."
+        },
+        "schema": {
+          "description": "JSON Schema Draft 2020-12 definition (inline object or relative path to a `.schema.json` file).",
+          "oneOf": [
+            { "type": "object" },
+            { "type": "string", "minLength": 1 }
+          ]
+        }
+      }
+    },
+    "outputs": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Typed output contracts emitted when this bay completes a release or deploy lifecycle event.",
+      "properties": {
+        "release": {
+          "$ref": "#/$defs/outputContract"
+        },
+        "deploy": {
+          "$ref": "#/$defs/outputContract"
+        }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_tokens": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Maximum token budget permitted for an agentic stage."
+        },
+        "max_usd": {
+          "type": "number",
+          "exclusiveMinimum": 0,
+          "description": "Maximum monetary spend (USD) permitted for an agentic stage."
+        }
+      }
+    },
+    "stage": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "role", "harness"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/slug"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "role": {
+          "type": "string",
+          "enum": ["build", "verify", "gate", "release", "deploy"],
+          "description": "Stage responsibility class. `build` stages may be agentic; `verify` stages must be deterministic or human-gated."
+        },
+        "harness": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of a configured harness in `harnesses`, or a built-in harness identifier such as `shell`, `docker`, or `human-gate`."
+        },
+        "needs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/slug"
+          },
+          "uniqueItems": true,
+          "description": "Stage IDs within this bay that must succeed before this stage runs."
+        },
+        "command": {
+          "type": "string",
+          "description": "Shell command executed by deterministic harnesses."
+        },
+        "prompt": {
+          "type": "string",
+          "description": "Instruction prompt passed to agentic harnesses (supports `${inputs.*}` and `${deps.<alias>.*}` interpolation)."
+        },
+        "args": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "Additional arguments appended to the harness invocation."
+        },
+        "env": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Stage-scoped non-secret environment variables."
+        },
+        "secrets": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "description": "Names of local factory secrets injected at runtime; never serialized into handoffs or logs."
+        },
+        "timeout": {
+          "$ref": "#/$defs/duration"
+        },
+        "retries": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0
+        },
+        "budget": {
+          "$ref": "#/$defs/budget"
+        },
+        "outputs_file": {
+          "type": "string",
+          "description": "Relative path where this stage writes structured JSON output for validation and handoff emission."
+        },
+        "allow_failure": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "notifications": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Outbound human notification routing for bay lifecycle events.",
+      "properties": {
+        "on_release": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "on_deploy": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "on_failure": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "on_approval_needed": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        }
+      }
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Per-bay governance, remote federation consent, and safety controls.",
+      "properties": {
+        "allow_remote_trigger": {
+          "type": "boolean",
+          "default": false,
+          "description": "Permit authorized remote factories to trigger runs of this bay."
+        },
+        "allow_remote_config": {
+          "type": "boolean",
+          "default": false,
+          "description": "Permit authorized remote factories to push non-secret config overrides to this bay."
+        },
+        "max_concurrent_runs": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Maximum simultaneous runs allowed for this bay."
+        },
+        "redact_secrets": {
+          "type": "boolean",
+          "default": true,
+          "description": "Scrub known secret values from logs, handoff payloads, and remote status reports."
+        }
+      }
+    }
+  }
+}

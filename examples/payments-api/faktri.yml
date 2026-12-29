@@ -1,0 +1,168 @@
+apiVersion: faktri/v1
+
+bay:
+  id: payments-api
+  name: Payments API
+  description: Core billing and checkout HTTP service that emits typed release and deploy contracts to dependent bays.
+  repo:
+    url: https://github.com/acme/payments-api
+    default_branch: main
+  tags:
+    - backend
+    - core-service
+  workspace:
+    strategy: git-worktree
+
+harnesses:
+  agent-builder:
+    type: claude-code
+    model: claude-sonnet-4-6
+    timeout: 20m
+  ci-shell:
+    type: shell
+    command: /bin/bash
+    timeout: 10m
+  human-gate:
+    type: custom
+    plugin: builtin/human-gate
+
+triggers:
+  - id: cli-manual
+    type: cli
+    enabled: true
+  - id: git-main
+    type: git
+    events:
+      - push
+      - tag
+    branch: main
+    enabled: true
+  - id: slack-ops
+    type: slack
+    events:
+      - mention
+    channel: "#payments-releases"
+    enabled: true
+
+outputs:
+  release:
+    version: 1.2.0
+    source: .faktri/outputs/release.json
+    schema:
+      $schema: https://json-schema.org/draft/2020-12/schema
+      $id: https://faktrios.dev/examples/payments-api/release.schema.json
+      type: object
+      additionalProperties: false
+      required:
+        - api_version
+        - openapi_url
+        - sdk_package
+        - breaking_changes
+      properties:
+        api_version:
+          type: string
+          pattern: "^[0-9]+\\.[0-9]+\\.[0-9]+$"
+        openapi_url:
+          type: string
+          format: uri
+        sdk_package:
+          type: string
+          minLength: 1
+        breaking_changes:
+          type: boolean
+  deploy:
+    version: 1.0.0
+    source: .faktri/outputs/deploy.json
+    schema:
+      $schema: https://json-schema.org/draft/2020-12/schema
+      $id: https://faktrios.dev/examples/payments-api/deploy.schema.json
+      type: object
+      additionalProperties: false
+      required:
+        - environment
+        - base_url
+        - commit_sha
+      properties:
+        environment:
+          type: string
+          enum:
+            - staging
+            - production
+        base_url:
+          type: string
+          format: uri
+        commit_sha:
+          type: string
+          pattern: "^[0-9a-f]{7,64}$"
+
+flow:
+  - id: implement
+    name: Implement requested change
+    role: build
+    harness: agent-builder
+    prompt: |
+      Implement the requested change in payments-api using the input specification:
+      ${inputs.summary}
+      Update the OpenAPI document if any endpoints changed.
+    budget:
+      max_tokens: 250000
+      max_usd: 5.0
+    timeout: 20m
+
+  - id: verify-tests
+    name: Run unit tests and OpenAPI contract checks
+    role: verify
+    harness: ci-shell
+    needs:
+      - implement
+    command: make test && make check-openapi
+    retries: 1
+    timeout: 10m
+
+  - id: release-approval
+    name: Approve production release
+    role: gate
+    harness: human-gate
+    needs:
+      - verify-tests
+    timeout: 24h
+
+  - id: publish-release
+    name: Build SDK package and emit release payload
+    role: release
+    harness: ci-shell
+    needs:
+      - release-approval
+    command: make release-sdk && ./scripts/write-release-output.sh
+    outputs_file: .faktri/outputs/release.json
+    secrets:
+      - NPM_PUBLISH_TOKEN
+    timeout: 10m
+
+  - id: deploy-prod
+    name: Deploy Payments API and emit deploy payload
+    role: deploy
+    harness: ci-shell
+    needs:
+      - publish-release
+    command: make deploy ENV=production && ./scripts/write-deploy-output.sh
+    outputs_file: .faktri/outputs/deploy.json
+    secrets:
+      - DEPLOY_CREDENTIALS
+    timeout: 15m
+
+notifications:
+  on_release:
+    - slack:#payments-releases
+  on_deploy:
+    - slack:#payments-releases
+  on_failure:
+    - slack:#payments-alerts
+  on_approval_needed:
+    - slack:#payments-releases
+
+policy:
+  allow_remote_trigger: true
+  allow_remote_config: false
+  max_concurrent_runs: 1
+  redact_secrets: true

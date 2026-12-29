@@ -1,0 +1,168 @@
+apiVersion: faktri/v1
+
+bay:
+  id: web-app
+  name: Web App
+  description: Customer-facing frontend bay that consumes typed release contracts from local payments-api and remote build-box/design-tokens.
+  repo:
+    url: https://github.com/acme/web-app
+    default_branch: main
+  tags:
+    - frontend
+    - consumer
+  workspace:
+    strategy: git-worktree
+
+harnesses:
+  codex-builder:
+    type: codex
+    model: o4-mini
+    timeout: 20m
+  node-shell:
+    type: shell
+    command: /bin/bash
+    timeout: 15m
+
+triggers:
+  - id: cli-manual
+    type: cli
+    enabled: true
+  - id: slack-frontend
+    type: slack
+    events:
+      - mention
+    channel: "#web-app-deploys"
+    enabled: true
+
+deps:
+  - bay: payments-api
+    alias: payments
+    on:
+      - release
+    mode: approve
+    debounce: 30s
+    concurrency: queue
+    notify_channels:
+      - slack:#web-app-deploys
+    input_schema:
+      type: object
+      required:
+        - api_version
+        - openapi_url
+        - sdk_package
+      properties:
+        api_version:
+          type: string
+        openapi_url:
+          type: string
+          format: uri
+        sdk_package:
+          type: string
+        breaking_changes:
+          type: boolean
+    map:
+      payments_api_version: $.payload.api_version
+      payments_openapi_url: $.payload.openapi_url
+      payments_sdk_package: $.payload.sdk_package
+      payments_breaking: $.payload.breaking_changes
+
+  - bay: build-box/design-tokens
+    alias: tokens
+    on:
+      - deploy
+    mode: auto
+    debounce: 60s
+    concurrency: cancel-previous
+    input_schema:
+      type: object
+      required:
+        - theme_version
+        - css_bundle_url
+      properties:
+        theme_version:
+          type: string
+        css_bundle_url:
+          type: string
+          format: uri
+    map:
+      design_tokens_version: $.payload.theme_version
+      design_tokens_css_url: $.payload.css_bundle_url
+
+outputs:
+  deploy:
+    version: 1.0.0
+    source: .faktri/outputs/deploy.json
+    schema:
+      $schema: https://json-schema.org/draft/2020-12/schema
+      $id: https://faktrios.dev/examples/web-app/deploy.schema.json
+      type: object
+      additionalProperties: false
+      required:
+        - environment
+        - preview_url
+        - commit_sha
+      properties:
+        environment:
+          type: string
+          enum:
+            - preview
+            - staging
+            - production
+        preview_url:
+          type: string
+          format: uri
+        commit_sha:
+          type: string
+          pattern: "^[0-9a-f]{7,64}$"
+
+flow:
+  - id: sync-deps
+    name: Update SDK or design tokens and adapt integration code
+    role: build
+    harness: codex-builder
+    prompt: |
+      Update web-app dependencies using the validated upstream handoff:
+      - payments SDK package: ${inputs.payments_sdk_package} (${inputs.payments_api_version})
+      - payments breaking changes: ${inputs.payments_breaking}
+      - design tokens version: ${inputs.design_tokens_version}
+      Adjust call sites and run type checks if needed.
+    budget:
+      max_tokens: 200000
+      max_usd: 3.5
+    timeout: 20m
+
+  - id: verify-build
+    name: Typecheck, test, and build frontend bundle
+    role: verify
+    harness: node-shell
+    needs:
+      - sync-deps
+    command: npm ci && npm run typecheck && npm test && npm run build
+    retries: 1
+    timeout: 15m
+
+  - id: deploy-preview
+    name: Deploy web-app preview and emit deploy payload
+    role: deploy
+    harness: node-shell
+    needs:
+      - verify-build
+    command: ./scripts/deploy-preview.sh && ./scripts/write-deploy-output.sh
+    outputs_file: .faktri/outputs/deploy.json
+    secrets:
+      - VERCEL_TOKEN
+    timeout: 10m
+
+notifications:
+  on_deploy:
+    - slack:#web-app-deploys
+  on_failure:
+    - slack:#web-app-alerts
+  on_approval_needed:
+    - slack:#web-app-deploys
+
+policy:
+  allow_remote_trigger: false
+  allow_remote_config: true
+  max_concurrent_runs: 2
+  redact_secrets: true

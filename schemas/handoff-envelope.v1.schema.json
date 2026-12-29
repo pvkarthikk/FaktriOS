@@ -1,0 +1,164 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://faktrios.dev/schemas/handoff-envelope.v1.schema.json",
+  "title": "FaktriOS Handoff Envelope (faktri.handoff/v1)",
+  "description": "Canonical immutable envelope emitted when a provider bay releases or deploys and delivered to dependent bays locally or across remote factories.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "envelope_version",
+    "handoff_id",
+    "idempotency_key",
+    "event",
+    "source",
+    "contract",
+    "payload"
+  ],
+  "properties": {
+    "envelope_version": {
+      "const": "faktri.handoff/v1",
+      "description": "Wire format version of the handoff envelope."
+    },
+    "handoff_id": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Globally unique ULID/UUID identifying this emitted handoff record."
+    },
+    "idempotency_key": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Deterministic deduplication key for store-and-forward delivery and retries (e.g. `<factory_id>:<bay_id>:<run_id>:<event>`)."
+    },
+    "event": {
+      "type": "string",
+      "enum": ["release", "deploy"],
+      "description": "Bay lifecycle event that produced this handoff."
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["factory_id", "bay_id", "run_id", "emitted_at"],
+      "properties": {
+        "factory_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+          "description": "Identifier of the originating FaktriOS factory node."
+        },
+        "bay_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+          "description": "Identifier of the originating provider bay."
+        },
+        "run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Run ID on the originating factory that produced the event."
+        },
+        "emitted_at": {
+          "type": "string",
+          "format": "date-time",
+          "description": "RFC 3339 UTC timestamp when the handoff was sealed and emitted."
+        },
+        "git_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{7,64}$",
+          "description": "Git commit SHA built or released by the source run."
+        },
+        "git_ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Git branch or ref name associated with the source run."
+        },
+        "release_tag": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Release tag (e.g. `v2.4.0`) if applicable."
+        }
+      }
+    },
+    "contract": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schema_id", "schema_version", "payload_sha256"],
+      "properties": {
+        "schema_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Canonical URI or identifier of the output JSON Schema used to validate `payload`."
+        },
+        "schema_version": {
+          "type": "string",
+          "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$",
+          "description": "Semantic version of the producer output contract."
+        },
+        "payload_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Hex-encoded SHA-256 digest of the canonicalized JSON representation of `payload`."
+        }
+      }
+    },
+    "payload": {
+      "type": "object",
+      "description": "Structured, secret-free JSON payload validated against the producer's declared output schema."
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "trigger_type": {
+          "type": "string",
+          "enum": ["cli", "git", "webhook", "cron", "slack", "discord", "telegram", "bay-handoff", "remote"],
+          "description": "What initiated the producing run."
+        },
+        "stages": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "role", "harness", "status"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "role": {
+                "type": "string",
+                "enum": ["build", "verify", "gate", "release", "deploy"]
+              },
+              "harness": { "type": "string", "minLength": 1 },
+              "model": { "type": "string" },
+              "status": {
+                "type": "string",
+                "enum": ["succeeded", "failed", "skipped"]
+              },
+              "duration_ms": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        "approver": {
+          "type": "string",
+          "description": "Identity of the human or policy actor who approved the release/gate stage."
+        }
+      }
+    },
+    "signature": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "key_id", "value"],
+      "properties": {
+        "algorithm": {
+          "const": "ed25519",
+          "description": "Detached signature algorithm covering the canonical envelope (excluding `signature`)."
+        },
+        "key_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Key fingerprint/ID matching the source factory's registered public key."
+        },
+        "value": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Base64url-encoded Ed25519 signature bytes."
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,66 @@
+{
+  "envelope_version": "faktri.handoff/v1",
+  "handoff_id": "01JGF9A8M3K2Q7W9X5Z1B4C6D8",
+  "idempotency_key": "laptop-main:payments-api:run-20261229-0042:release",
+  "event": "release",
+  "source": {
+    "factory_id": "laptop-main",
+    "bay_id": "payments-api",
+    "run_id": "run-20261229-0042",
+    "emitted_at": "2026-12-29T08:45:12Z",
+    "git_commit": "4f8e9a2c1b7d3e6f0a5c8b9d2e1f4a7c3b6d9e0f",
+    "git_ref": "main",
+    "release_tag": "v2.4.0"
+  },
+  "contract": {
+    "schema_id": "https://faktrios.dev/examples/payments-api/release.schema.json",
+    "schema_version": "1.2.0",
+    "payload_sha256": "8d9b2d3b1e4b3c0e2a8d8f7e6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8c7b"
+  },
+  "payload": {
+    "api_version": "2.4.0",
+    "openapi_url": "https://releases.acme.dev/payments-api/v2.4.0/openapi.json",
+    "sdk_package": "@acme/payments-sdk@2.4.0",
+    "breaking_changes": false
+  },
+  "provenance": {
+    "trigger_type": "git",
+    "stages": [
+      {
+        "id": "implement",
+        "role": "build",
+        "harness": "agent-builder",
+        "model": "claude-sonnet-4-6",
+        "status": "succeeded",
+        "duration_ms": 94210
+      },
+      {
+        "id": "verify-tests",
+        "role": "verify",
+        "harness": "ci-shell",
+        "status": "succeeded",
+        "duration_ms": 28450
+      },
+      {
+        "id": "release-approval",
+        "role": "gate",
+        "harness": "human-gate",
+        "status": "succeeded",
+        "duration_ms": 412000
+      },
+      {
+        "id": "publish-release",
+        "role": "release",
+        "harness": "ci-shell",
+        "status": "succeeded",
+        "duration_ms": 19300
+      }
+    ],
+    "approver": "karthik@acme.dev"
+  },
+  "signature": {
+    "algorithm": "ed25519",
+    "key_id": "ed25519:laptop-main:2026-01",
+    "value": "c2FtcGxlLXNpZ25hdHVyZS1mb3Itc3BlYy1kb2N1bWVudGF0aW9uLW9ubHk"
+  }
+}
