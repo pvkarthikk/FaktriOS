@@ -188,6 +188,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\dist\faktri-windows-amd64.exe --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\faktri-windows-amd64.exe plugins list
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\dist\faktri-windows-amd64.exe validate examples/core-only/api-service/faktri.yml --tier v1-core --ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\dist\faktri-windows-amd64.exe validate examples/core-only/web-client/faktri.yml --tier v1-core --ci

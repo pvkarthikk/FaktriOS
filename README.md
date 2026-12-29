@@ -104,7 +104,7 @@ FaktriOS is built around a **unified Chat UI for all managers** — starting in 
 Ready to start using FaktriOS or dive into the architecture, schemas, and protocol details?
 
 - **[User Guide (`USERGUIDE.md`)](USERGUIDE.md)** — End-to-end hands-on walkthrough with sample inputs and outputs
-- **[Phased Go Implementation Plan (`docs/plan/README.md`)](docs/plan/README.md)** — 8-phase Go implementation plan (`v0.1.0`–`v1.3.0`) with detailed acceptance criteria and tag-triggered Windows `.exe` / cross-platform releases
+- **[Phased Go Implementation Plan (`docs/plan/README.md`)](docs/plan/README.md)** — 8-phase Go **Cordis plugin architecture** plan (`v0.1.1`–`v1.3.0`, ref DeepSeek Harness) with detailed acceptance criteria and tag-triggered Windows `.exe` / cross-platform releases
 - **[Specification Index (`0.1.0-draft`)](docs/spec/README.md)** — Glossary, guiding principles, and full doc map
   - [01 — Overview & Domain Model](docs/spec/01-overview-and-domain-model.md)
   - [02 — `faktri.yml` Manifest Specification](docs/spec/02-faktri-yml-spec.md)

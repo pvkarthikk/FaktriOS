@@ -156,6 +156,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\dist\faktri-windows-amd64.exe --help
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\faktri-windows-amd64.exe plugins list
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\dist\faktri-windows-amd64.exe validate examples/core-only/api-service/faktri.yml --tier v1-core --ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\dist\faktri-windows-amd64.exe validate examples/core-only/web-client/faktri.yml --tier v1-core --ci
@@ -239,13 +241,16 @@ jobs:
 
       - name: Verify Windows PE32+ .exe headers
         run: |
-          file dist/faktri-windows-amd64.exe | tee /dev/stderr | grep -q "PE32+"
-          file dist/faktri-windows-arm64.exe | tee /dev/stderr | grep -q "PE32+"
+          file dist/faktri-windows-amd64.exe
+          file dist/faktri-windows-arm64.exe
+          file dist/faktri-windows-amd64.exe | grep -q "PE32+"
+          file dist/faktri-windows-arm64.exe | grep -q "PE32+"
 
       - name: Smoke-test Linux binary
         run: |
           chmod +x dist/faktri-linux-amd64
           ./dist/faktri-linux-amd64 version
+          ./dist/faktri-linux-amd64 plugins list
           ./dist/faktri-linux-amd64 validate examples/core-only/api-service/faktri.yml --tier v1-core --ci
           ./dist/faktri-linux-amd64 validate examples/core-only/web-client/faktri.yml --tier v1-core --ci
 
@@ -282,7 +287,7 @@ jobs:
           TAG: ${{ needs.build-dist.outputs.version }}
         run: |
           case "$TAG" in
-            v0.1.*) PHASE="Phase 1 — Foundation, Manifest Validator & Stateless CI Mode"; PLAN="docs/plan/phase-01-foundation-ci.md" ;;
+            v0.1.*) PHASE="Phase 1 — Cordis Plugin Kernel, Manifest Validator & Stateless CI Mode"; PLAN="docs/plan/phase-01-foundation-ci.md" ;;
             v0.2.*) PHASE="Phase 2 — SQLite State Store, Daemon IPC, Auth/RBAC, Policy & Audit Log"; PLAN="docs/plan/phase-02-daemon-auth-audit.md" ;;
             v0.3.*) PHASE="Phase 3 (M1 Exit) — Single-Bay Engine, Sandbox, Assembly Lines & Landing"; PLAN="docs/plan/phase-03-single-bay-engine.md" ;;
             v0.4.*) PHASE="Phase 4 — Typed Handoffs, Multi-Bay Orchestration, Pre-Flight & Receipts"; PLAN="docs/plan/phase-04-handoffs-multibay.md" ;;
