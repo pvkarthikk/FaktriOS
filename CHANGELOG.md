@@ -2,6 +2,18 @@
 
 All notable changes to FaktriOS are documented in this file.
 
+## [v1.0.0] — 2026-12-29 (Phase 5 — M2 Exit / `v1-core` General Availability)
+
+### Added
+- 4 Phase 5 capability seams under `internal/seams/{manager,interview,tracker,discover}` and SQLite migration `0006_managers_tracker.sql`.
+- **Sealed** `plugins/manager/taint` (`Prepend: true` on `manager/tool-call`): wraps untrusted payload/log/PR/issue reads in `role: "tool_data"`, sets persistent `chat_threads.tainted = 1` blocking autonomous mutations across turns until `--new` or `--clear-taint` (`N10`, `R9`), and denies `svc_manager:*` approvals, policy edits, shell, and FS access (`N6`).
+- `plugins/manager/{factory,bay}`: Factory Manager and Bay Manager plugins enforcing `User ↔ FM ↔ BM` hierarchy with audited `faktri.msg/v1` transcripts (`B4`, `B5`).
+- `plugins/interview/starters`: daemon-only `/api/v1/repo/detect` (`N17`) and 3 `v1-core` starter templates (`node-api`, `go-service`, `rust-cli`, `B13`).
+- `plugins/harness/acp`: Agent Client Protocol v1 (`type: acp`) JSON-RPC 2.0 harness plugging directly into Phase 3's `harness.registry` with zero edits to `engine/*` (`G13`).
+- `plugins/tracker/github`: HMAC-SHA256 verified GitHub Issues webhook intake isolating issue text in `inputs.json` (`S21`) with PR & receipt comment write-back (`G11`).
+- `plugins/discover/parsers`: `package.json`, `go.mod`, and `Cargo.toml` dependency discovery proposing `deps[]` without modifying `faktri.yml` (`G12`).
+- 3 Phase 5 CLI plugins (`chat`, `bay create --guided`, `discover`), unit tests, and the official **M2 Exit Test** (`tests/acceptance/phase05_m2_exit_test.go`) on `examples/core-only/`.
+
 ## [v0.4.0] — 2026-12-29 (Phase 4 — Typed Handoffs, Multi-Bay Pre-Flight, Receipts & Adapters)
 
 ### Added

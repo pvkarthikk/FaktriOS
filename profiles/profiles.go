@@ -15,8 +15,11 @@ import (
 	cmdaudit "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-audit"
 	cmdauth "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-auth"
 	cmdbadge "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-badge"
+	cmdbaycreate "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-bay-create"
+	cmdchat "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-chat"
 	cmdcontracts "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-contracts"
 	cmddaemon "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-daemon"
+	cmddiscover "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-discover"
 	cmdgraph "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-graph"
 	cmdimpact "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-impact"
 	cmdinit "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-init"
@@ -46,12 +49,14 @@ import (
 	ctstypes "github.com/pvkarthikk/FaktriOS/plugins/contract/tstypes"
 	"github.com/pvkarthikk/FaktriOS/plugins/core/schemas"
 	daemoncore "github.com/pvkarthikk/FaktriOS/plugins/daemon/core"
+	discoverparsers "github.com/pvkarthikk/FaktriOS/plugins/discover/parsers"
 	engineartifacts "github.com/pvkarthikk/FaktriOS/plugins/engine/artifacts"
 	enginequeue "github.com/pvkarthikk/FaktriOS/plugins/engine/queue"
 	enginerepair "github.com/pvkarthikk/FaktriOS/plugins/engine/repair"
 	enginerunner "github.com/pvkarthikk/FaktriOS/plugins/engine/runner"
 	graphcore "github.com/pvkarthikk/FaktriOS/plugins/graph/core"
 	handofflocal "github.com/pvkarthikk/FaktriOS/plugins/handoff/local"
+	harnessacp "github.com/pvkarthikk/FaktriOS/plugins/harness/acp"
 	harnessclaudecode "github.com/pvkarthikk/FaktriOS/plugins/harness/claudecode"
 	harnesscodex "github.com/pvkarthikk/FaktriOS/plugins/harness/codex"
 	harnessdocker "github.com/pvkarthikk/FaktriOS/plugins/harness/docker"
@@ -60,7 +65,11 @@ import (
 	harnessreg "github.com/pvkarthikk/FaktriOS/plugins/harness/registry"
 	harnessshell "github.com/pvkarthikk/FaktriOS/plugins/harness/shell"
 	impactfmt "github.com/pvkarthikk/FaktriOS/plugins/impact/formatter"
+	interviewstarters "github.com/pvkarthikk/FaktriOS/plugins/interview/starters"
 	keystoreos "github.com/pvkarthikk/FaktriOS/plugins/keystore/os"
+	managerbay "github.com/pvkarthikk/FaktriOS/plugins/manager/bay"
+	managerfactory "github.com/pvkarthikk/FaktriOS/plugins/manager/factory"
+	managertaint "github.com/pvkarthikk/FaktriOS/plugins/manager/taint"
 	mloader "github.com/pvkarthikk/FaktriOS/plugins/manifest/loader"
 	rulessecurity "github.com/pvkarthikk/FaktriOS/plugins/manifest/rules-security"
 	rulestier "github.com/pvkarthikk/FaktriOS/plugins/manifest/rules-tier"
@@ -75,6 +84,7 @@ import (
 	sandboxcontainer "github.com/pvkarthikk/FaktriOS/plugins/sandbox/container"
 	storesqlite "github.com/pvkarthikk/FaktriOS/plugins/store/sqlite"
 	tracelocal "github.com/pvkarthikk/FaktriOS/plugins/trace/local"
+	trackergithub "github.com/pvkarthikk/FaktriOS/plugins/tracker/github"
 	trustgit "github.com/pvkarthikk/FaktriOS/plugins/trust/git"
 	watcherreg "github.com/pvkarthikk/FaktriOS/plugins/watcher/registry"
 	worktreegit "github.com/pvkarthikk/FaktriOS/plugins/worktree/git"
@@ -113,11 +123,16 @@ func DefaultLoader() *cordis.Loader {
 		},
 	})
 
-	// Phase 2–4: local persistent daemon, engine, multi-bay handoffs, receipts, preflight, watchers, adapters.
+	// Phase 2–5: Complete v1-core GA product (local-daemon).
 	l.Register(cordis.Profile{
 		Name:    "local-daemon",
 		Extends: []string{"ci"},
 		Entries: []cordis.ProfileEntry{
+			// Phase 5 CLI consumers
+			{Plugin: cmddiscover.Plugin},
+			{Plugin: cmdbaycreate.Plugin},
+			{Plugin: cmdchat.Plugin},
+
 			// Phase 4 CLI consumers
 			{Plugin: cmdbadge.Plugin},
 			{Plugin: cmdtrace.Plugin},
@@ -144,7 +159,16 @@ func DefaultLoader() *cordis.Loader {
 			{Plugin: cmdadmin.Plugin},
 			{Plugin: cmddaemon.Plugin},
 
-			// Phase 4 adapters (zero-edit plug-in to contract.registry), handoffs, receipts, preflight, watchers, pause, metrics, trace, channels
+			// Phase 5 managers, Sealed taint lock, guided interview, ACP harness, GitHub tracker, discover
+			{Plugin: discoverparsers.Plugin},
+			{Plugin: trackergithub.Plugin},
+			{Plugin: harnessacp.Plugin},
+			{Plugin: interviewstarters.Plugin},
+			{Plugin: managerbay.Plugin},
+			{Plugin: managerfactory.Plugin},
+			{Plugin: managertaint.Plugin},
+
+			// Phase 4 adapters, handoffs, receipts, preflight, watchers, pause, metrics, trace, channels
 			{Plugin: ctstypes.Plugin},
 			{Plugin: cgraphql.Plugin},
 			{Plugin: cprotobuf.Plugin},
