@@ -9,7 +9,9 @@ import (
 	approvalcombined "github.com/pvkarthikk/FaktriOS/plugins/approval/combined"
 	auditchain "github.com/pvkarthikk/FaktriOS/plugins/audit/chain"
 	authrbac "github.com/pvkarthikk/FaktriOS/plugins/auth/rbac"
+	backupaesgcm "github.com/pvkarthikk/FaktriOS/plugins/backup/aesgcm"
 	channelcore "github.com/pvkarthikk/FaktriOS/plugins/channel/core"
+	channelextra "github.com/pvkarthikk/FaktriOS/plugins/channel/extra"
 	cmdadmin "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-admin"
 	cmdapprove "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-approve"
 	cmdaudit "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-audit"
@@ -25,6 +27,7 @@ import (
 	cmdinit "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-init"
 	cmdlogs "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-logs"
 	cmdmetrics "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-metrics"
+	cmdops "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-ops"
 	cmdpause "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-pause"
 	cmdplan "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-plan"
 	cmdplugins "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-plugins"
@@ -50,16 +53,19 @@ import (
 	"github.com/pvkarthikk/FaktriOS/plugins/core/schemas"
 	daemoncore "github.com/pvkarthikk/FaktriOS/plugins/daemon/core"
 	discoverparsers "github.com/pvkarthikk/FaktriOS/plugins/discover/parsers"
+	doctorcore "github.com/pvkarthikk/FaktriOS/plugins/doctor/core"
 	engineartifacts "github.com/pvkarthikk/FaktriOS/plugins/engine/artifacts"
 	enginequeue "github.com/pvkarthikk/FaktriOS/plugins/engine/queue"
 	enginerepair "github.com/pvkarthikk/FaktriOS/plugins/engine/repair"
 	enginerunner "github.com/pvkarthikk/FaktriOS/plugins/engine/runner"
+	envpromote "github.com/pvkarthikk/FaktriOS/plugins/env/promote"
 	graphcore "github.com/pvkarthikk/FaktriOS/plugins/graph/core"
 	handofflocal "github.com/pvkarthikk/FaktriOS/plugins/handoff/local"
 	harnessacp "github.com/pvkarthikk/FaktriOS/plugins/harness/acp"
 	harnessclaudecode "github.com/pvkarthikk/FaktriOS/plugins/harness/claudecode"
 	harnesscodex "github.com/pvkarthikk/FaktriOS/plugins/harness/codex"
 	harnessdocker "github.com/pvkarthikk/FaktriOS/plugins/harness/docker"
+	harnessextra "github.com/pvkarthikk/FaktriOS/plugins/harness/extra"
 	harnessgitland "github.com/pvkarthikk/FaktriOS/plugins/harness/gitland"
 	harnesshumangate "github.com/pvkarthikk/FaktriOS/plugins/harness/humangate"
 	harnessreg "github.com/pvkarthikk/FaktriOS/plugins/harness/registry"
@@ -75,23 +81,31 @@ import (
 	rulestier "github.com/pvkarthikk/FaktriOS/plugins/manifest/rules-tier"
 	mscaffold "github.com/pvkarthikk/FaktriOS/plugins/manifest/scaffold"
 	mvalidator "github.com/pvkarthikk/FaktriOS/plugins/manifest/validator"
+	mcpserver "github.com/pvkarthikk/FaktriOS/plugins/mcp/server"
 	metricssqlite "github.com/pvkarthikk/FaktriOS/plugins/metrics/sqlite"
+	monoreposcanner "github.com/pvkarthikk/FaktriOS/plugins/monorepo/scanner"
 	pausescopes "github.com/pvkarthikk/FaktriOS/plugins/pause/scopes"
+	platformos "github.com/pvkarthikk/FaktriOS/plugins/platform/os"
 	policyceilings "github.com/pvkarthikk/FaktriOS/plugins/policy/ceilings"
 	preflightlocal "github.com/pvkarthikk/FaktriOS/plugins/preflight/local"
 	receiptrollup "github.com/pvkarthikk/FaktriOS/plugins/receipt/rollup"
 	redactdefault "github.com/pvkarthikk/FaktriOS/plugins/redact/default"
+	reminderdigest "github.com/pvkarthikk/FaktriOS/plugins/reminder/digest"
+	rolloutstaged "github.com/pvkarthikk/FaktriOS/plugins/rollout/staged"
 	sandboxcontainer "github.com/pvkarthikk/FaktriOS/plugins/sandbox/container"
 	storesqlite "github.com/pvkarthikk/FaktriOS/plugins/store/sqlite"
+	telemetryotlp "github.com/pvkarthikk/FaktriOS/plugins/telemetry/otlp"
 	tracelocal "github.com/pvkarthikk/FaktriOS/plugins/trace/local"
+	trackerextra "github.com/pvkarthikk/FaktriOS/plugins/tracker/extra"
 	trackergithub "github.com/pvkarthikk/FaktriOS/plugins/tracker/github"
 	trustgit "github.com/pvkarthikk/FaktriOS/plugins/trust/git"
 	watcherreg "github.com/pvkarthikk/FaktriOS/plugins/watcher/registry"
+	withdrawcore "github.com/pvkarthikk/FaktriOS/plugins/withdraw/core"
 	worktreegit "github.com/pvkarthikk/FaktriOS/plugins/worktree/git"
 )
 
 // DefaultProfileName is the active default profile mounted by the CLI binary.
-const DefaultProfileName = "local-daemon"
+const DefaultProfileName = "federated"
 
 // DefaultLoader returns a Loader populated with FaktriOS's built-in profiles.
 func DefaultLoader() *cordis.Loader {
@@ -128,12 +142,9 @@ func DefaultLoader() *cordis.Loader {
 		Name:    "local-daemon",
 		Extends: []string{"ci"},
 		Entries: []cordis.ProfileEntry{
-			// Phase 5 CLI consumers
 			{Plugin: cmddiscover.Plugin},
 			{Plugin: cmdbaycreate.Plugin},
 			{Plugin: cmdchat.Plugin},
-
-			// Phase 4 CLI consumers
 			{Plugin: cmdbadge.Plugin},
 			{Plugin: cmdtrace.Plugin},
 			{Plugin: cmdmetrics.Plugin},
@@ -141,15 +152,11 @@ func DefaultLoader() *cordis.Loader {
 			{Plugin: cmdpause.Plugin},
 			{Plugin: cmdsimulate.Plugin},
 			{Plugin: cmdpreflight.Plugin},
-
-			// Phase 3 CLI consumers
 			{Plugin: cmdapprove.Plugin},
 			{Plugin: cmdlogs.Plugin},
 			{Plugin: cmdstatus.Plugin},
 			{Plugin: cmdqueue.Plugin},
 			{Plugin: cmdrun.Plugin},
-
-			// Phase 2 CLI consumers
 			{Plugin: cmdaudit.Plugin},
 			{Plugin: cmdpolicy.Plugin},
 			{Plugin: cmdtrust.Plugin},
@@ -159,7 +166,6 @@ func DefaultLoader() *cordis.Loader {
 			{Plugin: cmdadmin.Plugin},
 			{Plugin: cmddaemon.Plugin},
 
-			// Phase 5 managers, Sealed taint lock, guided interview, ACP harness, GitHub tracker, discover
 			{Plugin: discoverparsers.Plugin},
 			{Plugin: trackergithub.Plugin},
 			{Plugin: harnessacp.Plugin},
@@ -167,8 +173,6 @@ func DefaultLoader() *cordis.Loader {
 			{Plugin: managerbay.Plugin},
 			{Plugin: managerfactory.Plugin},
 			{Plugin: managertaint.Plugin},
-
-			// Phase 4 adapters, handoffs, receipts, preflight, watchers, pause, metrics, trace, channels
 			{Plugin: ctstypes.Plugin},
 			{Plugin: cgraphql.Plugin},
 			{Plugin: cprotobuf.Plugin},
@@ -182,8 +186,6 @@ func DefaultLoader() *cordis.Loader {
 			{Plugin: receiptrollup.Plugin},
 			{Plugin: handofflocal.Plugin},
 			{Plugin: pausescopes.Plugin},
-
-			// Phase 3 execution engine, harnesses, sandbox, worktree, Sealed combined approval
 			{Plugin: enginequeue.Plugin},
 			{Plugin: enginerunner.Plugin},
 			{Plugin: engineartifacts.Plugin},
@@ -198,8 +200,6 @@ func DefaultLoader() *cordis.Loader {
 			{Plugin: approvalcombined.Plugin},
 			{Plugin: sandboxcontainer.Plugin},
 			{Plugin: worktreegit.Plugin},
-
-			// Phase 2 daemon, IPC, domain services, and Sealed security interceptors
 			{Plugin: daemoncore.Plugin},
 			{Plugin: apihttp.Plugin},
 			{Plugin: trustgit.Plugin},
@@ -209,6 +209,28 @@ func DefaultLoader() *cordis.Loader {
 			{Plugin: keystoreos.Plugin},
 			{Plugin: redactdefault.Plugin},
 			{Plugin: storesqlite.Plugin},
+		},
+	})
+
+	// Phase 6–7: Production operations, withdraw, rollout, environments, Windows parity, Sealed MCP, OTLP & Federation.
+	l.Register(cordis.Profile{
+		Name:    "federated",
+		Extends: []string{"local-daemon"},
+		Entries: []cordis.ProfileEntry{
+			{Plugin: cmdops.Plugin},
+			{Plugin: trackerextra.Plugin},
+			{Plugin: channelextra.Plugin},
+			{Plugin: harnessextra.Plugin},
+			{Plugin: telemetryotlp.Plugin},
+			{Plugin: mcpserver.Plugin},
+			{Plugin: backupaesgcm.Plugin},
+			{Plugin: doctorcore.Plugin},
+			{Plugin: reminderdigest.Plugin},
+			{Plugin: monoreposcanner.Plugin},
+			{Plugin: envpromote.Plugin},
+			{Plugin: rolloutstaged.Plugin},
+			{Plugin: withdrawcore.Plugin},
+			{Plugin: platformos.Plugin},
 		},
 	})
 

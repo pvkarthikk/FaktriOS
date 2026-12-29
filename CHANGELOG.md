@@ -2,6 +2,18 @@
 
 All notable changes to FaktriOS are documented in this file.
 
+## [v1.1.0] — 2026-12-29 (Phase 6 — Operations, Withdraw, Rollouts, Environments, Windows Parity & MCP)
+
+### Added
+- 7 Phase 6 capability seams under `internal/seams/{withdraw,rollout,env,doctor,backup,mcp,platform}`, SQLite migration `0007_ops_rollout_env.sql`, and the `federated` Cordis profile (`Extends: ["local-daemon"]`).
+- `plugins/withdraw/core`: `N11` origin-bay verification, `Q3` queued/in-flight run cancellation, and rollback cascade emission (`F7`, `N13`).
+- `plugins/rollout/staged`: multi-wave canary → general progression on green receipts with automatic withdrawal past failure threshold (`G7`).
+- `plugins/env/promote` (`F12` `promotes_from` + env-scoped approver RBAC), `plugins/monorepo/scanner` (`F11` nested `faktri.yml` & path filters), and `plugins/reminder/digest` (`F14`).
+- `plugins/doctor/core` (`F15` parallel Cordis `doctor/check` fan-out across plugins + `--fix` orphaned worktree cleanup) and `plugins/platform/os` (`F17` Unix & Windows Named Pipe/DPAPI/AppContainer parity).
+- `plugins/backup/aesgcm`: admin-only Argon2id + AES-256-GCM encrypted backup & audited restore with `--dry-run` role/baseline diffs, `--confirm-state-rollback`, `R16` `epoch` increment, and `S12` `PRAGMA secure_delete = ON` + `VACUUM` purge (`N20`).
+- **Sealed** `plugins/mcp/server`: JSON-RPC 2.0 MCP server hard-capped at `operator` privilege with zero approval/policy/admin tools (`F18`, `N2`).
+- `plugins/telemetry/otlp` (`G10`), `plugins/harness/extra` (`custom` with `S14` `plugin_sha256` verification before spawn + `openhands`), `plugins/channel/extra` (Slack/Discord/Telegram + signed inbound webhooks), `plugins/tracker/extra` (Jira/Linear), and `plugins/cli/cmd-ops`.
+
 ## [v1.0.0] — 2026-12-29 (Phase 5 — M2 Exit / `v1-core` General Availability)
 
 ### Added
