@@ -27,7 +27,7 @@ FaktriOS brings structure, ownership, and conversation to multi-repo delivery:
 - **Guided Setup & Composable Templates** — Write `faktri.yml` by hand or let your Factory/Bay Manager interview you step-by-step using built-in or custom templates across languages (Go, Rust, TS/JS, Python, C++, and more), frameworks, and app types (web, API, desktop, CLI, TUI, VS Code extensions, and more).
 - **Self-Repairing & PR-Ready Flows** — Mix AI coding agents and deterministic build/test tools inside the same flow, with bounded verify-to-build repair loops and clean branch/PR landing built in.
 - **Memory & Self-Evolution** — Every Bay and Factory keeps its own episodic, semantic, and procedural memory. Once real run evidence crosses your thresholds, Bay Managers report concrete optimizations to the Factory Manager, which presents them to you with evidence, projected impact, and an exact diff — never silently changing rules on its own.
-- **Security by Default** — Role-based logins on every action, sandboxed agents, immutable verification rules, safe data-only handoffs, and admin approval for any privilege increase.
+- **Security by Default (`S1–S20`)** — Role-based logins, OS-keystore key rotation and revocation, pinned plugins and container digests, fork-PR isolation, bound tamper-proof approvals, universal secret redaction, a hash-chained audit log, sanitized UI content, and admin approval for any privilege increase.
 - **Federated Across Machines** — Pair factories running on laptops, team build boxes, and cloud servers over encrypted connections, with offline queueing and strict secret isolation so credentials never leave home.
 
 ---

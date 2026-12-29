@@ -76,10 +76,15 @@ Configured once per Factory node:
 ```toml
 [manager]
 harness = "claude-code"
+provider = "anthropic"
 model = "claude-sonnet-4-6"
 autonomy = "supervised"
 chat_channels = ["slack:#factory-ops"]
 instructions = "Coordinate bays safely, summarize cross-bay blast radius before changing handoffs, and always escalate breaking contract changes."
+
+[manager.budget]
+max_daily_usd = 10.0          # clamped by [security.ceilings].max_manager_daily_usd (S19)
+on_exceed = "notify"
 ```
 
 ### 2.2 Bay Manager Configuration (`faktri.yml`)
@@ -89,7 +94,11 @@ Each Bay may customize its own Bay Manager using the optional top-level `manager
 ```yaml
 manager:
   harness: claude-code
+  provider: anthropic
   model: claude-sonnet-4-6
+  budget:
+    max_daily_usd: 5.0
+    on_exceed: notify
   autonomy: supervised
   instructions: |
     You own the payments-api bay. Track OpenAPI compatibility closely and
@@ -106,13 +115,16 @@ If omitted, the Bay inherits a default Bay Manager backed by the Factory's defau
 | --- | --- | --- |
 | `assist` | Read status, inspect inputs/outputs/logs, validate manifests, check contracts, draft config diffs and messages | Every config change, run trigger, handoff dispatch, or approval decision |
 | `supervised` *(default)* | All `assist` actions plus non-destructive diagnostics and dry-runs | Mutating `faktri.yml`/overrides, starting `release`/`deploy`, changing handoff links, approving gates |
-| `autonomous` | Executes permitted bay operations, retries, and non-breaking config adjustments within local `policy` | Any action touching `role: gate`, breaking contract changes, or disabled `policy.allow_remote_*` flags |
+| `autonomous` | Executes permitted bay operations, retries, and non-breaking config adjustments within local `policy` | Any action touching `role: gate`, breaking contract changes, disabled `policy.allow_remote_*` flags, or any suggestion originating from remote text (S8) |
 
 > **Non-bypassable security invariants (see [09 — Security & Governance](09-security-and-governance.md)):**
-> - **Principal binding (S1):** Every mutating chat action or approval card executes strictly under the logged-in user's RBAC role (`viewer`, `operator`, `approver`, `admin`).
-> - **Least-privilege tools (S3):** Bay Managers receive **zero shell/filesystem tools** and a capability token scoped solely to their single `bay_id`'s FaktriOS API. Factory Managers receive zero direct stage/worktree tools.
-> - **Factory ceilings & escalation (S5):** Effective manager autonomy is `min(bay.manager.autonomy, [security.ceilings].max_manager_autonomy)`. Raising autonomy, relaxing `deps[].mode`, or removing a `gate`/`verify` stage enters `pending_admin_approval` until an `admin` approves.
-> - **Pause/resume control (F5):** Operators and admins may ask the Factory Manager (or Bay Manager for its own bay) to pause or resume a factory, bay, or dependency link while incoming handoffs queue safely as `paused_queued`.
+> - **Principal binding & service identities (S1, N6):** Every human-initiated mutating chat action or approval card executes under the logged-in human's scoped RBAC role (N7). Autonomous Manager actions run under fixed-scope service identity `svc_manager:<factory>[/<bay>]` (never `approver` or `admin`).
+> - **Untrusted text & taint-gated mutation lock (S2, N10):** Handoff payloads, logs, PR text, tainted memory entries, and remote messages are passed to Manager Agents strictly as demarcated untrusted data (`role: "tool_data"`). Once tainted data is read in a turn, automatic mutating tools are locked — **even in `autonomous` mode** — requiring explicit local human confirmation.
+> - **Least-privilege tools (S3, N17):** Bay Managers receive **zero shell/filesystem tools** (repo marker detection runs in the trusted daemon via `/api/v1/repo/detect`) and a capability token scoped solely to their single `bay_id`'s FaktriOS API. Factory Managers receive zero direct stage/worktree tools.
+> - **Factory ceilings & escalation (S5, N8, N9):** Effective manager autonomy is `min(bay.manager.autonomy, [security.ceilings].max_manager_autonomy)`. Raising autonomy, relaxing `deps[].mode`, adding hosts/secrets/triggers, or registering above Safe Defaults enters `pending_admin_approval` until an `admin` approves.
+> - **Remote text has no authority (S8):** Inbound messages from external Factory Managers are tagged `origin: "remote_untrusted"` and never trigger mutations without an explicit local human decision — even in `autonomous` mode.
+> - **Provider allowlist, redaction & budgets (S11, S19):** Manager LLM calls respect `allowed_model_providers`, redact secrets before LLM calls / chat persistence / channel sends, and enforce `manager.budget` caps.
+> - **Pause/resume control (F5, N14):** Operators and admins may ask the Factory Manager (or Bay Manager for its own bay) to pause or resume scopes; an `admin`-placed pause can only be lifted by an `admin`.
 > - Regardless of autonomy level, **neither** manager can skip deterministic `verify` stages, forge human `role: gate` approvals, bypass `policy.allow_remote_*` consent, or leak secret values across handoffs or chat transcripts.
 
 ---
@@ -199,10 +211,10 @@ In `supervised` mode, proposed mutations print a clean diff preview in the termi
 ### 4.3 Phase 2 — Local Web UI (`faktri ui`) Manager Chat Workspace
 
 - **Manager Switcher Sidebar:** Grouped into **Factory Manager**, **Bay Managers** (local bays), and **External Factory Managers** (paired remote factories), with live online status dots and unread badges for pending approvals, failures, or contract mismatches.
-- **Persistent Conversation Thread:** Full chat history per manager with streaming responses over WebSocket.
-- **Inline Action Cards:** Rich structured cards rendered right inside chat messages:
+- **Persistent Conversation Thread:** Full chat history per manager with streaming responses over WebSocket (secrets scrubbed before LLM calls, DB persistence, and channel sends, **S11**).
+- **Safe Rendering & Daemon-Only Action Cards (S18):** All model Markdown, logs, and `origin: "remote_untrusted"` messages (S8) are HTML-sanitized under a strict CSP. **Models cannot draw interactive buttons** — every Action Card below is constructed exclusively by the trusted daemon from authenticated SQLite state:
   - **Config Diff Card** (proposed `faktri.yml` or override change with **Apply / Cancel** buttons)
-  - **Approval Gate Card** (upstream handoff provenance, contract status, **Approve / Reject** buttons)
+  - **Approval Gate Card** (frozen `bound_digest` + `expires_at`, upstream handoff provenance, contract status, **Approve / Reject** buttons, S16)
   - **Handoff Envelope Card** (expandable validated JSON payload, SHA-256 & signature badge, **Replay** button)
   - **Run Progress Card** (live stage statuses, scrubbed log preview, token/USD meter)
 - **Inter-Manager Transcript Inspector:** Dedicated side panel / tab showing real-time `Factory Manager ↔ Bay Manager` and `Factory Manager ↔ External Factory Manager` messages (`faktri.msg/v1`) so users always have full transparency into what managers delegated and reported.

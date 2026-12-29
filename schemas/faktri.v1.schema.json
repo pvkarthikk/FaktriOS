@@ -139,6 +139,11 @@
               "default": "main",
               "description": "Default branch used when triggering runs without an explicit ref."
             },
+            "trusted_branch": {
+              "type": "string",
+              "default": "main",
+              "description": "Authoritative branch whose `faktri.yml` and `protected_paths` govern runs (S13)."
+            },
             "root": {
               "type": "string",
               "default": ".",
@@ -227,13 +232,13 @@
     "sandbox": {
       "type": "object",
       "additionalProperties": false,
-      "description": "OS/container isolation policy applied when executing stages (mandatory `container` or `os-sandbox` for agentic builds unless overridden by admin ceiling).",
+      "description": "OS/container isolation policy applied to ALL stages executing workspace code (`build`, `verify`, `release`, `deploy`, `rollback`), blocking host FS, daemon sockets/pipes, and loopback ports `7421` and `7422` (N1, N2).",
       "properties": {
         "isolation": {
           "type": "string",
           "enum": ["container", "os-sandbox", "none"],
           "default": "container",
-          "description": "Runtime isolation boundary keeping keys, host filesystem, and sibling bays unreachable."
+          "description": "Runtime isolation boundary keeping keys, host filesystem, sibling bays, daemon sockets, and loopback ports `7421`/`7422` unreachable."
         },
         "network": {
           "type": "string",
@@ -272,6 +277,11 @@
           "default": "pr-only",
           "description": "How verified changes land back onto the target branch."
         },
+        "wait_for_merge": {
+          "type": "boolean",
+          "default": true,
+          "description": "Pause after opening a PR (`awaiting_merge`) until merged into `default_branch` before running downstream `release`/`deploy` stages from the exact `merge_commit` (N4)."
+        },
         "branch_prefix": {
           "type": "string",
           "minLength": 1,
@@ -294,6 +304,11 @@
         "delete_branch_on_merge": {
           "type": "boolean",
           "default": true
+        },
+        "credential_ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Named OS-keystore Git landing credential profile used solely by daemon `builtin/git-land` (never exposed to sandboxes, N21)."
         }
       }
     },
@@ -334,7 +349,7 @@
         },
         "image": {
           "type": "string",
-          "description": "OCI container image (used by `docker` harness)."
+          "description": "OCI container image (used by `docker` harness); must be digest-pinned as `@sha256:<64-hex>` unless factory ceiling allows unpinned tags (S14)."
         },
         "command": {
           "type": "string",
@@ -346,6 +361,11 @@
             "type": "string"
           },
           "description": "Default CLI arguments passed to the harness."
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Model provider identifier (e.g. `anthropic`, `openai`, `local`) validated against `policy.allowed_model_providers` and factory ceilings (S11)."
         },
         "model": {
           "type": "string",
@@ -364,6 +384,11 @@
         "plugin": {
           "type": "string",
           "description": "Plugin binary or JSON-RPC adapter path (used by `custom` harness)."
+        },
+        "plugin_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Mandatory SHA-256 digest pin verified before executing any non-`builtin/*` custom harness plugin (S14)."
         }
       }
     },
@@ -416,16 +441,70 @@
           "type": "string",
           "description": "Optional predicate expression filtering inbound events."
         },
+        "allow_fork_prs": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether pull requests from forks may trigger zero-secret builds; fork PRs never receive secrets or run `land`/`release`/`deploy` (S13)."
+        },
+        "ignore_faktri_commits": {
+          "type": "boolean",
+          "default": true,
+          "description": "Ignore inbound `git` pushes authored or merged by FaktriOS (`Faktri-Run:` trailer or `landed_commits` ledger) to prevent self-triggering loops (N4)."
+        },
         "enabled": {
           "type": "boolean",
           "default": true
         }
       }
     },
+    "depEventConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Per-event reaction mode, predicate, schema, mapping, and queueing policy for a dependency link (N11).",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["notify", "approve", "auto"]
+        },
+        "when": {
+          "type": "string",
+          "minLength": 1
+        },
+        "input_schema": {
+          "oneOf": [
+            { "type": "object" },
+            { "type": "string", "minLength": 1 }
+          ]
+        },
+        "map": {
+          "type": "object",
+          "additionalProperties": { "type": "string" }
+        },
+        "notify_channels": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "debounce": {
+          "$ref": "#/$defs/duration"
+        },
+        "approve_supersede": {
+          "type": "string",
+          "enum": ["supersede", "queue"]
+        },
+        "concurrency": {
+          "type": "string",
+          "enum": ["queue", "cancel-previous", "drop"]
+        }
+      }
+    },
     "dependency": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["bay", "on", "mode"],
+      "required": ["bay", "on"],
+      "anyOf": [
+        { "required": ["mode"] },
+        { "required": ["events"] }
+      ],
       "properties": {
         "bay": {
           "$ref": "#/$defs/bayRef"
@@ -444,10 +523,20 @@
           },
           "description": "Upstream lifecycle events that notify this dependent bay."
         },
+        "events": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Per-event overrides (`release`, `deploy`, `withdraw`) allowing distinct schemas, mappings, and reaction modes on one link (N11).",
+          "properties": {
+            "release": { "$ref": "#/$defs/depEventConfig" },
+            "deploy": { "$ref": "#/$defs/depEventConfig" },
+            "withdraw": { "$ref": "#/$defs/depEventConfig" }
+          }
+        },
         "mode": {
           "type": "string",
           "enum": ["notify", "approve", "auto"],
-          "description": "Reaction policy when the upstream bay emits a matching event."
+          "description": "Default reaction policy when the upstream bay emits a matching event (overridden per event in `events`)."
         },
         "input_schema": {
           "description": "Consumer-side JSON Schema (inline object or relative file path) validating the incoming handoff payload.",
@@ -473,7 +562,13 @@
         },
         "debounce": {
           "$ref": "#/$defs/duration",
-          "description": "Coalesce burst events from the upstream bay within this window before starting a run."
+          "description": "Coalesce burst events for `auto`/`notify` modes within this window; never mutates an open `mode: approve` payload (S16)."
+        },
+        "approve_supersede": {
+          "type": "string",
+          "enum": ["supersede", "queue"],
+          "default": "supersede",
+          "description": "Behavior when a newer handoff arrives while a `mode: approve` item is pending: `supersede` invalidates the old approval and opens a new one; `queue` holds the newer handoff separately (S16)."
         },
         "concurrency": {
           "type": "string",
@@ -718,6 +813,12 @@
           "uniqueItems": true,
           "description": "Stage IDs within this bay that must succeed before this stage runs."
         },
+        "needs_policy": {
+          "type": "string",
+          "enum": ["all-succeeded", "allow-skipped"],
+          "default": "all-succeeded",
+          "description": "Controls behavior when an upstream stage in `needs` was skipped by `when`: `all-succeeded` skips this stage too; `allow-skipped` runs if all non-skipped upstreams succeeded and at least one upstream ran (S4 still requires an executed passing `verify` before `land`/`release`/`deploy`, N13)."
+        },
         "when": {
           "type": "string",
           "minLength": 1,
@@ -759,7 +860,12 @@
             "minLength": 1
           },
           "uniqueItems": true,
-          "description": "Names of local factory secrets injected at runtime; never serialized into handoffs or logs."
+          "description": "Names of local factory secrets injected at runtime; never serialized into handoffs or logs. Stages running agent-modified workspace code with secrets MUST transitively depend on a human review boundary (`role: gate` or human-merged PR, N1)."
+        },
+        "allow_agent_secrets": {
+          "type": "boolean",
+          "default": false,
+          "description": "Explicit opt-in required alongside admin `[security.ceilings].allow_agent_secrets = true` before passing `secrets` to an agentic stage (S10)."
         },
         "timeout": {
           "$ref": "#/$defs/duration"
@@ -886,6 +992,15 @@
           "default": true,
           "description": "Scrub known secret values from logs, handoff payloads, and remote status reports."
         },
+        "immutable_paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "description": "Control/checker paths snapshotted from `bay.repo.trusted_branch`; any `role: build` edit hard-fails (`immutable_path_modified`) without entering repair loops (`faktri.yml` and `.faktri/**` are always implicitly immutable, N5)."
+        },
         "protected_paths": {
           "type": "array",
           "items": {
@@ -893,7 +1008,39 @@
             "minLength": 1
           },
           "uniqueItems": true,
-          "description": "Workspace paths/globs snapshotted from the trusted base branch and immutable to `role: build` stages (`faktri.yml` and `.faktri/**` are always implicitly protected)."
+          "description": "Dependency/config manifest paths (e.g. `package.json`, `Cargo.toml`, `go.mod`) whose edits by `role: build` pause before `role: verify` for human diff approval (`protected_path_change`, N5) instead of hard-failing."
+        },
+        "allowed_model_providers": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "description": "Allowlist of model providers permitted for agentic stages and the Bay Manager (intersected with factory ceiling, S11)."
+        },
+        "retention": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Per-bay stored data retention overrides (clamped by factory `[storage.retention]` ceiling, S12).",
+          "properties": {
+            "run_logs_days": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "chat_history_days": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "failed_worktree_hours": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "artifacts_days": {
+              "type": "integer",
+              "minimum": 1
+            }
+          }
         }
       }
     },
@@ -907,10 +1054,19 @@
           "minLength": 1,
           "description": "Harness or adapter powering this Bay Manager agent (e.g. `claude-code`, `codex`, or custom plugin)."
         },
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Model provider identifier checked against `policy.allowed_model_providers` and factory ceiling (S11)."
+        },
         "model": {
           "type": "string",
           "minLength": 1,
           "description": "Model identifier used by this Bay Manager agent."
+        },
+        "budget": {
+          "$ref": "#/$defs/budget",
+          "description": "Token and USD spend limits enforced on this Bay Manager (clamped by `[security.ceilings].max_manager_daily_usd`, S19)."
         },
         "instructions": {
           "type": "string",

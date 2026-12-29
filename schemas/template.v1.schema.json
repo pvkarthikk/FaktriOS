@@ -68,6 +68,28 @@
             }
           }
         },
+        "compatible_with": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Explicit compatibility constraints defining valid layer combinations for this template (N18).",
+          "properties": {
+            "lang": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "uniqueItems": true
+            },
+            "framework": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "uniqueItems": true
+            },
+            "app_type": {
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 },
+              "uniqueItems": true
+            }
+          }
+        },
         "tags": {
           "type": "array",
           "items": {
@@ -114,8 +136,18 @@
         "budget": {
           "type": "object"
         },
+        "immutable_paths": {
+          "type": "array",
+          "description": "Control/checker paths snapshotted from trusted_branch; any agent edit hard-fails the run (N5).",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
         "protected_paths": {
           "type": "array",
+          "description": "Manifest/dependency files (e.g. package.json, Cargo.toml, go.mod) whose edits pause before verify for human diff approval (N5).",
           "items": {
             "type": "string",
             "minLength": 1

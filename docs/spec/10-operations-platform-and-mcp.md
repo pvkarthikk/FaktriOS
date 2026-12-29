@@ -104,14 +104,15 @@ Runs deterministic diagnostics and returns exit code `0` when healthy (or `1` wi
 - **Orphaned worktrees:** Detects `.faktri/worktrees/*` belonging to dead/completed runs (`--fix` prunes safely).
 - **Sandbox & runtime readiness:** Verifies Docker/OCI daemon (or Linux Landlock/bubblewrap / Windows AppContainer) availability.
 - **Harness CLIs:** Confirms configured binaries (`claude`, `codex`, `git`, `gh`) exist and report versions.
-- **Keys & ACL permissions:** Checks file mode `0600` (or Windows user-SID ACL) on `peers.json`, signing keys, `config.toml`, and IPC socket/pipe.
+- **Keys, keystore & ACL permissions (S6, S12):** Confirms private keys and peer tokens reside in the OS keystore (macOS Keychain / Linux Secret Service / Windows DPAPI & Credential Manager), warns on keys/tokens nearing expiry (7d peer tokens / 30d Ed25519 keys), and verifies `0700`/`0600` (or Windows user-SID DACL) on `~/.faktri`, `config.toml`, `peers.json`, and IPC socket/pipe.
+- **Audit chain integrity (S17):** Recomputes SHA-256 hash chain over `audit_events` and verifies Ed25519 signatures on `audit_checkpoints`.
 - **Federation clock skew:** Warns if paired remote peers exceed `±5m` timestamp replay window.
 - **Queue health:** Surfaces dead-letter handoffs, expired `waiting_sync` barriers, and stalled `paused_queued` backlogs.
 
-### 3.2 Online Backup & Atomic Restore
+### 3.2 Mandatory Encrypted Backup & Audited Restore (N20)
 
-- **Create:** `faktri backup create [--out <path>]` uses SQLite's online `VACUUM INTO` API (safe while daemon is running) and bundles non-secret `config.toml`, `peers.json` metadata (excluding private keys unless `--include-keys`), and SHA-256 checksums into a timestamped archive.
-- **Restore:** `faktri backup restore <archive> [--dry-run]` verifies archive checksums and `PRAGMA integrity_check` in a temp directory, requires the daemon to be stopped, swaps atomically, and keeps the previous database as `.bak`.
+- **Create (`admin` only):** `faktri backup create [--out <path>]` uses SQLite's online `VACUUM INTO` API (safe while daemon is running), bundles non-secret `config.toml`, `peers.json` metadata (private keys stay in the OS keystore — never exported), and SHA-256 checksums, and **ALWAYS encrypts** the archive (age / AES-256-GCM; plaintext backups are forbidden).
+- **Restore (`admin` only):** `faktri backup restore <archive> [--dry-run] [--confirm-state-rollback]` decrypts the archive, verifies checksums, audit chain integrity (S17), and `PRAGMA integrity_check` in a temp directory, requires the daemon to be stopped, **displays a diff of any reverted roles, `bay_privilege_baselines`, or `trusted_manifests`** (requiring `--confirm-state-rollback` if privileges would revert), swaps atomically keeping the previous DB as `.bak`, and logs `backup_restored` into the restored hash-chained `audit_events` log (S17).
 
 ---
 
@@ -162,8 +163,8 @@ FaktriOS exposes its authenticated daemon actions as a **Model Context Protocol 
 
 ### 6.1 Transports, Auth & Scoping
 
-- **Transports:** `faktri mcp serve --stdio` (for local IDEs/agents) or `faktri mcp serve --http 127.0.0.1:7422` (Streamable HTTP).
-- **Mandatory auth (S1):** Every MCP session authenticates as a real FaktriOS principal (`auth_method: "mcp-session"`), enforcing RBAC roles (`viewer`, `operator`, `approver`, `admin`) identically to CLI/Web UI.
+- **Transports:** `faktri mcp serve --stdio` (for local IDEs/agents) or `faktri mcp serve --http 127.0.0.1:7422` (Streamable HTTP). Loopback port `7422` is **explicitly blocked** inside every stage sandbox (N2).
+- **Mandatory auth & `operator` cap (S1, N2):** Every MCP session authenticates as a real FaktriOS principal (`auth_method: "mcp-session"`), but its effective role is **hard-capped at `min(principal.role, operator)`** — even if an `approver` or `admin` connects. Approvals (`role: gate`, `mode: approve` handoffs, environment promotions, `protected_path_change`, S5 policy escalations, and `requires_admin: true` evolution proposals) require a **direct human** at the CLI, Web UI, or verified chat and are **never** exposed over MCP.
 - **Least-privilege scoping (S3):** Passing `--bay <bay-id>` restricts the MCP session strictly to that single Bay (mirroring Bay Manager capability scoping).
 
 ### 6.2 MCP Tools Catalog
@@ -185,12 +186,13 @@ FaktriOS exposes its authenticated daemon actions as a **Model Context Protocol 
 | `trigger_run` | `operator` | Start a `run`, `release`, or `deploy` for a Bay. |
 | `simulate_handoff` | `operator` | Test a dependent Bay from a JSON payload file (F9). |
 | `withdraw_release` | `operator` | Emit a `withdraw` event superseding a prior release (F7). |
-| `promote_env` | `operator` | Promote a Bay run/commit to the next environment (F12). |
+| `promote_env` | `operator` | Request promotion of a Bay run/commit to the next environment (human approval gates still apply, F12, N2). |
 | `pause_scope` / `resume_scope` | `operator` | Pause or resume a factory, bay, or link (F5). |
-| `approve_gate` | `approver` | Approve or reject a paused gate/handoff (recorded with `mcp-session`). |
 | `query_memory` | `viewer` | Query scoped `episodic`, `semantic`, or `procedural` memory for a Bay or factory (F20). |
 | `list_evolution_proposals` | `viewer` | List open, trial, or adopted `EvolutionProposal` records (F20). |
-| `review_evolution_proposal` | `operator` | Approve, reject, snooze, or revert an evolution proposal; requires `admin` when `requires_admin: true` (F20, S5). |
+| `review_evolution_proposal` | `operator` | Non-privileged `operator` actions only (snooze, reject, or revert/review non-admin proposals); `requires_admin: true` proposals are blocked via MCP (F20, S5, N2). |
+| `get_audit_log` | `viewer` | Query append-only `audit_events` filtered by actor, action, or time window (S17). |
+| `verify_audit_log` | `viewer` | Verify the audit SHA-256 hash chain and Ed25519 checkpoints (S17). |
 | `chat_manager` | `viewer`+ | Send a message to the Factory Manager, a Bay Manager, or External Factory Manager. |
 
 ### 6.3 MCP Resources

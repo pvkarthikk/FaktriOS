@@ -220,17 +220,19 @@ Simulation completed cleanly. Use faktri logs sim-20261229-0011 for full output.
 
 ```bash
 $ faktri run payments-api --input @task.json --wait
-Run run-20261229-0042 started for payments-api (workspace: git-worktree + container sandbox)
+Run run-20261229-0042 started for payments-api (workspace: git-worktree + container sandbox on all stages)
 
   [1/5] implement        (claude-code)  Round 1  SUCCEEDED  51.4s
   [2/5] verify-tests     (ci-shell)     Round 1  FAILED     14.2s  (TestChargeIdempotency missing header check)
         -> repair loop round 2/3 dispatched to implement with scrubbed test feedback
   [1/5] implement        (claude-code)  Round 2  SUCCEEDED  42.8s
   [2/5] verify-tests     (ci-shell)     Round 2  SUCCEEDED  14.3s
-  [3/5] land-pr          (git-land)     Round 1  SUCCEEDED   6.4s
+  [3/5] land-pr          (git-land)     Round 1  AWAITING_MERGE
         -> PR opened: https://github.com/acme/payments-api/pull/418
+        -> waiting for PR merge into main (wait_for_merge: true; git-main ignores FaktriOS commits)
+        -> merged at commit 9a7c5e3b; clean sandboxed worktree checked out at merge commit
   [4/5] release-approval (human-gate)            WAITING_APPROVAL
-        approval_id: apr_8841  (required role: approver | expires in 24h)
+        approval_id: apr_8841  (human-only approver via CLI/UI/chat | expires in 24h)
 ```
 
 ### Approve the release gate
@@ -239,20 +241,24 @@ Run run-20261229-0042 started for payments-api (workspace: git-worktree + contai
 $ faktri approve apr_8841 --note "Reviewed PR #418 and idempotency test coverage"
 Approved apr_8841 as usr_karthik (Karthik, role: approver, auth_method: cli-session).
 
-  [5/5] publish-release  (ci-shell)     Round 1  SUCCEEDED  19.3s
+  [5/5] publish-release  (ci-shell)     Round 1  SUCCEEDED  19.3s  (sandboxed; secrets unlocked after human review)
 Emitted handoff 01JGF9A8M3K2Q7W9X5Z1B4C6D8 (event: release, v2.4.0, Ed25519 signed).
 Dispatched to dependents:
   - web-app (mode: approve) -> waiting as apr_8849
 ```
 
-The immutable envelope stored in the ledger matches [`examples/handoff-sample.json`](examples/handoff-sample.json) — including `landing.pr_url`, `contract.payload_sha256`, per-stage round counts, structured `provenance.approver`, and Ed25519 signature.
+The immutable envelope stored in the ledger matches [`examples/handoff-sample.json`](examples/handoff-sample.json) — including `landing.pr_url`, `landing.merge_commit`, `contract.payload_sha256`, per-stage round counts, structured `provenance.approver` (human-only, never MCP), and Ed25519 signature.
 
 ### Approve the downstream handoff and verify receipts
 
 ```bash
 $ faktri approve apr_8849 --note "Safe non-breaking SDK bump"
 Approved apr_8849 -> started web-app run run-20261229-0058.
+```
 
+> **Note:** On `web-app`, `sync-deps` updates `package.json`, which is in `protected_paths` (not hard-immutable `immutable_paths`). Before `verify-build` runs inside its container sandbox, FaktriOS pauses for human diff approval (`protected_path_change`), then continues cleanly through verification, PR landing, `deploy-approval`, and sandboxed `deploy-preview`.
+
+```bash
 $ faktri status payments-api
 Bay: payments-api (autonomy: supervised)
 Latest release: v2.4.0 (01JGF9A8M3K2Q7W9X5Z1B4C6D8)
@@ -510,7 +516,7 @@ Add FaktriOS to your MCP client configuration (authenticate as your user princip
 }
 ```
 
-With `--bay web-app`, the MCP session has least-privilege access only to `web-app` tools (`get_status`, `get_run_logs`, `plan_cascade`, `simulate_handoff`, `query_memory`, `list_evolution_proposals`, `review_evolution_proposal`, `chat_manager`, etc.) — enforcing the exact same RBAC and security policies as the CLI and Web UI.
+With `--bay web-app`, the MCP session has least-privilege access only to `web-app` tools (`get_status`, `get_run_logs`, `plan_cascade`, `simulate_handoff`, `query_memory`, `list_evolution_proposals`, `review_evolution_proposal`, `chat_manager`, etc.). **Every MCP session is hard-capped at `operator`** — AI agents cannot approve gates, handoffs, protected-file diffs, or admin escalations (approvals require a direct human at the CLI, Web UI, or verified chat), and loopback port `7422` is blocked inside every stage sandbox.
 
 ---
 

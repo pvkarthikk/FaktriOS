@@ -42,21 +42,26 @@ When a stage with `role: release` or `role: deploy` completes with exit status `
 
 When a Dependent Bay receives a `HandoffEnvelope`:
 
-1. **Verify envelope structure:** Validate against `faktri.handoff/v1`.
-2. **Verify signature (remote):** If received from a remote Factory, verify `signature` against the sender's pinned Ed25519 public key and confirm `payload_sha256` matches JCS-canonicalized `payload`.
+1. **Verify envelope structure & size (S19):** Reject oversized envelopes (`> max_handoff_bytes`, HTTP `413`), check `source.cascade_depth <= max_cascade_depth` (`cascade_limit_exceeded`), and validate against `faktri.handoff/v1`.
+2. **Verify sender, target, expiry, signature & ordering (S7):**
+   - For remote deliveries, confirm `envelope.source.factory_id` matches the authenticated peer session and `signature` verifies against an active/retiring pinned public key owned by that peer (`403 Forbidden` otherwise).
+   - Confirm `envelope.target.factory_id` matches this Factory (and `target.bay_id`, if present, matches the destination bay).
+   - Reject expired envelopes (`now > expires_at`) as `expired_rejected`.
+   - Confirm `payload_sha256` matches JCS-canonicalized `payload`.
+   - For `release`/`deploy`, compare `source.sequence` against `latest_handoffs.last_accepted_sequence` for `(target_bay_id, dep_alias)`; older arrivals after offline periods are recorded as `stale_ignored` and never overwrite newer state.
 3. **Deduplicate:** Check `(target_bay_id, idempotency_key)`. Duplicate deliveries return `200 OK` (ACK) without triggering duplicate runs.
-4. **Validate consumer contract:** If `deps[].input_schema` is specified, validate `envelope.payload` against it. On mismatch, record delivery state as `schema_mismatch`, emit `on_failure` notification, and **block** auto-execution.
-5. **Evaluate condition (`deps[].when`, F4):** If `when` is defined and evaluates to `false`, persist the delivery as `filtered_out` (no run, no approval noise) and still update `latest_handoffs` only if desired by policy.
-6. **Check pause state (F5):** If the `factory`, target `bay`, or specific `(target_bay_id, source_ref)` link is paused in `pause_states`, record delivery as `paused_queued`. Queued deliveries drain in order when resumed.
-7. **Map & hydrate multi-upstream inputs (F3, S2):**
-   - Update `latest_handoffs` for `(target_bay_id, dep_alias)` with the validated envelope.
-   - Evaluate `deps[].map` expressions and write `.faktri/run-context/inputs.json` containing the triggering dependency (`fresh: true`) plus sibling dependencies hydrated from `latest_handoffs` (`present`, `fresh: false`, `payload`, `mapped`).
+4. **Validate consumer contract (N11):** Resolve the effective per-event config from `deps[].events.<event>` (falling back to top-level `deps[]` defaults) so `release`, `deploy`, and `withdraw` each validate against their own `input_schema`, `when`, `map`, and `mode`. On mismatch, record delivery state as `schema_mismatch`, emit `on_failure` notification, and **block** auto-execution.
+5. **Evaluate condition (`when`, F4):** If `when` is defined and evaluates to `false`, persist the delivery as `filtered_out` (no run, no approval noise, and **do not** update `latest_handoffs`).
+6. **Check pause state (F5, N14):** If the `factory`, target `bay`, or specific `(target_bay_id, source_ref)` link is paused in `pause_states`, record delivery as `paused_queued`. Queued deliveries drain in order when resumed (an `admin`-placed pause can only be lifted by an `admin`, see Section 7.1).
+7. **Apply `deps_sync` & reaction mode (N3):**
+   - If `deps_sync.strategy == "all"`, transition delivery to `waiting_sync` until every alias in `wait_for` has an accepted, non-withdrawn handoff within `window`.
+   - `notify`: Record & send alerts (redacted, S11) to `notify_channels` (may coalesce via `debounce`). **Does NOT update `latest_handoffs`.**
+   - `approve`: Freeze the incoming envelope and create an `approvals` record bound to `bound_digest` and `expires_at` (**`debounce` never mutates an open approval**, S16). **Do NOT update `latest_handoffs` while `awaiting_approval`, `rejected`, `expired`, or `superseded` (N3).** Newer arrivals either `supersede` the old approval or `queue` separately (`deps[].approve_supersede`). Notify `notify_channels` and wait for a **direct human** `approver`/`admin` (CLI/Web UI/chat — never MCP, N2).
+   - `auto`: Apply `debounce` timer and `concurrency` rule (`queue`, `cancel-previous`, `drop`), accept the delivery, then proceed to Step 8.
+8. **Commit accepted handoff to `latest_handoffs` & hydrate inputs (F3, S2, N3):**
+   - **Only after acceptance** (`mode: auto` passing all checks, OR `mode: approve` after authenticated human approval and confirming `handoffs.withdrawn == 0`), upsert `latest_handoffs` for `(target_bay_id, dep_alias)` with `handoff_id`, `last_accepted_sequence`, `approval_id`, and `accepted_at`.
+   - Evaluate `deps[].map` expressions and write `.faktri/run-context/inputs.json` containing the triggering dependency (`fresh: true`) plus approved, non-withdrawn sibling dependencies hydrated from `latest_handoffs` (`present`, `fresh: false`, `payload`, `mapped`).
    - External values are written **strictly as JSON data**, never interpolated into `command` or `prompt` (S2).
-8. **Apply `deps_sync` & reaction mode:**
-   - If `deps_sync.strategy == "all"`, transition delivery to `waiting_sync` until every alias in `wait_for` has a fresh handoff within `window`.
-   - `notify`: Record & send alerts to `notify_channels`.
-   - `approve`: Enqueue approval record, send alerts to `notify_channels`, pause until an authenticated `approver`/`admin` decides.
-   - `auto`: Apply `debounce` timer and `concurrency` rule (`queue`, `cancel-previous`, `drop`), then enqueue Run.
 
 ---
 
@@ -69,11 +74,13 @@ See [examples/handoff-sample.json](../../examples/handoff-sample.json) for a com
 | `envelope_version` | Yes | Constant `"faktri.handoff/v1"`. |
 | `handoff_id` | Yes | Unique ULID for traceability and replay. |
 | `idempotency_key` | Yes | `<factory_id>:<bay_id>:<run_id>:<event>` preventing duplicate side effects. |
-| `event` | Yes | `"release"` or `"deploy"`. |
-| `source` | Yes | `factory_id`, `bay_id`, `run_id`, `emitted_at`, optional `git_commit`, `git_ref`, `release_tag`, and `landing` (`branch`, `pr_url`, `merge_commit`, F1). |
+| `event` | Yes | `"release"`, `"deploy"`, or `"withdraw"` (F7). |
+| `target` | Remote | `{ factory_id, bay_id? }` bound under the signature preventing cross-peer misrouting (S7). |
+| `expires_at` | Remote | RFC 3339 UTC expiry timestamp; consumers reject expired envelopes as `expired_rejected` (S7). |
+| `source` | Yes | `factory_id`, `bay_id`, `run_id`, `emitted_at`, monotonic `sequence` (S7), `cascade_depth` / `root_run_id` (S19), optional `git_commit`, `git_ref`, `release_tag`, and `landing` (`branch`, `pr_url`, `merge_commit`, F1). |
 | `contract` | Yes | `schema_id`, `schema_version` (semver), `payload_sha256`. |
 | `payload` | Yes | Validated JSON object emitted by the Provider Bay. |
-| `provenance` | No | `trigger_type`, per-stage summary (`id`, `role`, `harness`, `model`, `status`, `rounds`, `duration_ms`, F2), and structured authenticated `approver` (`principal_id`, `display_name`, `role`, `auth_method`, `approved_at`, S1). |
+| `provenance` | No | `trigger_type`, per-stage summary (`id`, `role`, `harness`, `model`, `status`, `rounds`, `duration_ms`, F2), and structured authenticated `approver` (`principal_id`, `display_name`, `role`, `auth_method`, `approved_at`, `approval_id`, `approved_digest`, S1, S16). |
 | `signature` | No | Detached Ed25519 signature (`algorithm`, `key_id`, `value`) required for cross-factory handoffs. |
 
 ---
@@ -115,14 +122,20 @@ CREATE TABLE handoffs (
   handoff_id        TEXT PRIMARY KEY,
   idempotency_key   TEXT NOT NULL UNIQUE,
   direction         TEXT NOT NULL CHECK (direction IN ('outbound', 'inbound')),
-  event             TEXT NOT NULL CHECK (event IN ('release', 'deploy')),
+  event             TEXT NOT NULL CHECK (event IN ('release', 'deploy', 'withdraw')),
   source_factory_id TEXT NOT NULL,
   source_bay_id     TEXT NOT NULL,
   source_run_id     TEXT NOT NULL,
+  source_sequence   INTEGER,                -- monotonic per (source_factory_id, source_bay_id) (S7)
+  target_factory_id TEXT,                   -- bound recipient factory (S7)
+  target_bay_id     TEXT,                   -- optional bound recipient bay (S7)
+  cascade_depth     INTEGER NOT NULL DEFAULT 0, -- bounded by max_cascade_depth (S19)
+  expires_at        TEXT,                   -- RFC 3339 expiry timestamp (S7)
   schema_id         TEXT NOT NULL,
   schema_version    TEXT NOT NULL,
   payload_sha256    TEXT NOT NULL,
   envelope_json     TEXT NOT NULL,
+  withdrawn         INTEGER NOT NULL DEFAULT 0, -- set to 1 on withdraw; excluded from latest_handoffs (N3)
   emitted_at        TEXT NOT NULL,
   received_at       TEXT NOT NULL
 );
@@ -133,7 +146,7 @@ CREATE TABLE handoff_deliveries (
   target_factory_id TEXT NOT NULL,
   target_bay_id     TEXT NOT NULL,
   mode              TEXT NOT NULL CHECK (mode IN ('notify', 'approve', 'auto')),
-  status            TEXT NOT NULL, -- queued, retrying, delivered, filtered_out, paused_queued, waiting_sync, awaiting_approval, triggered, schema_mismatch, dead_letter, dismissed
+  status            TEXT NOT NULL, -- queued, retrying, delivered, filtered_out, stale_ignored, expired_rejected, paused_queued, waiting_sync, awaiting_approval, triggered, schema_mismatch, cascade_limit_exceeded, dead_letter, dismissed
   attempt_count     INTEGER NOT NULL DEFAULT 0,
   next_attempt_at   TEXT,
   last_error        TEXT,
@@ -142,26 +155,52 @@ CREATE TABLE handoff_deliveries (
   UNIQUE (handoff_id, target_factory_id, target_bay_id)
 );
 
--- Multi-upstream hydration cache (F3)
+-- Multi-upstream hydration cache (F3) + monotonic order tracking (S7) — APPROVED & NON-WITHDRAWN ONLY (N3)
 CREATE TABLE latest_handoffs (
-  target_bay_id     TEXT NOT NULL,
-  dep_alias         TEXT NOT NULL,
-  handoff_id        TEXT NOT NULL REFERENCES handoffs(handoff_id),
-  mapped_json       TEXT NOT NULL,
-  updated_at        TEXT NOT NULL,
+  target_bay_id          TEXT NOT NULL,
+  dep_alias              TEXT NOT NULL,
+  handoff_id             TEXT NOT NULL REFERENCES handoffs(handoff_id),
+  last_accepted_sequence INTEGER,
+  approval_id            TEXT,              -- NULL for mode: auto; required for mode: approve (N3)
+  accepted_at            TEXT NOT NULL,
+  mapped_json            TEXT NOT NULL,
+  updated_at             TEXT NOT NULL,
   PRIMARY KEY (target_bay_id, dep_alias)
 );
 
--- Pause scopes for factory, bay, or single dep link (F5)
+-- Immutable approval binding table (S1, S16, N2, N5)
+CREATE TABLE approvals (
+  approval_id       TEXT PRIMARY KEY,
+  subject_kind      TEXT NOT NULL CHECK (subject_kind IN ('handoff_delivery', 'stage_gate', 'env_promotion', 'protected_path_change')),
+  subject_ref       TEXT NOT NULL,
+  bound_digest      TEXT NOT NULL,          -- SHA-256 binding exact payload/commit/manifest/diff shown to human approver
+  status            TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'superseded', 'expired')),
+  superseded_by     TEXT,
+  expires_at        TEXT NOT NULL,
+  decided_by        TEXT,
+  decided_at        TEXT
+);
+
+-- Pause scopes for factory, bay, or single dep link (F5, N14)
 CREATE TABLE pause_states (
   scope_kind        TEXT NOT NULL CHECK (scope_kind IN ('factory', 'bay', 'link')),
   scope_id          TEXT NOT NULL, -- '*' for factory, '<bay-id>' for bay, '<source_ref>-><bay-id>' for link
   paused_by         TEXT NOT NULL, -- authenticated principal_id (S1)
+  paused_by_role    TEXT NOT NULL CHECK (paused_by_role IN ('operator', 'approver', 'admin')),
   reason            TEXT,
   paused_at         TEXT NOT NULL,
   PRIMARY KEY (scope_kind, scope_id)
 );
 ```
+
+### 7.1 Pause Semantics (`faktri pause`, F5, N14)
+- **In-flight runs:** Default **graceful drain** (currently executing stage finishes cleanly, then no further stages start until resumed); passing `--cancel-running` immediately cancels active runs.
+- **Trigger behavior while paused:**
+  - `bay-handoff`: acknowledged (`200 OK`) and stored durably as `paused_queued` (drained in sequence order on resume).
+  - `cron`: skipped and recorded as `paused_skipped` (no backlog storm on resume).
+  - `git` / `webhook`: stored as `paused_queued`, coalesced per branch/trigger key.
+  - Manual `cli` / `chat` / `mcp`: rejected with HTTP `423 Locked` (unless `--force-queue` is specified).
+- **Admin pause lock:** An `operator` or `approver` **cannot** lift a pause placed by an `admin` (`paused_by_role == 'admin'` returns `403 admin_pause_locked`).
 
 ### Replay Semantics
 `faktri replay <handoff-id> [--bay <bay-id>]`:
@@ -199,16 +238,18 @@ CREATE TABLE handoff_receipts (
 
 ---
 
-## 9. Release Withdrawal (`withdraw` Event, F7)
+## 9. Release Withdrawal (`withdraw` Event, F7, N11)
 
 `faktri withdraw <bay-id> <handoff-id> [--reason <text>]` emits a signed `faktri.handoff/v1` envelope with:
 - `event: "withdraw"`
 - `supersedes_handoff_id: "<original-handoff-id>"`
-- Built-in preset `faktri://presets/withdraw/v1` (required: `reason`, `superseded_release_tag`; optional: `recommended_rollback_tag`, `severity`).
+- Built-in preset `faktri://presets/withdraw/v1` (required: `reason`, `superseded_release_tag`; optional: `recommended_rollback_tag`, `severity`). Dependent Bays configure `deps[].events.withdraw` with its own `input_schema`, `map`, and `mode` (distinct from `events.release`, **N11**).
 
 When a Dependent Bay subscribing to `on: [..., withdraw]` receives a withdrawal:
-1. Any unstarted `awaiting_approval`, `waiting_sync`, or `paused_queued` deliveries referencing `supersedes_handoff_id` are canceled immediately.
-2. If the original release already ran, the Bay executes any matching `role: rollback` stage (`when: "trigger.event == 'withdraw'"`) and returns a receipt with `outcome: "rolled_back"`.
+1. **Verify origin matches superseded release (N11):** Look up `supersedes_handoff_id` in `handoffs` and confirm `withdraw.source.factory_id == original.source_factory_id && withdraw.source.bay_id == original.source_bay_id`. Mismatches are rejected with `403 withdraw_origin_mismatch` and logged to `audit_events` (S17).
+2. **Evict from `latest_handoffs` (N3):** Mark `handoffs.withdrawn = 1` for `supersedes_handoff_id`. If `latest_handoffs` currently points to it for `(target_bay_id, dep_alias)`, immediately roll back to the most recent prior approved, non-withdrawn handoff (or delete the row so sibling-triggered runs see `present: false, withdrawn: true`).
+3. Any unstarted `awaiting_approval`, `waiting_sync`, or `paused_queued` deliveries referencing `supersedes_handoff_id` are canceled immediately.
+4. If the original release already ran, the Bay executes any matching `role: rollback` stage (`when: "trigger.event == 'withdraw'"`, routed through `verify` and `land` via `needs_policy: allow-skipped`, N13) and returns a receipt with `outcome: "rolled_back"`.
 
 ---
 
@@ -221,9 +262,9 @@ When a Dependent Bay subscribing to `on: [..., withdraw]` receives a withdrawal:
 
 ---
 
-## 11. Simulated Handoffs (`faktri simulate-handoff`, F9)
+## 11. Simulated Handoffs (`faktri simulate-handoff`, F9, N12)
 
 `faktri simulate-handoff <bay-id> --from <dep-alias> --payload <file.json> [--dry-run]` tests a Dependent Bay end-to-end without waiting for a real upstream release:
-- Validates `<file.json>` against `deps[].input_schema`, evaluates `deps[].when` and `deps[].map`, and writes `.faktri/run-context/inputs.json`.
+- Validates `<file.json>` against `deps[].events.<event>.input_schema` (or top-level `input_schema`), evaluates `when` and `map`, and writes `.faktri/run-context/inputs.json`.
 - Marks the Run `simulated: true` in SQLite.
-- **Safety guarantee:** Simulated runs **never** emit real outbound handoffs, **never** send `Result Receipt`s to upstream Providers, **never** open/merge real PRs (`land` stops at dry-run diff), and are excluded from production `run_metrics` / daily failure rates.
+- **Safety guarantee (N12):** Simulated runs execute **ONLY** `role: build` and `role: verify` stages — they **stop before `role: land`, `role: release`, `role: deploy`, and `role: rollback`** (marked `simulated_skipped`). They receive **zero secrets** (`stage.secrets` and `environments[].secrets` stripped), **never** write to `latest_handoffs`, **never** emit real outbound handoffs or `Result Receipt`s, **never** open/merge PRs, and are excluded from production `run_metrics` / daily failure rates.

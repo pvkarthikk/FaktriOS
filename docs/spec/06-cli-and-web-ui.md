@@ -25,33 +25,37 @@ FaktriOS ships **CLI-first (Phase 1)** followed by a **local self-hosted Web UI 
 | --- | --- | --- |
 | `faktri admin init` | `[--user <id>]` | Bootstrap the initial `admin` principal and Factory identity store (S1). |
 | `faktri login` / `logout` / `whoami` | `[--user <id>] [--oidc]` | Authenticate CLI session (OS keychain token), revoke session, or print active principal/role (S1). |
-| `faktri users` | `list \| add <id> --role <role> \| link-chat <id> <provider>:<uid> \| rm <id>` | Admin-only principal, RBAC role, and external chat ID mapping management (S1). |
+| `faktri users` | `list \| add <id> --role <r> \| grant\|revoke <id> --role <r> [--bay <id> \| --env <bay>/<env>] \| link-chat <id> <provider>:<uid> \| rm <id>` | Admin-only principal, scoped RBAC role bindings (no self-approval, N7), and chat ID mapping management (S1). |
 | `faktri init` | `[dir] [--bay <id>] [--template <name>]` | Scaffold a valid `faktri.yml` and `.faktri/outputs/` directory in a repository. |
-| `faktri bay create` | `[--guided] [--template <id>] [--lang <l>] [--framework <f>] [--app <a>] [--path <dir>]` | Create a new Bay manually, from a composable template, or via a Factory Manager interview (F19). |
-| `faktri template` | `list \| show <id> \| add <name> <path\|git-url> \| rm <name> \| validate <path>` | Browse built-in templates or register/validate custom user templates (F19). |
-| `faktri register` | `[path] [--scan <repo-dir>]` | Register a Bay (or `--scan` a monorepo for all `faktri.yml` files, F11). |
+| `faktri bay create` | `[--guided] [--template <id>] [--lang <l>] [--framework <f>] [--app <a>] [--path <dir>]` | Create a new Bay manually, from a curated v1 template, or via a Factory Manager interview (F19, N18). |
+| `faktri template` | `list \| show <id> \| add <name> <path\|git-url> [--commit <sha> --sha256 <hash>] \| update <name> \| diff <bay> \| upgrade <bay> \| rm <name> \| validate <path>` | Browse built-ins, `admin`-pin/update Git template packs (N15), or 3-way diff/upgrade Bays (F19, N19). |
+| `faktri register` | `[path] [--scan <repo-dir>]` | Register a Bay (or `--scan` a monorepo, F11); exceeding Safe Defaults pauses in `pending_admin_approval` (N8). |
 | `faktri validate` | `[path] [--all] [--strict]` | Validate `faktri.yml` against `faktri.v1.schema.json`, check S2/S3/S4 rules (no injection, sandbox, verify `allow_failure: false`), and detect DAG cycles. |
 | `faktri check-contracts` | `[bay-id] [--strict] [--against <ref>]` | Compare Provider `outputs` schemas against all local/remote Dependent `input_schema` and `map` paths; report breaking changes. |
 | `faktri plan` | `<bay-id> [--event <e>] [--payload <file>]` | Read-only cascade preview listing affected downstream bays, `when` filters, pause states, and required approvals (F8). |
-| `faktri simulate-handoff` | `<bay-id> --from <alias> --payload <file>` | Test a Dependent Bay from a JSON file with zero real outbound handoffs, receipts, or PR merges (F9). |
-| `faktri withdraw` | `<bay-id> <handoff-id> [--reason <text>]` | Emit a `withdraw` handoff pulling a prior release and triggering dependent cancellations/rollbacks (F7). |
+| `faktri simulate-handoff` | `<bay-id> --from <alias> --payload <file>` | Test a Dependent Bay (`build`/`verify` only; zero secrets; stops before `land`/`release`/`deploy`/`rollback`, F9, N12). |
+| `faktri withdraw` | `<bay-id> <handoff-id> [--reason <text>]` | Emit a `withdraw` handoff pulling a prior release and triggering dependent cancellations/rollbacks (F7, N11). |
 | `faktri promote` | `<bay-id> <run-id\|commit> --to <env>` | Promote a verified build to the next environment with per-environment approval gates (F12). |
-| `faktri policy approve` | `<bay-id> [--diff]` | Admin-only command approving a Bay's privilege escalation baseline (`pending_admin_approval`, S5). |
-| `faktri pause` | `--factory \| --bay <id> \| --link <src->dst> [--reason <text>]` | Pause execution while queuing incoming handoffs as `paused_queued` (F5). |
-| `faktri resume` | `--factory \| --bay <id> \| --link <src->dst>` | Resume a paused scope and drain queued handoffs in order (F5). |
+| `faktri policy approve` | `<bay-id> [--diff]` | Admin-only command approving a Bay's privilege escalation baseline (`pending_admin_approval`, S5, N8, N9). |
+| `faktri trust` | `<bay-id> [--diff]` | Explicitly trust initial or changed `faktri.yml` hash on `bay.repo.trusted_branch` (S13). |
+| `faktri keys` | `list \| rotate \| revoke <key-id>` | Manage OS-keystore Factory Ed25519 signing keys with retiring grace window and revocation (S6). |
+| `faktri audit` | `list [--actor <id>] [--action <t>] [--since <d>] \| verify` | Query append-only audit log and verify SHA-256 hash chain + Ed25519 checkpoints (S17). |
+| `faktri data` | `purge [--bay <id>] [--before <date>] [--scope <s>]` | Securely delete expired logs, chat, artifacts, or retained worktrees (`secure_delete` + `VACUUM`, S12). |
+| `faktri pause` | `--factory \| --bay <id> \| --link <src->dst> [--cancel-running] [--reason <text>]` | Pause execution (graceful drain or `--cancel-running`); admin pause cannot be lifted by operators (F5, N14). |
+| `faktri resume` | `--factory \| --bay <id> \| --link <src->dst>` | Resume a paused scope and drain queued handoffs in order (`admin` required if paused by `admin`, F5, N14). |
 | `faktri graph` | `[--format ascii\|dot\|mermaid\|json] [--include-remote]` | Render the multi-bay and multi-factory dependency graph with reaction modes, conditions, and pause badges. |
 | `faktri run` | `<bay-id> [--input <json\|@file>] [--ref <git-ref>] [--dry-run] [--wait]` | Start a Bay run via the `cli` trigger (or validate plan without executing using `--dry-run`). |
 | `faktri release` | `<bay-id> [--ref <git-ref>] [--input <json\|@file>] [--wait]` | Execute a Bay's flow through its `role: release` stage and emit a typed `release` handoff. |
 | `faktri deploy` | `<bay-id> [--ref <git-ref>] [--input <json\|@file>] [--wait]` | Execute a Bay's flow through its `role: deploy` stage and emit a typed `deploy` handoff. |
-| `faktri approve` | `<approval-id> [--note <text>]` | Approve a paused `gate` stage or `mode: approve` handoff delivery (requires `approver` or `admin` role, S1). |
-| `faktri reject` | `<approval-id> [--reason <text>]` | Reject a paused gate or handoff delivery (requires `approver` or `admin` role, S1). |
+| `faktri approve` | `<approval-id> [--expected-digest <sha>] [--note <text>]` | Approve a paused `gate`, `mode: approve` handoff, or `protected_path_change` diff bound to its frozen digest (human-only CLI/UI/chat, never MCP; S1, S16, N2, N5). |
+| `faktri reject` | `<approval-id> [--reason <text>]` | Reject a paused gate, handoff, or protected-file diff (human `approver`/`admin`, S1, N2). |
 | `faktri replay` | `<handoff-id> [--bay <bay-id>]` | Re-dispatch an immutable stored `HandoffEnvelope` to a Dependent Bay (or retry a dead-letter delivery). |
 | `faktri metrics` | `[bay-id] [--since 7d] [--json]` | Show spend per bay/day, lead time, failure rate, repair recovery, and budgets (F13). |
 | `faktri memory` | `list \| show <id> \| pin <id> \| forget <id>` | Inspect, pin, or forget scoped Bay/Factory episodic, semantic, and procedural memories (F20). |
 | `faktri evolve` | `list \| show <id> \| approve <id> \| reject <id> \| snooze <id> \| revert <id>` | Review, approve, snooze, reject, or revert threshold-gated optimization proposals (F20). |
-| `faktri doctor` | `[--fix]` | Diagnose SQLite integrity, orphaned worktrees, sandbox readiness, harness CLIs, ACLs, clock skew, and queues (F15). |
-| `faktri backup` | `create [--out <path>] \| restore <file> [--dry-run]` | Online SQLite backup (`VACUUM INTO`) and verified atomic restore (F15). |
-| `faktri mcp serve` | `[--stdio \| --http <addr>] [--bay <id>]` | Run authenticated MCP server exposing daemon actions as tools/resources (F18). |
+| `faktri doctor` | `[--fix]` | Diagnose SQLite integrity, audit chain (S17), key expiry (S6), orphaned worktrees, sandbox readiness, harness CLIs, ACLs, clock skew, and queues (F15). |
+| `faktri backup` | `create [--out <path>] \| restore <file> [--dry-run] [--confirm-state-rollback]` | **`admin`-only** mandatory encrypted SQLite backup and rollback-checked audited restore (F15, S12, N20). |
+| `faktri mcp serve` | `[--stdio \| --http <addr>] [--bay <id>]` | Run authenticated MCP server **capped at `operator`** (no gate approvals, port `7422` blocked in sandboxes; F18, N2). |
 | `faktri status` | `[bay-id] [--approvals] [--dlq] [--paused] [--remotes]` | Show active runs, repair rounds, receipt rollups (`2 of 3 green`), approvals, paused queues, DLQ, and remotes. |
 | `faktri logs` | `<run-id> [--stage <id>] [--round <n>] [--follow]` | Stream or inspect scrubbed stdout/stderr logs for a local or remote run (per repair round). |
 | `faktri chat` | `[bay-id] [--factory <id>] [--ask <prompt>]` | Chat with the local Factory Manager (default), a Bay Manager (`<bay-id>`), or a paired External Factory Manager (`--factory`). |
@@ -60,15 +64,16 @@ FaktriOS ships **CLI-first (Phase 1)** followed by a **local self-hosted Web UI 
 | `faktri remote add` | `<name> <invite-uri>` | Enroll a remote Factory with this Host Factory. |
 | `faktri remote approve` | `<peer-id> [--scopes <list>]` | Approve a pending inbound pairing request (`admin` only). |
 | `faktri remote list` | `[--json]` | List paired remote Factories with status, last heartbeat, bay count, and scopes. |
-| `faktri remote config` | `show <factory/bay> \| set <factory/bay> <key=val> \| reset <factory/bay>` | Inspect, push (opt-in), or reset non-secret remote config overrides. |
-| `faktri remote rm` | `<name>` | Unpair a remote Factory and revoke its stored credentials (`admin` only). |
+| `faktri remote config` | `show <factory/bay> \| set <factory/bay> <key=val> \| reset <factory/bay>` | Inspect, push (opt-in, S9 allowlist), or reset non-secret remote config overrides. |
+| `faktri remote rotate-token` | `<peer-id>` | Rotate a paired peer's OS-keystore bearer token (`admin` only, S6). |
+| `faktri remote revoke` / `rm` | `<name>` | Immediately revoke peer tokens/WS streams or unpair a remote Factory (`admin` only, S6). |
 | `faktri ui` | `[--port 7421] [--no-open]` | Launch the authenticated local Web UI served by the daemon (Phase 2). |
 
 ---
 
 ## 2. Phase 2 — Local Web UI (`faktri ui`)
 
-The Web UI is a single-page app compiled to static assets and embedded inside the FaktriOS binary (`http://127.0.0.1:7421` by default). **Login is mandatory** — all endpoints enforce authenticated session cookies (`HttpOnly`, `SameSite=Strict`), CSRF tokens, and RBAC roles (S1).
+The Web UI is a single-page app compiled to static assets and embedded inside the FaktriOS binary (`http://127.0.0.1:7421` by default). **Login is mandatory** — all endpoints enforce authenticated session cookies (`HttpOnly`, `SameSite=Strict`), CSRF tokens, `Host`/`Origin` allowlists (anti-DNS-rebinding), and RBAC roles (S1, S18). Model/remote content is HTML-sanitized under a strict CSP, models cannot draw Approve buttons (Action Cards are daemon-constructed), and binding beyond loopback refuses startup without TLS 1.3 + `Secure` cookies + HSTS (S18).
 
 ### Core Views
 
@@ -97,7 +102,8 @@ Served over a Unix domain socket (`~/.faktri/faktri.sock`, mode `0600`) on Linux
 | `/api/v1/auth/login` | `POST` | Authenticate principal and issue session cookie / bearer token (S1). |
 | `/api/v1/auth/logout` | `POST` | Revoke the active session token/cookie (S1). |
 | `/api/v1/auth/me` | `GET` | Return current authenticated principal ID, display name, and RBAC role (S1). |
-| `/api/v1/templates` | `GET` / `POST` | List built-in and user templates or register a custom template pack (`operator`+ for `POST`, F19). |
+| `/api/v1/templates` | `GET` / `POST` | List built-in and user templates or register a pinned template pack (`admin` for Git packs, F19, N15). |
+| `/api/v1/repo/detect` | `POST` | Daemon-executed bounded read-only repo marker detection feeding guided interviews (S3, N17). |
 | `/api/v1/interviews` | `POST` | Start a Factory Manager or Bay Manager guided setup interview (F19). |
 | `/api/v1/interviews/{id}/answer` | `POST` | Submit an interview answer and receive the next question or validated `faktri.yml` diff card (F19). |
 | `/api/v1/memory` | `GET` | Query scoped episodic/semantic/procedural memory (`?scope=`, `?bay_id=`, `?tier=`, F20). |
@@ -109,6 +115,10 @@ Served over a Unix domain socket (`~/.faktri/faktri.sock`, mode `0600`) on Linux
 | `/api/v1/pause` / `/api/v1/resume` | `POST` | Pause or resume a `factory`, `bay`, or single `link` scope (`operator`+, F5). |
 | `/api/v1/policy/approvals` | `GET` | List Bays in `pending_admin_approval` with privilege escalation diffs (`admin`, S5). |
 | `/api/v1/policy/approvals/{id}/decision` | `POST` | Approve or deny a privilege escalation baseline (`admin`, S5). |
+| `/api/v1/keys` / `/api/v1/keys/rotate` / `/api/v1/keys/{id}/revoke` | `GET` / `POST` | List, rotate, or revoke OS-keystore Factory signing keys (`admin` for mutations, S6). |
+| `/api/v1/bays/{id}/trust` | `POST` | Explicitly trust initial or changed `faktri.yml` hash on `trusted_branch` (`operator`+, S13). |
+| `/api/v1/audit` / `/api/v1/audit/verify` | `GET` | Query append-only `audit_events` or verify hash chain + Ed25519 checkpoints (`viewer`+, S17). |
+| `/api/v1/data/purge` | `POST` | Securely delete expired logs, chat, artifacts, or retained worktrees (`admin`, S12). |
 | `/api/v1/bays` | `GET` / `POST` | List or register local Bays (plus cached remote Bays with `?include_remote=true`). |
 | `/api/v1/bays/{id}/plan` | `POST` | Run read-only cascade preview across downstream bays (F8). |
 | `/api/v1/bays/{id}/simulate-handoff` | `POST` | Run isolated simulated handoff test (F9). |
@@ -121,11 +131,11 @@ Served over a Unix domain socket (`~/.faktri/faktri.sock`, mode `0600`) on Linux
 | `/api/v1/handoffs` | `GET` | Filterable handoff ledger (direction, bay, event, status). |
 | `/api/v1/handoffs/{id}/receipts` | `GET` | Fetch result receipts and `"X of Y green"` rollup for a handoff (F6). |
 | `/api/v1/handoffs/{id}/replay` | `POST` | Replay an immutable handoff envelope (`operator`+). |
-| `/api/v1/approvals` | `GET` | Pending approval queue (`gate` stages and `mode: approve` deliveries). |
-| `/api/v1/approvals/{id}/decision` | `POST` | Submit `{ decision: "approve" \| "reject", note }` (`approver`/`admin` only). |
+| `/api/v1/approvals` | `GET` | Pending approval queue (`gate` stages and `mode: approve` deliveries) with `bound_digest` and `expires_at` (S16). |
+| `/api/v1/approvals/{id}/decision` | `POST` | Submit `{ decision: "approve" \| "reject", expected_digest, note }` (`approver`/`admin` only; `409` on digest mismatch/superseded/expired, S16). |
 | `/api/v1/metrics` | `GET` | Query cost & delivery metrics and daily budget utilization (F13). |
 | `/api/v1/doctor` | `GET` | Run health diagnostics (`faktri doctor`, F15). |
-| `/api/v1/backups` | `GET` / `POST` | List or create online SQLite backups (`admin`, F15). |
+| `/api/v1/backups` | `GET` / `POST` | List or create mandatorily encrypted SQLite backups (`admin`, F15, S12, N20). |
 | `/api/v1/remotes` | `GET` / `POST` | List or pair remote Factories (`admin` for `POST`). |
 | `/api/v1/chats` | `GET` | List all manager chat threads (local Factory Manager, Bay Managers, paired External Factory Managers). |
 | `/api/v1/chats/{manager_id}/messages` | `GET` / `POST` | Fetch conversation history or send a message / action-card confirmation. |

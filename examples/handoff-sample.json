@@ -3,11 +3,19 @@
   "handoff_id": "01JGF9A8M3K2Q7W9X5Z1B4C6D8",
   "idempotency_key": "laptop-main:payments-api:run-20261229-0042:release",
   "event": "release",
+  "target": {
+    "factory_id": "laptop-main",
+    "bay_id": "web-app"
+  },
+  "expires_at": "2026-12-30T08:45:12Z",
   "source": {
     "factory_id": "laptop-main",
     "bay_id": "payments-api",
     "run_id": "run-20261229-0042",
     "emitted_at": "2026-12-29T08:45:12Z",
+    "sequence": 42,
+    "cascade_depth": 0,
+    "root_run_id": "run-20261229-0042",
     "git_commit": "4f8e9a2c1b7d3e6f0a5c8b9d2e1f4a7c3b6d9e0f",
     "git_ref": "main",
     "release_tag": "v2.4.0",
@@ -78,7 +86,9 @@
       "display_name": "Karthik",
       "role": "approver",
       "auth_method": "cli-session",
-      "approved_at": "2026-12-29T08:44:50Z"
+      "approved_at": "2026-12-29T08:44:50Z",
+      "approval_id": "apr_8841",
+      "approved_digest": "8d9b2d3b1e4b3c0e2a8d8f7e6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8c7b"
     }
   },
   "signature": {

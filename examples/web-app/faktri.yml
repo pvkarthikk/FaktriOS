@@ -7,6 +7,7 @@ bay:
   repo:
     url: https://github.com/acme/acme-monorepo
     default_branch: main
+    trusted_branch: main
     root: apps/web-app
     manifest_path: apps/web-app/faktri.yml
   tags:
@@ -22,14 +23,17 @@ bay:
         - registry.npmjs.org
   landing:
     strategy: pr-auto-merge
+    wait_for_merge: true
     branch_prefix: faktri/web-app/
     merge_method: squash
     commit_signoff: true
     delete_branch_on_merge: true
+    credential_ref: git-landing-default
 
 harnesses:
   codex-builder:
     type: codex
+    provider: openai
     model: o4-mini
     timeout: 20m
   node-shell:
@@ -50,6 +54,7 @@ triggers:
       - "apps/web-app/**"
     paths_ignore:
       - "**/*.md"
+    ignore_faktri_commits: true
     enabled: true
   - id: slack-frontend
     type: slack
@@ -67,33 +72,45 @@ deps:
     on:
       - release
       - withdraw
-    mode: approve
     required: false
-    debounce: 30s
-    concurrency: queue
-    notify_channels:
-      - slack:#web-app-deploys
-    input_schema:
-      type: object
-      required:
-        - api_version
-        - openapi_url
-        - sdk_package
-      properties:
-        api_version:
-          type: string
-        openapi_url:
-          type: string
-          format: uri
-        sdk_package:
-          type: string
-        breaking_changes:
-          type: boolean
-    map:
-      payments_api_version: $.payload.api_version
-      payments_openapi_url: $.payload.openapi_url
-      payments_sdk_package: $.payload.sdk_package
-      payments_breaking: $.payload.breaking_changes
+    events:
+      release:
+        mode: approve
+        debounce: 30s
+        approve_supersede: supersede
+        concurrency: queue
+        notify_channels:
+          - slack:#web-app-deploys
+        input_schema:
+          type: object
+          required:
+            - api_version
+            - openapi_url
+            - sdk_package
+          properties:
+            api_version:
+              type: string
+            openapi_url:
+              type: string
+              format: uri
+            sdk_package:
+              type: string
+            breaking_changes:
+              type: boolean
+        map:
+          payments_api_version: $.payload.api_version
+          payments_openapi_url: $.payload.openapi_url
+          payments_sdk_package: $.payload.sdk_package
+          payments_breaking: $.payload.breaking_changes
+      withdraw:
+        mode: approve
+        concurrency: queue
+        notify_channels:
+          - slack:#web-app-alerts
+        input_schema: faktri://presets/withdraw/v1
+        map:
+          withdrawn_tag: $.payload.superseded_release_tag
+          withdraw_reason: $.payload.reason
 
   - bay: build-box/design-tokens
     alias: tokens
@@ -159,7 +176,8 @@ flow:
       Check `deps.payments` and `deps.tokens` — only update a dependency when
       `present` is true, and prioritize any dependency marked `fresh: true`.
       If `.faktri/run-context/repair-feedback.json` exists, fix the reported
-      verification errors without touching protected paths.
+      verification errors without touching immutable paths (`faktri.yml`, `.faktri/**`, `scripts/deploy-preview.sh`).
+      Any `package.json` dependency edit pauses for human diff approval before `verify-build`.
     budget:
       max_tokens: 200000
       max_usd: 3.5
@@ -179,6 +197,8 @@ flow:
     harness: node-shell
     needs:
       - sync-deps
+      - rollback-payments
+    needs_policy: allow-skipped
     command: npm ci && npm run typecheck && npm test && npm run build
     retries: 1
     repair:
@@ -206,14 +226,23 @@ flow:
     needs:
       - verify-build
       - verify-breaking-migration
+    needs_policy: allow-skipped
     timeout: 5m
+
+  - id: deploy-approval
+    name: Approve preview deployment after human review
+    role: gate
+    harness: human-gate
+    needs:
+      - land-pr
+    timeout: 24h
 
   - id: deploy-preview
     name: Deploy web-app preview and emit deploy payload
     role: deploy
     harness: node-shell
     needs:
-      - land-pr
+      - deploy-approval
     command: ./scripts/deploy-preview.sh && ./scripts/write-deploy-output.sh
     outputs_file: .faktri/outputs/deploy.json
     secrets:
@@ -235,14 +264,22 @@ policy:
   allow_remote_config: true
   max_concurrent_runs: 2
   redact_secrets: true
-  protected_paths:
+  immutable_paths:
     - faktri.yml
-    - package.json
     - scripts/deploy-preview.sh
+  protected_paths:
+    - package.json
+    - package-lock.json
+  allowed_model_providers:
+    - openai
 
 manager:
   harness: codex
+  provider: openai
   model: o4-mini
+  budget:
+    max_daily_usd: 5.0
+    on_exceed: notify
   autonomy: supervised
   instructions: |
     You own the web-app bay. Monitor incoming handoffs from payments-api and build-box/design-tokens, summarize impact before approval, and report build/preview status to users and the Factory Manager.

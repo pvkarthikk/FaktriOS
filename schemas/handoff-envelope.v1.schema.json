@@ -39,6 +39,29 @@
       "minLength": 1,
       "description": "For `withdraw` events, the `handoff_id` of the original release/deploy handoff being pulled."
     },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["factory_id"],
+      "description": "Intended recipient factory (and optional bay) bound under the envelope signature; required for cross-factory deliveries (S7).",
+      "properties": {
+        "factory_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+          "description": "Intended destination factory ID."
+        },
+        "bay_id": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+          "description": "Optional intended destination bay ID."
+        }
+      }
+    },
+    "expires_at": {
+      "type": "string",
+      "format": "date-time",
+      "description": "RFC 3339 UTC timestamp after which consumers reject this envelope as expired (S7)."
+    },
     "source": {
       "type": "object",
       "additionalProperties": false,
@@ -63,6 +86,22 @@
           "type": "string",
           "format": "date-time",
           "description": "RFC 3339 UTC timestamp when the handoff was sealed and emitted."
+        },
+        "sequence": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Strictly monotonic per-(source_factory_id, source_bay_id) sequence number preventing older releases from overwriting newer state after offline periods (S7)."
+        },
+        "cascade_depth": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Cross-bay propagation hop counter bounded by factory `max_cascade_depth` (S19)."
+        },
+        "root_run_id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Originating run ID that started this handoff cascade (S19)."
         },
         "git_commit": {
           "type": "string",
@@ -188,13 +227,28 @@
             },
             "auth_method": {
               "type": "string",
-              "enum": ["cli-session", "web-session", "oidc", "chat-verified", "mcp-session"],
-              "description": "Authentication mechanism verified by the Factory daemon."
+              "enum": ["cli-session", "web-session", "oidc", "chat-verified"],
+              "description": "Human authentication mechanism verified by the Factory daemon (CLI, Web UI, or verified chat; MCP sessions cannot approve gates, N2)."
             },
             "approved_at": {
               "type": "string",
               "format": "date-time",
               "description": "RFC 3339 UTC timestamp when approval was recorded."
+            },
+            "approval_id": {
+              "type": "string",
+              "minLength": 1,
+              "description": "Immutable approval record identifier bound to this exact payload/commit (S16)."
+            },
+            "approved_digest": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$",
+              "description": "Hex-encoded SHA-256 digest binding the approval to the exact payload and commit shown to the approver (S16)."
+            },
+            "self_approved": {
+              "type": "boolean",
+              "default": false,
+              "description": "True only when factory admin explicitly enabled solo-dev `allow_self_approval = true`; otherwise self-approval is forbidden (N7)."
             }
           }
         }

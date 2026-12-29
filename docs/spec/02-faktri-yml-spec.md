@@ -39,14 +39,15 @@ Unknown top-level keys are rejected (`additionalProperties: false`) so typos are
 | `name` | `string` | Yes | — | Display label shown in CLI and Web UI. |
 | `description` | `string` | No | `""` | Short summary of what this Bay builds/releases. |
 | `repo.url` | `string` | No | — | Git clone URL or local path. |
-| `repo.default_branch` | `string` | No | `"main"` | Default ref and trusted verification baseline branch (S4). |
-| `repo.root` | `string` | No | `"."` | Forward-slash relative root directory for monorepo bays (F11). |
-| `repo.manifest_path` | `string` | No | — | Forward-slash relative path to `faktri.yml` inside a monorepo (F11). |
+| `repo.default_branch` | `string` | No | `"main"` | Default ref used when triggering runs without an explicit ref. |
+| `repo.trusted_branch` | `string` | No | `"main"` | Authoritative branch whose `faktri.yml` and `protected_paths` govern runs (S4, S13). |
+| `repo.root` | `string` | No | `"."` | Forward-slash relative root directory for monorepo bays (F11, contained within workspace, S15). |
+| `repo.manifest_path` | `string` | No | — | Forward-slash relative path to `faktri.yml` inside a monorepo (F11, S15). |
 | `tags` | `string[]` | No | `[]` | Unique labels for filtering (`backend`, `frontend`, `core-service`). |
 | `workspace.strategy` | `"git-worktree" \| "ephemeral-dir" \| "in-place"` | No | `"git-worktree"` | Isolation mode per Run. See [04 — Harnesses & Channels](04-harnesses-and-channels.md). |
-| `workspace.workdir` | `string` | No | `"."` | Relative subdirectory inside the workspace. |
-| `workspace.sandbox` | `{ isolation, network, allowed_hosts?, read_only_paths? }` | No | `container` / `allowlist` | OS/container boundary isolating agent builds from keys, host FS, and sibling bays (S3). |
-| `landing` | `{ strategy, branch_prefix?, merge_method?, draft_pr?, commit_signoff?, delete_branch_on_merge? }` | No | `pr-only` / `faktri/` / `squash` | How verified build edits become branches, commits, PRs, and merges (F1). |
+| `workspace.workdir` | `string` | No | `"."` | Relative subdirectory inside the workspace (no `..`/absolute/symlink escape, S15). |
+| `workspace.sandbox` | `{ isolation, network, allowed_hosts?, read_only_paths? }` | No | `container` / `allowlist` | OS/container boundary isolating **ALL** workspace-executing stages (`build`, `verify`, `release`, `deploy`, `rollback`), blocking host FS, daemon sockets/pipes, and loopback ports `7421`/`7422` (S3, N1, N2). |
+| `landing` | `{ strategy, wait_for_merge?, credential_ref?, branch_prefix?, merge_method?, draft_pr?, commit_signoff?, delete_branch_on_merge? }` | No | `pr-only` / `wait_for_merge: true` / `faktri/` / `squash` | How verified build edits become branches, commits, PRs, and merges using an OS-keystore bot account (`credential_ref`, N21); pauses in `awaiting_merge` before `release`/`deploy` run from `merge_commit` (F1, N4). |
 | `template` | `{ id, version?, source?, stack? }` | No | — | Origin template metadata (`builtin`, `factory`, `bay`, `git`) and `lang`/`framework`/`app_type` stack (F19). |
 
 ### 2.2 `harnesses`
@@ -55,14 +56,16 @@ Each entry maps a slug key (e.g. `agent-builder`, `ci-shell`) to an adapter defi
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `type` | `"shell" \| "docker" \| "claude-code" \| "codex" \| "openhands" \| "custom"` | Yes | Built-in or plugin harness kind. |
-| `image` | `string` | No | OCI container image (for `docker`). |
+| `type` | `"shell" \| "docker" \| "claude-code" \| "codex" \| "openhands" \| "custom"` | Yes | Built-in or plugin harness kind (restricted by `[security.ceilings].allowed_harness_types`, S14). |
+| `image` | `string` | No | OCI container image (for `docker`); must be `@sha256:<64-hex>` digest-pinned unless ceiling permits tags (S14). |
 | `command` | `string` | No | Binary/shell executable path. |
 | `args` | `string[]` | No | Default CLI arguments. |
+| `provider` | `string` | No | Model provider identifier checked against `policy.allowed_model_providers` and factory ceiling (S11). |
 | `model` | `string` | No | Model identifier for agentic harnesses. |
 | `env` | `map<string, string>` | No | Non-secret environment variables. |
 | `timeout` | `duration` | No | Default stage timeout (e.g. `20m`, `5m30s`). |
 | `plugin` | `string` | No | Built-in plugin ref (e.g. `builtin/human-gate`) or path to JSON-RPC adapter binary. |
+| `plugin_sha256` | `string` | External plugins | Mandatory 64-char hex SHA-256 digest pin verified before executing non-`builtin/*` plugins (S14). |
 
 Stages may also reference built-in shorthand identifiers (`shell`, `docker`, `git-land`, `human-gate`) without declaring an entry in `harnesses`.
 
@@ -78,6 +81,8 @@ Stages may also reference built-in shorthand identifiers (`shell`, `docker`, `gi
 | `schedule` | `string` | No | Standard 5-field cron expression (for `cron`). |
 | `channel` | `string` | No | Channel identifier (e.g., `"#payments-releases"`). |
 | `filter` | `string` | No | Optional predicate expression on trigger metadata. |
+| `allow_fork_prs` | `boolean` | No | Defaults to `false`. When `true`, fork PRs run zero-secret builds using `trusted_branch` manifest only (S13). |
+| `ignore_faktri_commits` | `boolean` | No | Defaults to `true`. Skips `git` pushes authored or merged by FaktriOS (`Faktri-Run:` / `landed_commits`) to prevent loops (N4). |
 | `enabled` | `boolean` | No | Defaults to `true`. |
 
 ### 2.4 `deps` & `deps_sync` (Cross-Bay Wiring)
@@ -89,13 +94,15 @@ Each item in `deps[]` binds this Dependent (Parent) Bay to an upstream Provider 
 | `bay` | `bayRef` | Yes | — | Local `<bay-id>` or remote `<factory-id>/<bay-id>`. |
 | `alias` | `slug` | No | derived from `bay` | Alias exposing this dependency inside `.faktri/run-context/inputs.json` and `when` predicates. |
 | `on` | `("release" \| "deploy" \| "withdraw")[]` | Yes | — | Non-empty unique list of upstream events that fire this link (F7 adds `withdraw`). |
-| `mode` | `"notify" \| "approve" \| "auto"` | Yes | — | Reaction policy described below (clamped by factory `[security.ceilings].max_dep_mode`, S5). |
+| `events` | `{ release?, deploy?, withdraw? }` | Conditional | — | Per-event overrides (`mode`, `when`, `input_schema`, `map`, `notify_channels`, `debounce`, `approve_supersede`, `concurrency`) so `withdraw` and `release` use distinct schemas and modes (N11). Required if top-level `mode` is omitted. |
+| `mode` | `"notify" \| "approve" \| "auto"` | Conditional | — | Default reaction policy (clamped by factory `[security.ceilings].max_dep_mode`, S5). Required if `events` is omitted. |
 | `when` | `string` | No | — | Safe condition predicate evaluated against the incoming envelope (e.g., `"$.payload.environment == 'production'"`). Non-matches become `filtered_out` (F4). |
 | `required` | `boolean` | No | `false` | In `deps_sync.strategy: any`, requires at least one historical handoff from this dep before runs can start (F3). |
 | `input_schema` | `object \| string` | No | — | Consumer-side Draft 2020-12 JSON Schema (inline or relative file path) validating incoming `payload`. |
 | `map` | `map<string, string>` | No | identity | Maps local input keys to JSONPath/dot-path expressions against the incoming `HandoffEnvelope`. |
 | `notify_channels` | `string[]` | No | `[]` | Outbound channels alerted when this dependency fires. |
-| `debounce` | `duration` | No | `0s` | Coalesces rapid burst releases from the upstream bay; latest payload wins. |
+| `debounce` | `duration` | No | `0s` | Coalesces burst events for `auto`/`notify` modes only; **never** mutates an open `mode: approve` payload (S16). |
+| `approve_supersede` | `"supersede" \| "queue"` | No | `"supersede"` | On newer arrival while an approval is pending: `supersede` invalidates the old approval and opens a new one; `queue` holds it separately (S16). |
 | `concurrency` | `"queue" \| "cancel-previous" \| "drop"` | No | `"queue"` | Policy when a new handoff arrives while a run triggered by this same dependency is still running. |
 
 **`deps_sync` (F3):**
@@ -132,33 +139,40 @@ When a stage with `role: release` (or `deploy`) finishes successfully, FaktriOS 
 | `environment` | `slug` | No | — | Optional target environment from top-level `environments[]` (F12). |
 | `harness` | `string` | Yes | — | Key in `harnesses` or built-in identifier (`shell`, `docker`, `git-land`, `human-gate`). |
 | `needs` | `slug[]` | No | `[]` | Upstream stage IDs within this same Flow. Must form a DAG. `land`/`release`/`deploy` MUST transitively depend on `verify` (S4). |
+| `needs_policy` | `"all-succeeded" \| "allow-skipped"` | No | `"all-succeeded"` | Behavior when an upstream in `needs` was skipped by `when`: `allow-skipped` runs if non-skipped upstreams succeeded and ≥1 ran (S4 still requires an executed passing `verify`, N13). |
 | `when` | `string` | No | — | Safe condition predicate evaluated against trigger/run/hydrated `deps` state; non-matching stages are skipped (F4). |
 | `command` | `string` | No | — | Static trusted command for deterministic harnesses. **No `${inputs.*}`/`${deps.*}`/`${trigger.*}` interpolation (S2).** |
 | `argv` | `string[]` | No | — | Shell-free executable + argument vector (`execve`) preventing shell injection (S2). |
 | `prompt` | `string` | No | — | Static trusted instructions for agentic harnesses. **No `${inputs.*}`/`${deps.*}`/`${trigger.*}` interpolation (S2).** |
 | `args` | `string[]` | No | `[]` | Extra arguments appended to harness invocation. |
 | `env` | `map<string, string>` | No | `{}` | Stage-scoped non-secret environment variables. |
-| `secrets` | `string[]` | No | `[]` | Local secret names injected at runtime; never persisted to logs or handoffs. |
+| `secrets` | `string[]` | No | `[]` | Local secret names injected into deterministic stages only by default (S10); stages running agent-modified workspace code with secrets MUST transitively depend on a human review boundary (`role: gate` or human-merged PR, N1); never persisted to logs, prompts, chat, or handoffs (S11). |
+| `allow_agent_secrets` | `boolean` | No | `false` | Triple-gate opt-in required alongside admin ceiling and `faktri policy approve` to pass `secrets` to agentic stages (S10). |
 | `timeout` | `duration` | No | harness default | Hard wall-clock limit for this stage. |
 | `retries` | `integer` | No | `0` | Retry count on non-zero exit (not applied to `gate` stages). |
 | `repair` | `{ target_stage, max_rounds, include_logs?, max_log_bytes? }` | No | — | Bounded `verify → build → verify` repair loop sending scrubbed diagnostics to a prior `build` stage (F2). |
 | `budget` | `{ max_tokens?, max_usd?, max_daily_tokens?, max_daily_usd?, on_exceed? }` | No | — | Per-run and per-day spend guardrails (F13). |
-| `produces` | `{ values_file?, artifacts? }` | No | — | Structured JSON values and file artifacts passed to later stages in the same run (F10). |
-| `consumes` | `{ from_stage, artifact?, mount_as? }[]` | No | `[]` | Mounts upstream stage values/artifacts read-only under `.faktri/run-context/` (F10). |
-| `outputs_file` | `string` | No | — | Relative JSON file path produced by this stage for contract validation. |
+| `produces` | `{ values_file?, artifacts? }` | No | — | Structured JSON values and file artifacts passed to later stages in the same run (F10, paths contained in workspace, S15). |
+| `consumes` | `{ from_stage, artifact?, mount_as? }[]` | No | `[]` | Mounts upstream stage values/artifacts read-only under `.faktri/run-context/` (F10, S15). |
+| `outputs_file` | `string` | No | — | Relative JSON file path produced by this stage for contract validation (contained in workspace, S15). |
 | `allow_failure` | `boolean` | No | `false` | **Forbidden (`false` required)** on `role: verify` stages (enforced in schema, S4). |
 
 ### 2.7 `notifications`, `environments`, `budget` & `policy`
 
-- **`notifications`:** Lifecycle hooks (`on_release`, `on_deploy`, `on_withdraw`, `on_failure`, `on_approval_needed`) plus `reminders` (`after`, `repeat`, `escalate_after`, `escalate_to`) and `daily_digest` (`enabled`, `schedule`, `channel`) (F7, F14).
+- **`notifications`:** Lifecycle hooks (`on_release`, `on_deploy`, `on_withdraw`, `on_failure`, `on_approval_needed`) plus `reminders` (`after`, `repeat`, `escalate_after`, `escalate_to`) and `daily_digest` (`enabled`, `schedule`, `channel`) (F7, F14). All outbound messages are redacted (S11).
 - **`environments` (F12):** Array of `{ name, promotes_from?, require_approval?, required_approvers?, approver_roles?, secrets?, env?, when? }` enabling staged promotion (e.g., `staging` → `production`).
 - **`budget` (F13):** Top-level per-run (`max_tokens`, `max_usd`) and per-UTC-day (`max_daily_tokens`, `max_daily_usd`) caps with `on_exceed: cancel | pause-bay | notify`.
 - **`policy`:**
   - `allow_remote_trigger` (default `false`): Remote factories may trigger runs only when `true` (and within factory ceiling, S5).
-  - `allow_remote_config` (default `false`): Remote factories may push non-secret config overrides only when `true` (and within factory ceiling, S5).
+  - `allow_remote_config` (default `false`): Remote factories may push allowlisted non-secret config overrides only when `true` (and within factory ceiling, S5, S9).
   - `max_concurrent_runs` (default `1`): Per-bay concurrency ceiling.
-  - `redact_secrets` (default `true`): Scrubs known secret values from logs, handoff payloads, and remote status streams.
-  - `protected_paths` (default `[]`): Paths/globs snapshotted from the trusted base branch and immutable to `role: build` stages (`faktri.yml` and `.faktri/**` are always implicitly protected, S4).
+  - `redact_secrets` (default `true`): Scrubs known secret values before logs, prompts, `data_payload`, chat history, notifications, memory, and handoff payloads (S11).
+  - `immutable_paths` (default `[]`): Control/checker paths snapshotted from `bay.repo.trusted_branch`; any `role: build` edit hard-fails (`immutable_path_modified`) without entering repair loops (`faktri.yml` and `.faktri/**` are always implicitly immutable, S4, S13, N5).
+  - `protected_paths` (default `[]`): Dependency/manifest paths (e.g., `package.json`, `Cargo.toml`, `go.mod`) whose edits by `role: build` pause **before `role: verify`** for human diff approval (`protected_path_change`, S16, N2, N5) instead of hard-failing.
+  - `allowed_model_providers` (optional): Allowlist of model providers intersected with factory `[security.ceilings].allowed_model_providers` (S11).
+  - `retention` (optional): `{ run_logs_days?, chat_history_days?, failed_worktree_hours?, artifacts_days? }` tightening factory `[storage.retention]` limits (S12).
+
+> **Path containment & offline schemas (S15):** Every relative path (`workdir`, `repo.root`, `manifest_path`, `outputs.*`, `input_schema`, `outputs_file`, `produces`, `consumes`, `read_only_paths`) MUST stay within the workspace root (no `..`, absolute/UNC/drive paths, or escaping symlinks). Schema compilation disables all HTTP/HTTPS `$ref` network fetches.
 
 ### 2.8 `manager`
 
@@ -167,7 +181,9 @@ Optional configuration for the **Bay Manager** agent that owns this Bay, tracks 
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
 | `harness` | `string` | No | Factory default | Harness/adapter powering this Bay Manager agent (e.g., `claude-code`, `codex`, or custom plugin). |
+| `provider` | `string` | No | Harness default | Model provider checked against `policy.allowed_model_providers` and factory ceiling (S11). |
 | `model` | `string` | No | Harness default | Model identifier for the Bay Manager. |
+| `budget` | `Budget` | No | Factory default | Per-run and per-day token/USD budget caps clamped by `[security.ceilings].max_manager_daily_usd` (S19). |
 | `autonomy` | `"assist" \| "supervised" \| "autonomous"` | No | `"supervised"` | Clamped by admin-only `[security.ceilings].max_manager_autonomy`; raising autonomy requires `admin` approval (S5). |
 | `instructions` | `string` | No | `""` | Bay-specific domain instructions, guardrails, and persona. |
 | `chat_channels` | `string[]` | No | `[]` | External chat surfaces bridged to this Bay Manager (e.g., `"slack:#payments-releases"`). |
@@ -217,5 +233,5 @@ See the full working manifests in [examples/payments-api/faktri.yml](../../examp
 
 1. `payments-api` runs `implement` (sandboxed `claude-code` builder reading `.faktri/run-context/inputs.json`) → `verify-tests` (trusted `shell` verifier with `allow_failure: false` and 3-round `repair` loop) → `land-pr` (`git-land`, opens PR) → `release-approval` (`human-gate`) → `publish-release` (emits `.faktri/outputs/release.json`) → conditional `deploy-prod` (`when: "trigger.event != 'pull_request'"`).
 2. FaktriOS validates `.faktri/outputs/release.json` against `outputs.release.schema` and seals [examples/handoff-sample.json](../../examples/handoff-sample.json) with `source.landing`, repair `rounds`, and structured authenticated `approver`.
-3. `web-app` uses `deps_sync: { strategy: any }` and declares `payments-api` (`mode: approve`) plus remote `build-box/design-tokens` (`mode: auto`, `when: "$.payload.environment == 'production'"`).
-4. When `payments-api` releases, `web-app` validates the payload, alerts `slack:#web-app-deploys`, and pauses for an authenticated `approver`/`admin`. Once approved, `sync-deps` reads the hydrated multi-upstream `.faktri/run-context/inputs.json` (`deps.payments.fresh: true`, `deps.tokens` from latest known handoff), runs `verify-build` (plus conditional `verify-breaking-migration` if `breaking_changes == true`), lands via `land-pr`, and deploys a preview.
+3. `web-app` uses `deps_sync: { strategy: any }` and declares `payments-api` with per-event `events.release` (`mode: approve`) and `events.withdraw` (`input_schema: faktri://presets/withdraw/v1`, N11), plus remote `build-box/design-tokens` (`mode: auto`, `when: "$.payload.environment == 'production'"`).
+4. When `payments-api` releases, `web-app` validates the payload, alerts `slack:#web-app-deploys`, and pauses for a direct human `approver`/`admin` (only after approval does it enter `latest_handoffs`, N3). Once approved, `sync-deps` reads hydrated `.faktri/run-context/inputs.json`, runs `verify-build` (`needs_policy: allow-skipped` covering both `sync-deps` and `rollback-payments`, N13), lands via `land-pr` (using OS-keystore bot token `credential_ref`, N21), pauses at `deploy-approval`, and deploys a sandboxed preview.
