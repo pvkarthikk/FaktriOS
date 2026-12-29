@@ -12,6 +12,7 @@ const ServiceKey cordis.ServiceKey = "cli.commands"
 // GlobalFlags carries root persistent flags shared across CLI command plugins.
 type GlobalFlags struct {
 	Home    string
+	Profile string
 	JSONOut bool
 	Verbose bool
 	NoColor bool

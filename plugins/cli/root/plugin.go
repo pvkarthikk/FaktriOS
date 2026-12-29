@@ -27,6 +27,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	}
 	pf := cmd.PersistentFlags()
 	pf.StringVar(&flags.Home, "home", "", "Override FaktriOS home directory (default ~/.faktri)")
+	pf.StringVar(&flags.Profile, "profile", "", "Cordis plugin profile to mount (ci, local-daemon, federated, full)")
 	pf.BoolVar(&flags.JSONOut, "json", false, "Emit machine-readable JSON output")
 	pf.BoolVar(&flags.Verbose, "verbose", false, "Enable verbose diagnostics")
 	pf.BoolVar(&flags.NoColor, "no-color", false, "Disable colored output")

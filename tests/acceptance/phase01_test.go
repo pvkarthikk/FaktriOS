@@ -194,7 +194,7 @@ func TestPhase01Acceptance(t *testing.T) {
 
 	// AC-1.20: Cordis plugins list introspection, Sealed plugin flag, graph, and reversible unload.
 	t.Run("AC-1.20 cordis plugins list and graph", func(t *testing.T) {
-		out, errOut, code := runCLI(t, bin, root, "plugins", "list", "--format", "json")
+		out, errOut, code := runCLI(t, bin, root, "--profile", "ci", "plugins", "list", "--format", "json")
 		if code != 0 {
 			t.Fatalf("plugins list exit %d: %s %s", code, out, errOut)
 		}
