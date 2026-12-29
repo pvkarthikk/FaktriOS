@@ -2,15 +2,17 @@
 
 All notable changes to FaktriOS are documented in this file.
 
-## [v0.1.0] — Unreleased (Phase 1: Foundation, Validator & Stateless CI Mode)
+## [v0.1.1] — 2026-12-29 (Phase 1 — Cordis Plugin Architecture)
+
+### Changed
+- Re-implemented Phase 1 on top of a domain-free **Go Cordis plugin kernel** (`internal/cordis`), modeled on Cordis and DeepSeek Harness (`dsh`): `Context`, `Scope`, `Registry`, declarative `Inject` reactive activation/suspension, `Isolate` realms, 5 typed event dispatch modes (`emit`, `waterfall` with `Prepend`, `bail`, `serial`, `parallel`), reversible LIFO `Effect` unwinding, and `Sealed` plugin protection.
+- Extracted 6 pure-Go capability seam packages under `internal/seams/{cli,schema,manifest,graph,contract,impact}`.
+- Converted every Phase 1 capability and CLI subcommand into 19 composable plugins under `plugins/` mounted via the `ci` profile (`profiles/profiles.go`).
+- Added `faktri plugins list [--graph] [--format text|mermaid|json] [--profile <name>]` to inspect the live Cordis registry, sealed plugins, event channels, and service dependency graph.
+- Rewrote all 8 phase plans (`docs/plan/`) around the Cordis plugin architecture.
+- Hardened `.github/workflows/release.yml` PE32+ verification (avoiding `/dev/stderr` permission errors) and added `plugins list` smoke checks to CI and release workflows.
+
+## [v0.1.0] — 2026-12-29 (Initial Phase 1 Baseline)
 
 ### Added
-- Go `1.24` module (`github.com/pvkarthikk/FaktriOS`) and Cobra CLI (`faktri`).
-- Embedded offline Draft 2020-12 JSON Schemas (`schemas/embed.go`, `S15`).
-- Manifest loader and validator (`internal/manifest`): YAML `yaml.Node` parsing preserving unquoted `on:` keys (`P5`), Draft 2020-12 schema validation, `S2` interpolation ban, `S4` trusted verify checks, `S14` digest-pinned image checks, `S15` path/symlink/offline-`$ref` containment, `Q4` rejection of `policy.max_concurrent_runs`, and `Q5` `--tier v1-core` validation.
-- `faktri init` scaffolding for valid `v1-core` bays.
-- `faktri graph` cross-bay DAG builder, Kahn cycle detector, and ASCII/DOT/Mermaid/JSON renderers.
-- Offline OpenAPI 3.0/3.1 contract adapter powered by `github.com/getkin/kin-openapi` (`IsExternalRefsAllowed: false`, `P2`) and provider-to-consumer `input_schema`/`map` checks (`faktri check-contracts --ci`).
-- `faktri plan --ci` and `faktri impact` deterministic formatters (`text`, `github-pr-comment`, `gitlab-mr`, `json`, `sarif`) with `--counts-only` / `bay.impact_comment.visibility: counts-only` (`T5`) and zero-dependents checkout reminder (`T2`).
-- OpenAPI spec files and contract fixtures (`P1`).
-- CI workflow updated to run acceptance tests and native `windows-latest` checks on every PR/push (`P3`).
+- Go `1.24` module (`github.com/pvkarthikk/FaktriOS`), Cobra CLI, embedded Draft 2020-12 JSON Schemas (`S15`), YAML `yaml.Node` loader (`P5`), offline OpenAPI 3.0/3.1 diff via `kin-openapi` (`P1`, `P2`), PR impact `--counts-only` (`T5`), multi-repo checkout reminder (`T2`), and `windows-latest` + acceptance PR CI (`P3`).
