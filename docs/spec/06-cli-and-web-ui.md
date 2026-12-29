@@ -1,6 +1,6 @@
 # 06 — CLI & Local Web UI
 
-FaktriOS ships **CLI-first (Phase 1)** followed by a **local self-hosted Web UI (Phase 2)** served directly from the daemon (`faktri ui`). Both talk to the exact same local daemon HTTP/WebSocket API so there is zero behavioral drift.
+FaktriOS ships **CLI-first (Phase 1)** followed by a **local self-hosted Web UI (Phase 4 / M4)** served directly from the daemon (`faktri ui`). Both talk to the exact same local daemon HTTP/WebSocket API so there is zero behavioral drift.
 
 ---
 
@@ -23,9 +23,10 @@ FaktriOS ships **CLI-first (Phase 1)** followed by a **local self-hosted Web UI 
 
 | Command | Arguments / Key Flags | Purpose |
 | --- | --- | --- |
-| `faktri admin init` | `[--user <id>]` | Bootstrap the initial `admin` principal and Factory identity store (S1). |
+| `faktri admin init` | `[--user <id>] [--profile solo\|team]` | Bootstrap initial `admin`, one-time offline recovery key (R14), and governance profile (`solo`/`team`, R1). Refuses re-run once initialized. |
+| `faktri admin recover` | `--user <id>` | Break-glass admin recovery (daemon stopped + offline recovery key); rotates key, logs `admin_break_glass_recovery` audit event & alerts (R14). |
 | `faktri login` / `logout` / `whoami` | `[--user <id>] [--oidc]` | Authenticate CLI session (OS keychain token), revoke session, or print active principal/role (S1). |
-| `faktri users` | `list \| add <id> --role <r> \| grant\|revoke <id> --role <r> [--bay <id> \| --env <bay>/<env>] \| link-chat <id> <provider>:<uid> \| rm <id>` | Admin-only principal, scoped RBAC role bindings (no self-approval, N7), and chat ID mapping management (S1). |
+| `faktri users` | `list \| add <id> --role <r> \| grant\|revoke <id> --role <r> [--bay <id> \| --env <bay>/<env>] \| link-chat <id> <provider>:<uid> \| rm <id>` | Admin-only principal, scoped RBAC role bindings (no self-approval in `team` profile, N7, R1), and chat ID mapping management (S1). |
 | `faktri init` | `[dir] [--bay <id>] [--template <name>]` | Scaffold a valid `faktri.yml` and `.faktri/outputs/` directory in a repository. |
 | `faktri bay create` | `[--guided] [--template <id>] [--lang <l>] [--framework <f>] [--app <a>] [--path <dir>]` | Create a new Bay manually, from a curated v1 template, or via a Factory Manager interview (F19, N18). |
 | `faktri template` | `list \| show <id> \| add <name> <path\|git-url> [--commit <sha> --sha256 <hash>] \| update <name> \| diff <bay> \| upgrade <bay> \| rm <name> \| validate <path>` | Browse built-ins, `admin`-pin/update Git template packs (N15), or 3-way diff/upgrade Bays (F19, N19). |
@@ -39,8 +40,8 @@ FaktriOS ships **CLI-first (Phase 1)** followed by a **local self-hosted Web UI 
 | `faktri policy approve` | `<bay-id> [--diff]` | Admin-only command approving a Bay's privilege escalation baseline (`pending_admin_approval`, S5, N8, N9). |
 | `faktri trust` | `<bay-id> [--diff]` | Explicitly trust initial or changed `faktri.yml` hash on `bay.repo.trusted_branch` (S13). |
 | `faktri keys` | `list \| rotate \| revoke <key-id>` | Manage OS-keystore Factory Ed25519 signing keys with retiring grace window and revocation (S6). |
-| `faktri audit` | `list [--actor <id>] [--action <t>] [--since <d>] \| verify` | Query append-only audit log and verify SHA-256 hash chain + Ed25519 checkpoints (S17). |
-| `faktri data` | `purge [--bay <id>] [--before <date>] [--scope <s>]` | Securely delete expired logs, chat, artifacts, or retained worktrees (`secure_delete` + `VACUUM`, S12). |
+| `faktri audit` | `list [--actor <id>] [--action <t>] [--since <d>] \| verify [--anchor <url\|file>]` | Query append-only audit log and verify SHA-256 hash chain + Ed25519 checkpoints (optional external anchor, S17, R15). |
+| `faktri data` | `purge [--bay <id>] [--before <date>] [--scope logs\|chat\|artifacts\|worktrees\|memory]` | Securely delete expired logs, chat, artifacts, retained worktrees, or memory (`secure_delete` + `VACUUM`, S12, R7). |
 | `faktri pause` | `--factory \| --bay <id> \| --link <src->dst> [--cancel-running] [--reason <text>]` | Pause execution (graceful drain or `--cancel-running`); admin pause cannot be lifted by operators (F5, N14). |
 | `faktri resume` | `--factory \| --bay <id> \| --link <src->dst>` | Resume a paused scope and drain queued handoffs in order (`admin` required if paused by `admin`, F5, N14). |
 | `faktri graph` | `[--format ascii\|dot\|mermaid\|json] [--include-remote]` | Render the multi-bay and multi-factory dependency graph with reaction modes, conditions, and pause badges. |
@@ -48,18 +49,18 @@ FaktriOS ships **CLI-first (Phase 1)** followed by a **local self-hosted Web UI 
 | `faktri release` | `<bay-id> [--ref <git-ref>] [--input <json\|@file>] [--mode queue\|parallel \| --parallel] [--wait]` | Execute a Bay's flow through its `role: release` stage and emit a typed `release` handoff (F21). |
 | `faktri deploy` | `<bay-id> [--ref <git-ref>] [--input <json\|@file>] [--mode queue\|parallel \| --parallel] [--wait]` | Execute a Bay's flow through its `role: deploy` stage and emit a typed `deploy` handoff (F21). |
 | `faktri queue` | `<bay-id> [list \| cancel <run-id>]` | Inspect active Assembly Lines (`line-1..line-N`) and FIFO waiting queue for a Bay, or cancel a queued task (`operator`+, F21). |
-| `faktri approve` | `<approval-id> [--expected-digest <sha>] [--note <text>]` | Approve a paused `gate`, `mode: approve` handoff, or `protected_path_change` diff bound to its frozen digest (human-only CLI/UI/chat, never MCP; S1, S16, N2, N5). |
+| `faktri approve` | `<approval-id> [--expected-digest <sha>] [--note <text>]` | Approve a paused combined `run_review`, `gate`, `mode: approve` handoff, or `protected_path_change` diff bound to its frozen digest (human-only CLI/UI/chat, never MCP; S1, S16, N2, N5, R1). |
 | `faktri reject` | `<approval-id> [--reason <text>]` | Reject a paused gate, handoff, or protected-file diff (human `approver`/`admin`, S1, N2). |
 | `faktri replay` | `<handoff-id> [--bay <bay-id>]` | Re-dispatch an immutable stored `HandoffEnvelope` to a Dependent Bay (or retry a dead-letter delivery). |
 | `faktri metrics` | `[bay-id] [--since 7d] [--json]` | Show spend per bay/day, lead time, failure rate, repair recovery, and budgets (F13). |
-| `faktri memory` | `list \| show <id> \| pin <id> \| forget <id>` | Inspect, pin, or forget scoped Bay/Factory episodic, semantic, and procedural memories (F20). |
-| `faktri evolve` | `list \| show <id> \| approve <id> \| reject <id> \| snooze <id> \| revert <id>` | Review, approve, snooze, reject, or revert threshold-gated optimization proposals (F20). |
+| `faktri memory` | `list \| show <id> \| pin <id> \| approve-playbook <id> \| forget <id>` | Inspect, pin (bounded max `365d`), approve tainted playbooks (R6), or forget scoped memories (F20, R7). |
+| `faktri evolve` | `list \| show <id> \| approve <id> \| reject <id> \| snooze <id> \| revert <id>` | Review daemon-graded proposals, start a local trial overlay, adopt via `git-land` PR + `faktri trust`, or revert (F20, R3, R4). |
 | `faktri doctor` | `[--fix]` | Diagnose SQLite integrity, audit chain (S17), key expiry (S6), orphaned worktrees, sandbox readiness, harness CLIs, ACLs, clock skew, and queues (F15). |
 | `faktri backup` | `create [--out <path>] \| restore <file> [--dry-run] [--confirm-state-rollback]` | **`admin`-only** mandatory encrypted SQLite backup and rollback-checked audited restore (F15, S12, N20). |
 | `faktri mcp serve` | `[--stdio \| --http <addr>] [--bay <id>]` | Run authenticated MCP server **capped at `operator`** (no gate approvals, port `7422` blocked in sandboxes; F18, N2). |
 | `faktri status` | `[bay-id] [--lines] [--queue] [--approvals] [--dlq] [--paused] [--remotes]` | Show active runs, Assembly Lines (`--lines`), queued tasks (`--queue`), repair rounds, receipt rollups (`2 of 3 green`), approvals, paused queues, DLQ, and remotes (F21). |
 | `faktri logs` | `<run-id> [--stage <id>] [--round <n>] [--follow]` | Stream or inspect scrubbed stdout/stderr logs for a local or remote run (per repair round). |
-| `faktri chat` | `[bay-id] [--factory <id>] [--ask <prompt>]` | Chat with the local Factory Manager (default), a Bay Manager (`<bay-id>`), or a paired External Factory Manager (`--factory`). |
+| `faktri chat` | `[bay-id] [--factory <id>] [--new \| --clear-taint] [--ask <prompt>]` | Chat with the Factory Manager, a Bay Manager, or External Factory Manager (`--new`/`--clear-taint` clears thread taint lock, R9). |
 | `faktri daemon` | `start \| stop \| status` | Manage the local FaktriOS daemon (scheduler, webhook listener, outbox/inbox worker, federation stream). |
 | `faktri remote init` | `--id <factory-id> [--listen <addr>] [--scopes <list>]` | Initialize this Factory for incoming federation pairing and print an invite URI. |
 | `faktri remote add` | `<name> <invite-uri>` | Enroll a remote Factory with this Host Factory. |
@@ -68,11 +69,11 @@ FaktriOS ships **CLI-first (Phase 1)** followed by a **local self-hosted Web UI 
 | `faktri remote config` | `show <factory/bay> \| set <factory/bay> <key=val> \| reset <factory/bay>` | Inspect, push (opt-in, S9 allowlist), or reset non-secret remote config overrides. |
 | `faktri remote rotate-token` | `<peer-id>` | Rotate a paired peer's OS-keystore bearer token (`admin` only, S6). |
 | `faktri remote revoke` / `rm` | `<name>` | Immediately revoke peer tokens/WS streams or unpair a remote Factory (`admin` only, S6). |
-| `faktri ui` | `[--port 7421] [--no-open]` | Launch the authenticated local Web UI served by the daemon (Phase 2). |
+| `faktri ui` | `[--port 7421] [--no-open]` | Launch the authenticated local Web UI served by the daemon (Phase 4 / M4). |
 
 ---
 
-## 2. Phase 2 — Local Web UI (`faktri ui`)
+## 2. Phase 4 (M4) — Local Web UI (`faktri ui`)
 
 The Web UI is a single-page app compiled to static assets and embedded inside the FaktriOS binary (`http://127.0.0.1:7421` by default). **Login is mandatory** — all endpoints enforce authenticated session cookies (`HttpOnly`, `SameSite=Strict`), CSRF tokens, `Host`/`Origin` allowlists (anti-DNS-rebinding), and RBAC roles (S1, S18). Model/remote content is HTML-sanitized under a strict CSP, models cannot draw Approve buttons (Action Cards are daemon-constructed), and binding beyond loopback refuses startup without TLS 1.3 + `Secure` cookies + HSTS (S18).
 

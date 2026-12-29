@@ -17,18 +17,37 @@ bay:
     strategy: git-worktree
     sandbox:
       isolation: container
-      network: allowlist
-      allowed_hosts:
-        - api.anthropic.com
-        - registry.npmjs.org
+      image: ghcr.io/faktrios/toolchain-node22@sha256:4b8c2a9f7e1d3c5b6a8e0f2d4c6b8a0e1f3d5c7b9a2e4f6c8d0a1b3e5f7a9c1d
+      network: none
+      network_by_role:
+        build:
+          network: allowlist
+          allowed_hosts:
+            - api.anthropic.com
+        verify:
+          network: allowlist
+          allowed_hosts:
+            - registry.npmjs.org
+        release:
+          network: allowlist
+          allowed_hosts:
+            - registry.npmjs.org
+        deploy:
+          network: allowlist
+          allowed_hosts:
+            - deploy.acme.internal
   landing:
     strategy: pr-only
     wait_for_merge: true
+    merge_timeout: 72h
     branch_prefix: faktri/payments-api/
     merge_method: squash
     commit_signoff: true
     delete_branch_on_merge: true
     credential_ref: git-landing-default
+  review:
+    mode: combined
+    pr_merge_satisfies_review: true
   assembly_lines:
     max_lines: 2
     default_mode: queue
@@ -67,9 +86,6 @@ harnesses:
     type: shell
     command: /bin/bash
     timeout: 10m
-  human-gate:
-    type: custom
-    plugin: builtin/human-gate
 
 triggers:
   - id: cli-manual
@@ -187,20 +203,12 @@ flow:
       - verify-tests
     timeout: 5m
 
-  - id: release-approval
-    name: Approve production release
-    role: gate
-    harness: human-gate
-    needs:
-      - land-pr
-    timeout: 24h
-
   - id: publish-release
     name: Build SDK package and emit release payload
     role: release
     harness: ci-shell
     needs:
-      - release-approval
+      - land-pr
     command: make release-sdk && ./scripts/write-release-output.sh
     outputs_file: .faktri/outputs/release.json
     produces:
@@ -213,13 +221,31 @@ flow:
       - NPM_PUBLISH_TOKEN
     timeout: 10m
 
+  - id: deploy-staging
+    name: Deploy Payments API to staging
+    role: deploy
+    environment: staging
+    harness: ci-shell
+    needs:
+      - publish-release
+    consumes:
+      - from_stage: publish-release
+        artifact: sdk-tarball
+        mount_as: artifacts/payments-sdk.tgz
+    when: "trigger.event != 'pull_request'"
+    command: make deploy ENV=staging && ./scripts/write-deploy-output.sh
+    outputs_file: .faktri/outputs/deploy.json
+    secrets:
+      - STAGING_DEPLOY_CREDENTIALS
+    timeout: 15m
+
   - id: deploy-prod
     name: Deploy Payments API and emit deploy payload
     role: deploy
     environment: production
     harness: ci-shell
     needs:
-      - publish-release
+      - deploy-staging
     consumes:
       - from_stage: publish-release
         artifact: sdk-tarball
@@ -285,14 +311,14 @@ memory:
   retention_days: 90
   max_episodes: 1000
   redact_secrets: true
-  share_patterns_with_factory: true
+  share_patterns_with_factory: false
 
 evolve:
-  enabled: true
+  enabled: false
   min_episodes: 5
   min_confidence: 0.8
   min_impact_pct: 15
   cooldown: 168h
-  max_open_proposals: 5
+  max_open_proposals: 3
   eval_window_runs: 5
   auto_revert_on_regression: false

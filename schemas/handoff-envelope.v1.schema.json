@@ -87,10 +87,16 @@
           "format": "date-time",
           "description": "RFC 3339 UTC timestamp when the handoff was sealed and emitted."
         },
+        "epoch": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1,
+          "description": "Restore epoch incremented automatically on `faktri backup restore` so peers order handoffs lexicographically by `(epoch, sequence)` without rejecting post-restore handoffs as stale (R16)."
+        },
         "sequence": {
           "type": "integer",
           "minimum": 1,
-          "description": "Strictly monotonic per-(source_factory_id, source_bay_id) sequence number preventing older releases from overwriting newer state after offline periods (S7)."
+          "description": "Strictly monotonic per-(source_factory_id, source_bay_id, epoch) sequence number ordered lexicographically by `(epoch, sequence)` (S7, R16)."
         },
         "cascade_depth": {
           "type": "integer",

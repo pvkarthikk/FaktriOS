@@ -43,17 +43,17 @@ To prevent unreviewed or self-approved agentic output from cascading across depe
 2. **`role: verify` stages MUST use a deterministic harness** (`shell`, `docker`, or `custom` with `agentic: false`). `allow_failure: true` is **forbidden** on `role: verify` (enforced by JSON Schema and `faktri validate`).
 3. **Trusted manifest & two-tier protected files (S4, S13, N5):** `faktri.yml`, `.faktri/**`, and `policy.immutable_paths` are snapshotted from `bay.repo.trusted_branch` at run start (and manifest hash changes require `faktri trust <bay-id>`).
    - **Immutable paths (`faktri.yml`, `.faktri/**`, `policy.immutable_paths`):** Any `build` edit hard-fails (`immutable_path_modified`) and never triggers a repair loop. `verify` executes commands overlaid from the trusted baseline.
-   - **Approval-gated protected paths (`policy.protected_paths`, e.g., `package.json`, `Cargo.toml`, `go.mod`):** Edits by `role: build` pause **before `verify`** in `awaiting_protected_file_approval` with a bound human diff approval (`protected_path_change`, S16, human-only per N2). Once approved, sandboxed `verify` runs against the approved tree.
+   - **Approval-gated protected paths (`policy.protected_paths`, e.g., `package.json`, `Cargo.toml`, `go.mod`):** With `bay.review.mode: combined` *(default, R1)*, edits by `role: build` pause **once** before `verify` for a bundled `run_review` approval covering `protected_paths` + downstream `land`/`release`/`deploy` secret authorization (invalidated if a repair round mutates `tree_sha256`, S16, N2, N5). With `mode: per-gate`, it opens a standalone `protected_path_change` approval before `verify`.
    - **Fork PRs** (`is_fork == true`) are ignored unless `allow_fork_prs: true`, receive zero secrets, and cannot execute `land`/`release`/`deploy` (S13).
-4. **Mandatory verify, human-review secret gate & skipped stages (S4, N1, N13):**
-   - Every `role: land`, `role: release`, and `role: deploy` stage MUST transitively `needs:` at least one `role: verify` stage passing on the exact commit SHA. Any stage declaring `secrets` that executes agent-modified workspace code MUST transitively depend on a human review boundary (`role: gate` or human-merged PR).
+4. **Mandatory verify, human-review secret gate & skipped stages (S4, N1, N13, R1):**
+   - Every `role: land`, `role: release`, and `role: deploy` stage MUST transitively `needs:` at least one `role: verify` stage passing on the exact commit SHA. Any stage declaring `secrets` that executes agent-modified workspace code MUST transitively depend on a human review boundary — either a human-approved `role: gate`, a combined `run_review`, or a human-merged PR when `bay.review.pr_merge_satisfies_review: true` (default, R1).
    - **Skipped stage semantics (`stage.needs_policy`, N13):** When an upstream stage in `needs` is skipped by `when`: `all-succeeded` *(default)* skips the downstream stage too; `allow-skipped` runs the downstream stage if all non-skipped upstreams succeeded and at least one upstream actually ran. `rollback` paths route through `verify` and `land` via `needs_policy: allow-skipped`, and S4 requires at least one *executed* passing `verify` before `land`/`release`/`deploy`.
 5. **`role: gate` stages pause execution** using `builtin/human-gate` until a **direct human** `approver` or `admin` approves/rejects the frozen `bound_digest` via CLI, Web UI, or verified chat — **never MCP** (S1, S16, N2).
 6. **Release/deploy traceability:** `provenance.stages[]` records `role`, `harness`, `model`, `status`, `rounds`, and `duration_ms` for every stage preceding an emitted handoff.
 
 ---
 
-## 3. Workspace Isolation & Universal Stage Sandboxing (S3, S15, N1, N2)
+## 3. Workspace Isolation & Universal Stage Sandboxing (S3, S15, N1, N2, R2)
 
 | Strategy | Behavior | When to Use |
 | --- | --- | --- |
@@ -62,9 +62,10 @@ To prevent unreviewed or self-approved agentic output from cascading across depe
 | `in-place` | Executes directly inside the Bay's root directory (forces `assembly_lines.max_lines: 1` and forbids `default_mode: parallel`, F21). | Local developer workflows with explicit opt-in only. |
 
 Because a Git worktree isolates branches but **not the host OS**, **EVERY stage executing commands or files from the workspace** (`build`, `verify`, `release`, `deploy`, `rollback`) MUST run inside `bay.workspace.sandbox` (`isolation: container` or `os-sandbox`, default `container`, **N1**). Only daemon-internal built-ins (`builtin/human-gate`, `builtin/git-land`) run outside the sandbox without executing workspace code:
+- **Pinned toolchain image (R2, S14):** When `isolation: container`, `bay.workspace.sandbox.image` (required, `@sha256:` digest-pinned; overridable per stage via `stage.sandbox_image`) supplies `make`, `npm`, `cargo`, `go`, `jq`, and project build tools. When `isolation: os-sandbox`, host toolchains are used and verified by `faktri doctor`.
 - **Allowed mounts:** Run worktree (`rw`), `.faktri/run-context/` (`ro`), and `sandbox.read_only_paths` (`ro`). All declared output, schema, artifact, and workdir paths are strictly contained inside the workspace root with symlink-escape checks (**S15**).
 - **Denied:** `$HOME`, `~/.ssh`, `~/.faktri`, sibling bays, Docker socket, the daemon's Unix socket / Named Pipe, **Web UI port `7421`, MCP port `7422`**, and all other loopback listeners (**N1, N2**).
-- **Network:** Default `allowlist` limited to `sandbox.allowed_hosts` (or `none`). Fork PR runs also block loopback, metadata (`169.254.169.254`), and RFC 1918 CIDRs (**S13**).
+- **Role-scoped network egress (R2):** `sandbox.network_by_role.<role>` sets independent egress rules per stage role (`build`, `verify`, `release`, `deploy`, `rollback`), keeping `build` isolated from deploy/publish endpoints (e.g., `api.vercel.com`, `deploy.acme.internal`). Unlisted roles fall back to top-level `sandbox.network` (default `none` when `network_by_role` is present). Fork PR runs also block loopback, metadata (`169.254.169.254`), and RFC 1918 CIDRs (**S13**).
 
 See [09 — Security & Governance](09-security-and-governance.md#s3--agents-get-the-minimum-least-privilege-sandboxing) for full enforcement details.
 
@@ -135,11 +136,11 @@ When a `role: verify` stage fails and declares `repair: { target_stage, max_roun
 1. **Landing account & credentials (N21):** Configured under `[git.landing]` in `~/.faktri/config.toml` and referenced by `bay.landing.credential_ref` (e.g., `git-landing-default`). Uses a **dedicated bot/machine identity** with minimal scopes (fine-grained PAT or GitHub App token granting `contents: write` on `branch_prefix*` + `pull_requests: write` only). The token lives **exclusively in the OS keystore** (S6), is accessed solely by trusted daemon `builtin/git-land` (never exposed to sandboxes or agents), and stamps `Faktri-Actor: <bot-account>` alongside `Faktri-Run:` / `Faktri-Origin: faktrios`.
 2. **Verify precondition:** Confirms a `role: verify` stage passed on the exact workspace tree and no `immutable_paths` were touched (and any `protected_paths` edit received human approval, N5).
 3. **Branch & commit:** Creates branch `<landing.branch_prefix><run_id>` (e.g., `faktri/payments-api/run-20261229-0042`). The **daemon** (not the build agent) commits staged edits with `Signed-off-by` (when `commit_signoff: true`) and structured provenance trailers (`Faktri-Run`, `Faktri-Origin: faktrios`, `Faktri-Actor`, `Faktri-Bay`, `Faktri-Handoff`, `Faktri-Rounds`), recording landed SHAs in the SQLite `landed_commits` ledger (N4).
-4. **Landing strategy (`bay.landing.strategy`) & merge gate (`wait_for_merge`, N4):**
+4. **Landing strategy (`bay.landing.strategy`) & merge gate (`wait_for_merge`, `merge_timeout`, N4, R10, R11):**
    - `pr-only` *(default)*: Pushes branch and opens a pull request (`draft_pr` respected).
    - `pr-auto-merge`: Opens PR and enables provider auto-merge using `merge_method` (`squash`, `merge`, `rebase`) once branch checks pass.
    - `direct-push`: Pushes directly to `default_branch` (requires `admin` privilege ceiling approval, S5).
-   - **Wait for merge (`wait_for_merge: true`, default):** When `strategy` is `pr-only` or `pr-auto-merge` and any downstream `role: release` or non-preview `role: deploy` stage depends on `land`, the run pauses in **`awaiting_merge`** until the PR merges into `default_branch`/`trusted_branch`. Once merged, the daemon records `landing.merge_commit` in `landed_commits`, checks out a **clean sandboxed worktree at that exact `merge_commit`**, re-runs `verify` if `merge_commit != verified_pr_head`, and only then allows `release`/`deploy` to proceed — never releasing unmerged PR code.
+   - **Wait for merge (`wait_for_merge: true`, `merge_timeout: 72h` default, N4, R11):** When `strategy` is `pr-only` or `pr-auto-merge` and downstream `role: release` or non-preview `role: deploy` stages depend on `land`, the run cleans up its build worktree, **frees the Assembly Line slot immediately** (even when `max_lines: 1`, R11), and pauses in **`awaiting_merge`** up to `merge_timeout` (expiring cleanly if exceeded). When `pr_merge_satisfies_review: true` (R1), the daemon verifies via the Git provider API that `>= required_approvers` approved reviews on `verified_pr_head` came from an immutable Git user ID mapped in `principal_external_ids` (**never the landing bot or unreviewed `pr-auto-merge`**, R10). Once merged and verified, the daemon records `landing.merge_commit` in `landed_commits`, re-acquires a free line at that exact `merge_commit`, re-runs `verify` if `merge_commit != verified_pr_head`, and allows `release`/`deploy` to proceed.
 5. **Conflicts & cleanup:** Rebase/push conflicts fail the `land` stage cleanly (no force-push to `default_branch`). On merge, deletes the temporary branch when `delete_branch_on_merge: true`.
 6. **Handoff metadata:** Populates `source.landing` (`branch`, `pr_url`, `merge_commit`) on emitted `HandoffEnvelope` records.
 
@@ -167,7 +168,8 @@ Each trigger configured in `bay.triggers[]` emits a normalized `TriggerEvent` to
   "event": "push",
   "ref": "refs/heads/main",
   "commit": "4f8e9a2c1b7d3e6f0a5c8b9d2e1f4a7c3b6d9e0f",
-  "actor_principal_id": "usr_karthik",
+  "actor_principal_id": "svc_git:payments-api:git-main",
+  "origin_human_principal_id": "usr_karthik",
   "payload": {}
 }
 ```
@@ -175,7 +177,7 @@ Each trigger configured in `bay.triggers[]` emits a normalized `TriggerEvent` to
 | Type | Transport / Mechanism | Typical Events |
 | --- | --- | --- |
 | `cli` | Authenticated local Unix socket / loopback HTTP (`Authorization: Bearer`) | `manual` (`faktri run`, `faktri release`, `faktri deploy`) |
-| `git` | Inbound webhook (GitHub/GitLab/Gitea, signature verified) or local polling fallback (`ignore_faktri_commits: true` default skips pushes composed solely of FaktriOS-authored commits/merges as `ignored_self_commit`, **N4**) | `push`, `pull_request`, `tag` |
+| `git` | Inbound webhook (GitHub/GitLab/Gitea, signature verified) or local polling fallback (`ignore_faktri_commits: true` skips FaktriOS pushes, **N4**; maps verified pusher/author ID to `origin_human_principal_id` for `team` no-self-approval, **R13**) | `push`, `pull_request`, `tag` |
 | `webhook` | Generic HMAC-SHA256-signed HTTP POST `/v1/webhooks/<bay>/<trigger>` | Custom JSON payload |
 | `cron` | Built-in daemon scheduler (UTC or configured TZ) | `schedule` |
 | `slack` / `discord` / `telegram` | Bot webhook or Socket Mode/long-poll adapter (no public port required) | `mention`, `command`, `approval_action` |

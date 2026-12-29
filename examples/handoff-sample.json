@@ -13,6 +13,7 @@
     "bay_id": "payments-api",
     "run_id": "run-20261229-0042",
     "emitted_at": "2026-12-29T08:45:12Z",
+    "epoch": 1,
     "sequence": 42,
     "cascade_depth": 0,
     "root_run_id": "run-20261229-0042",
@@ -65,14 +66,6 @@
         "duration_ms": 6420
       },
       {
-        "id": "release-approval",
-        "role": "gate",
-        "harness": "human-gate",
-        "status": "succeeded",
-        "rounds": 1,
-        "duration_ms": 412000
-      },
-      {
         "id": "publish-release",
         "role": "release",
         "harness": "ci-shell",
@@ -88,7 +81,8 @@
       "auth_method": "cli-session",
       "approved_at": "2026-12-29T08:44:50Z",
       "approval_id": "apr_8841",
-      "approved_digest": "8d9b2d3b1e4b3c0e2a8d8f7e6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8c7b"
+      "approved_digest": "8d9b2d3b1e4b3c0e2a8d8f7e6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8c7b",
+      "self_approved": false
     }
   },
   "signature": {

@@ -46,8 +46,9 @@ Unknown top-level keys are rejected (`additionalProperties: false`) so typos are
 | `tags` | `string[]` | No | `[]` | Unique labels for filtering (`backend`, `frontend`, `core-service`). |
 | `workspace.strategy` | `"git-worktree" \| "ephemeral-dir" \| "in-place"` | No | `"git-worktree"` | Isolation mode per Run. See [04 — Harnesses & Channels](04-harnesses-and-channels.md). |
 | `workspace.workdir` | `string` | No | `"."` | Relative subdirectory inside the workspace (no `..`/absolute/symlink escape, S15). |
-| `workspace.sandbox` | `{ isolation, network, allowed_hosts?, read_only_paths? }` | No | `container` / `allowlist` | OS/container boundary isolating **ALL** workspace-executing stages (`build`, `verify`, `release`, `deploy`, `rollback`), blocking host FS, daemon sockets/pipes, and loopback ports `7421`/`7422` (S3, N1, N2). |
-| `landing` | `{ strategy, wait_for_merge?, credential_ref?, branch_prefix?, merge_method?, draft_pr?, commit_signoff?, delete_branch_on_merge? }` | No | `pr-only` / `wait_for_merge: true` / `faktri/` / `squash` | How verified build edits become branches, commits, PRs, and merges using an OS-keystore bot account (`credential_ref`, N21); pauses in `awaiting_merge` before `release`/`deploy` run from `merge_commit` (F1, N4). |
+| `workspace.sandbox` | `{ isolation, image?, network, allowed_hosts?, network_by_role?, read_only_paths? }` | No | `container` / `none` | OS/container boundary isolating **ALL** workspace-executing stages (`build`, `verify`, `release`, `deploy`, `rollback`), blocking host FS, daemon sockets/pipes, and loopback ports `7421`/`7422` (S3, N1, N2). `image` (`@sha256:` pinned toolchain image) is **required** for `container`, and `network_by_role` isolates `build` from `release`/`deploy` targets (R2). |
+| `landing` | `{ strategy, wait_for_merge?, merge_timeout?, credential_ref?, branch_prefix?, merge_method?, draft_pr?, commit_signoff?, delete_branch_on_merge? }` | No | `pr-only` / `wait_for_merge: true` / `72h` / `faktri/` / `squash` | How verified build edits become branches, commits, PRs, and merges using an OS-keystore bot account (`credential_ref`, N21); pauses in `awaiting_merge` (freeing the assembly line slot, expiring after `merge_timeout`, R11) before `release`/`deploy` run from `merge_commit` (F1, N4). |
+| `review` | `{ mode, pr_merge_satisfies_review? }` | No | `combined` / `true` | Consolidates `protected_paths` diffs, PR merge, and `release`/`deploy` secret authorization into **one combined human review per run** (`per-gate` restores separate stops, R1). |
 | `assembly_lines.max_lines` | `integer` (`>= 1`) | No | `1` | Max simultaneous Assembly Lines (each in its own isolated `git-worktree` and sandbox), clamped by `[security.ceilings].max_assembly_lines_per_bay` and `[security.limits].max_total_assembly_lines`. `workspace.strategy: "in-place"` forbids `max_lines > 1` (F21). |
 | `assembly_lines.default_mode` | `"queue" \| "parallel"` | No | `"queue"` | Default task mode when none is specified (`queue` runs one-by-one in FIFO order; `parallel` allocates another free line up to `max_lines`). `in-place` forbids `"parallel"` (F21). |
 | `assembly_lines.max_queue_depth` | `integer` (`>= 1`) | No | `50` | Max pending tasks allowed in this Bay's queues before new submissions return HTTP `429 queue_full` (F21). |
@@ -161,6 +162,7 @@ When a stage with `role: release` (or `deploy`) finishes successfully, FaktriOS 
 | `produces` | `{ values_file?, artifacts? }` | No | — | Structured JSON values and file artifacts passed to later stages in the same run (F10, paths contained in workspace, S15). |
 | `consumes` | `{ from_stage, artifact?, mount_as? }[]` | No | `[]` | Mounts upstream stage values/artifacts read-only under `.faktri/run-context/` (F10, S15). |
 | `outputs_file` | `string` | No | — | Relative JSON file path produced by this stage for contract validation (contained in workspace, S15). |
+| `sandbox_image` | `string` | No | `bay.workspace.sandbox.image` | Optional digest-pinned (`@sha256:`) per-stage toolchain image override (S14, S5, R2). |
 | `allow_failure` | `boolean` | No | `false` | **Forbidden (`false` required)** on `role: verify` stages (enforced in schema, S4). |
 
 ### 2.7 `notifications`, `environments`, `budget` & `policy`
@@ -198,8 +200,8 @@ Optional configuration for the **Bay Manager** agent that owns this Bay, tracks 
 
 Optional configuration for per-bay 3-tier memory and threshold-gated self-evolution. See [12 — Memory & Governed Self-Evolution](12-memory-and-evolution.md).
 
-- **`memory`:** `enabled` (default `true`), `retention_days` (`90`), `max_episodes` (`1000`), `redact_secrets` (`true`), `share_patterns_with_factory` (`true`).
-- **`evolve`:** `enabled` (default `true`), `min_episodes` (`5`), `min_confidence` (`0.8`), `min_impact_pct` (`15`), `cooldown` (`168h`), `max_open_proposals` (`5`), `eval_window_runs` (`5`), `auto_revert_on_regression` (`false`).
+- **`memory`:** `enabled` (default `true`), `retention_days` (`90`), `max_episodes` (`1000`), `max_pin_days` (`365`, R7), `redact_secrets` (`true`), `share_patterns_with_factory` (**`false`** opt-in, strictly anonymized numeric aggregates, R7).
+- **`evolve`:** `enabled` (**`false`** opt-in, R8), `min_episodes` (`5`), `min_confidence` (`0.8`), `min_impact_pct` (`15`), `cooldown` (`168h`), `max_open_proposals` (`3`, clamped by factory `[evolve].max_open_proposals_factory = 10`, R8), `eval_window_runs` (`5`), `auto_revert_on_regression` (`false`).
 
 ---
 
@@ -211,16 +213,16 @@ Outside data is **never** pasted into `command` or `prompt`. FaktriOS separates 
 | --- | --- | --- |
 | `deps[].map` values | `$.<path>` against the `HandoffEnvelope` | `$.payload.api_version`, `$.source.release_tag` |
 | `deps[].when` predicate (F4) | Safe boolean expression over envelope (`==`, `!=`, `&&`, `\|\|`, `!`, `in`, literals) | `$.payload.environment == 'production'` |
-| `flow[].when` predicate (F4) | Safe boolean expression over `trigger`, `run`, and hydrated `deps.<alias>` | `deps.payments.fresh && deps.payments.payload.breaking_changes == true` |
+| `flow[].when` predicate (F4) | Safe boolean expression over `trigger` (`type`, `event`, `alias`, `ref`, `actor_principal_id`, `origin_human_principal_id`), `run`, and hydrated `deps.<alias>` (C4, R13) | `deps.payments.fresh && deps.payments.payload.breaking_changes == true` |
 | Deterministic stages (S2) | Read-only `$FAKTRI_INPUT_FILE` (`.faktri/run-context/inputs.json`) + `stage.argv` | `jq -r '.inputs.payments_sdk_package' "$FAKTRI_INPUT_FILE"` |
 | Agentic `build` stages (S2) | Static trusted `prompt` + read-only `.faktri/run-context/inputs.json` (plus `repair-feedback.json` on repair rounds) | Out-of-band structured `data_payload` marked untrusted |
 
-### Hydrated `.faktri/run-context/inputs.json` Shape (F3)
+### Hydrated `.faktri/run-context/inputs.json` Shape (F3, C4)
 
 ```json
 {
   "run": { "id": "run-20261229-0101", "bay_id": "web-app", "event": "release" },
-  "trigger": { "type": "bay-handoff", "alias": "payments" },
+  "trigger": { "type": "bay-handoff", "event": "release", "alias": "payments", "ref": "main", "actor_principal_id": "svc_handoff:payments-api->web-app" },
   "inputs": { "payments_api_version": "2.4.0", "payments_sdk_package": "@acme/payments-sdk@2.4.0" },
   "deps": {
     "payments": { "present": true, "fresh": true, "payload": { "api_version": "2.4.0", "breaking_changes": false }, "mapped": { "payments_api_version": "2.4.0" } },
@@ -237,7 +239,7 @@ Missing required `deps[].map` fields or any forbidden `${inputs.*}`/`${deps.*}`/
 
 See the full working manifests in [examples/payments-api/faktri.yml](../../examples/payments-api/faktri.yml) and [examples/web-app/faktri.yml](../../examples/web-app/faktri.yml):
 
-1. `payments-api` runs `implement` (sandboxed `claude-code` builder reading `.faktri/run-context/inputs.json`) → `verify-tests` (trusted `shell` verifier with `allow_failure: false` and 3-round `repair` loop) → `land-pr` (`git-land`, opens PR) → `release-approval` (`human-gate`) → `publish-release` (emits `.faktri/outputs/release.json`) → conditional `deploy-prod` (`when: "trigger.event != 'pull_request'"`).
+1. `payments-api` runs inside pinned `toolchain-node22` with role-scoped egress (`network_by_role`: `build` → `api.anthropic.com`, `verify`/`release` → `registry.npmjs.org`, `deploy` → `deploy.acme.internal`, R2). Flow: `implement` → `verify-tests` (`allow_failure: false`, 3-round `repair`) → `land-pr` (`pr-only`, `wait_for_merge: true`, `merge_timeout: 72h`) → `publish-release` (merging the PR satisfies the **single combined review** via `bay.review.pr_merge_satisfies_review: true`, R1) → `deploy-staging` → conditional `deploy-prod` (`environments[production]`, `promotes_from: staging`, C5).
 2. FaktriOS validates `.faktri/outputs/release.json` against `outputs.release.schema` and seals [examples/handoff-sample.json](../../examples/handoff-sample.json) with `source.landing`, repair `rounds`, and structured authenticated `approver`.
-3. `web-app` uses `deps_sync: { strategy: any }` and declares `payments-api` with per-event `events.release` (`mode: approve`) and `events.withdraw` (`input_schema: faktri://presets/withdraw/v1`, N11), plus remote `build-box/design-tokens` (`mode: auto`, `when: "$.payload.environment == 'production'"`).
-4. When `payments-api` releases, `web-app` validates the payload, alerts `slack:#web-app-deploys`, and pauses for a direct human `approver`/`admin` (only after approval does it enter `latest_handoffs`, N3). Once approved, `sync-deps` reads hydrated `.faktri/run-context/inputs.json`, runs `verify-build` (`needs_policy: allow-skipped` covering both `sync-deps` and `rollback-payments`, N13), lands via `land-pr` (using OS-keystore bot token `credential_ref`, N21), pauses at `deploy-approval`, and deploys a sandboxed preview.
+3. `web-app` uses `deps_sync: { strategy: any }`, `bay.review: { mode: combined, pr_merge_satisfies_review: true }`, and `network_by_role` giving `deploy` egress to `api.vercel.com` only (R2). It declares `payments-api` with per-event `events.release` (`mode: approve`) and `events.withdraw` (`input_schema: faktri://presets/withdraw/v1`, N11), plus remote `build-box/design-tokens` (`mode: auto`, `when: "$.payload.environment == 'production'"`).
+4. When `payments-api` releases, `web-app` validates the payload, alerts `slack:#web-app-deploys`, and awaits approval (only accepted handoffs enter `latest_handoffs`, N3; in `solo` profile, `max_dep_mode: auto` can remove even this stop, R1). Once started, `sync-deps` runs in `toolchain-node22`, `verify-build` (`needs_policy: allow-skipped`, N13) validates the tree, `land-pr` opens a PR (using OS-keystore bot token `credential_ref`, N21), and **one combined review / PR merge** unlocks `deploy-preview` with `api.vercel.com` egress and `VERCEL_TOKEN`.

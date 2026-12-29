@@ -105,14 +105,15 @@ Runs deterministic diagnostics and returns exit code `0` when healthy (or `1` wi
 - **Sandbox & runtime readiness:** Verifies Docker/OCI daemon (or Linux Landlock/bubblewrap / Windows AppContainer) availability.
 - **Harness CLIs:** Confirms configured binaries (`claude`, `codex`, `git`, `gh`) exist and report versions.
 - **Keys, keystore & ACL permissions (S6, S12):** Confirms private keys and peer tokens reside in the OS keystore (macOS Keychain / Linux Secret Service / Windows DPAPI & Credential Manager), warns on keys/tokens nearing expiry (7d peer tokens / 30d Ed25519 keys), and verifies `0700`/`0600` (or Windows user-SID DACL) on `~/.faktri`, `config.toml`, `peers.json`, and IPC socket/pipe.
-- **Audit chain integrity (S17):** Recomputes SHA-256 hash chain over `audit_events` and verifies Ed25519 signatures on `audit_checkpoints`.
+- **Audit chain integrity & external anchor (S17, R15):** Recomputes SHA-256 hash chain over `audit_events`, verifies Ed25519 signatures on `audit_checkpoints`, and compares against configured `[audit.checkpoint_export]` external anchors when reachable.
+- **Recovery key & bounded pins (R7, R14):** Confirms an offline recovery key hash exists in `recovery_keys` and warns on pinned memory entries nearing `pin_expires_at`.
 - **Federation clock skew:** Warns if paired remote peers exceed `±5m` timestamp replay window.
 - **Queue health:** Surfaces dead-letter handoffs, expired `waiting_sync` barriers, and stalled `paused_queued` backlogs.
 
-### 3.2 Mandatory Encrypted Backup & Audited Restore (N20)
+### 3.2 Mandatory Encrypted Backup & Audited Restore (N20, R16)
 
 - **Create (`admin` only):** `faktri backup create [--out <path>]` uses SQLite's online `VACUUM INTO` API (safe while daemon is running), bundles non-secret `config.toml`, `peers.json` metadata (private keys stay in the OS keystore — never exported), and SHA-256 checksums, and **ALWAYS encrypts** the archive (age / AES-256-GCM; plaintext backups are forbidden).
-- **Restore (`admin` only):** `faktri backup restore <archive> [--dry-run] [--confirm-state-rollback]` decrypts the archive, verifies checksums, audit chain integrity (S17), and `PRAGMA integrity_check` in a temp directory, requires the daemon to be stopped, **displays a diff of any reverted roles, `bay_privilege_baselines`, or `trusted_manifests`** (requiring `--confirm-state-rollback` if privileges would revert), swaps atomically keeping the previous DB as `.bak`, and logs `backup_restored` into the restored hash-chained `audit_events` log (S17).
+- **Restore (`admin` only):** `faktri backup restore <archive> [--dry-run] [--confirm-state-rollback] [--new-epoch <n>]` decrypts the archive, verifies checksums, audit chain integrity (S17), and `PRAGMA integrity_check` in a temp directory, requires the daemon to be stopped, **displays a diff of any reverted roles, `bay_privilege_baselines`, or `trusted_manifests`** (requiring `--confirm-state-rollback` if privileges would revert), swaps atomically keeping the previous DB as `.bak`, **automatically increments `factory_meta.epoch`** (or sets `--new-epoch <n>` on fresh-host recovery) and announces `epoch_bumped` during peer `hello` so peers order post-restore handoffs by `(epoch, sequence)` without rejecting them as stale (**R16**), and logs `backup_restored` into the restored hash-chained `audit_events` log (S17).
 
 ---
 

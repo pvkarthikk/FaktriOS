@@ -87,7 +87,7 @@
           "type": "number",
           "minimum": 0,
           "maximum": 1,
-          "description": "Estimated statistical/pattern confidence in [0, 1]."
+          "description": "Daemon-computed statistical confidence in [0, 1] derived from verified SQLite `memory_episodes` (AI-supplied values are overwritten, R3)."
         },
         "episode_ids": {
           "type": "array",
@@ -101,7 +101,7 @@
         },
         "baseline_metrics": {
           "type": "object",
-          "description": "Measured baseline metrics prior to applying the proposal."
+          "description": "Daemon-computed baseline metrics read from SQLite `run_metrics` prior to trial (AI-supplied values are overwritten, R3)."
         },
         "projected_metrics": {
           "type": "object",
@@ -133,7 +133,56 @@
     },
     "requires_admin": {
       "type": "boolean",
-      "description": "True when the change touches S5-protected settings (`autonomy`, `mode`, `verify`, `protected_paths`, `sandbox`, `environments`, or budget ceilings)."
+      "description": "Daemon-computed flag derived from `diff.target_kind` and S5/N9 rules (AI-supplied values are ignored). Always `true` when `diff.target_kind` is `factory-config` or `template` (R3)."
+    },
+    "graded_by": {
+      "const": "daemon",
+      "description": "Attests that confidence, baseline_metrics, requires_admin, and trial verdicts were computed deterministically by the trusted daemon (R3)."
+    },
+    "trial_evaluation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["computed_by", "runs_evaluated", "measured_metrics", "verdict"],
+      "description": "Daemon-computed post-trial evaluation against `baseline_metrics` from SQLite `run_metrics` (R3).",
+      "properties": {
+        "computed_by": {
+          "const": "daemon"
+        },
+        "runs_evaluated": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "measured_metrics": {
+          "type": "object"
+        },
+        "verdict": {
+          "type": "string",
+          "enum": ["pending", "improved", "regressed", "inconclusive"]
+        },
+        "evaluated_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "delivery": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "S13-compliant delivery tracking: local trial overlay during `trial`, and `builtin/git-land` PR on adoption (R4).",
+      "properties": {
+        "trial_overlay_path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "adoption_pr_url": {
+          "type": "string",
+          "format": "uri"
+        },
+        "adoption_merge_commit": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{7,64}$"
+        }
+      }
     },
     "eval_window_runs": {
       "type": "integer",
@@ -148,6 +197,7 @@
         "reported_to_factory",
         "awaiting_user",
         "trial",
+        "adopting_pr",
         "adopted",
         "reverted",
         "rejected",
@@ -191,6 +241,24 @@
       },
       "then": {
         "required": ["bay_id"]
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "diff": {
+            "properties": {
+              "target_kind": { "enum": ["factory-config", "template"] }
+            },
+            "required": ["target_kind"]
+          }
+        },
+        "required": ["diff"]
+      },
+      "then": {
+        "properties": {
+          "requires_admin": { "const": true }
+        }
       }
     }
   ]

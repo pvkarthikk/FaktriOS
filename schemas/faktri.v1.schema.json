@@ -188,8 +188,51 @@
         "assembly_lines": {
           "$ref": "#/$defs/assemblyLines"
         },
+        "review": {
+          "$ref": "#/$defs/reviewConfig"
+        },
         "template": {
           "$ref": "#/$defs/bayTemplate"
+        }
+      }
+    },
+    "reviewConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Consolidates protected-file changes, PR merge, and release/deploy secret authorization into one combined human review per run (R1).",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["combined", "per-gate"],
+          "default": "combined",
+          "description": "`combined` bundles protected-path diff review, PR landing, and downstream secret authorization into one review per run; `per-gate` pauses at each boundary."
+        },
+        "pr_merge_satisfies_review": {
+          "type": "boolean",
+          "default": true,
+          "description": "When `true`, merging the PR into `trusted_branch` satisfies the human review boundary required before `release`/`deploy` stages receive secrets (N1, R1)."
+        }
+      }
+    },
+    "networkRule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["network"],
+      "description": "Per-stage-role outbound network egress policy (R2).",
+      "properties": {
+        "network": {
+          "type": "string",
+          "enum": ["none", "allowlist", "full"],
+          "description": "Egress policy for stages holding this role."
+        },
+        "allowed_hosts": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "description": "Permitted egress hostnames when `network` is `allowlist` (clamped by `[security.ceilings].allowed_egress_hosts`)."
         }
       }
     },
@@ -235,7 +278,7 @@
     "sandbox": {
       "type": "object",
       "additionalProperties": false,
-      "description": "OS/container isolation policy applied to ALL stages executing workspace code (`build`, `verify`, `release`, `deploy`, `rollback`), blocking host FS, daemon sockets/pipes, and loopback ports `7421` and `7422` (N1, N2).",
+      "description": "OS/container isolation policy applied to ALL stages executing workspace code (`build`, `verify`, `release`, `deploy`, `rollback`), blocking host FS, daemon sockets/pipes, and loopback ports `7421` and `7422` (N1, N2, R2).",
       "properties": {
         "isolation": {
           "type": "string",
@@ -243,11 +286,16 @@
           "default": "container",
           "description": "Runtime isolation boundary keeping keys, host filesystem, sibling bays, daemon sockets, and loopback ports `7421`/`7422` unreachable."
         },
+        "image": {
+          "type": "string",
+          "pattern": "^.+@sha256:[0-9a-f]{64}$",
+          "description": "Digest-pinned OCI toolchain image (`@sha256:<64-hex>`) providing `make`, `npm`, `cargo`, `go`, etc. Required when `isolation` is `container` (S14, R2)."
+        },
         "network": {
           "type": "string",
           "enum": ["none", "allowlist", "full"],
           "default": "allowlist",
-          "description": "Outbound network policy inside the sandbox."
+          "description": "Fallback outbound network policy for stage roles not listed in `network_by_role`."
         },
         "allowed_hosts": {
           "type": "array",
@@ -256,7 +304,19 @@
             "minLength": 1
           },
           "uniqueItems": true,
-          "description": "Permitted egress hostnames when `network` is `allowlist`."
+          "description": "Fallback permitted egress hostnames when `network` is `allowlist`."
+        },
+        "network_by_role": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Role-scoped network egress overrides isolating `build` from `release`/`deploy` targets (R2).",
+          "properties": {
+            "build": { "$ref": "#/$defs/networkRule" },
+            "verify": { "$ref": "#/$defs/networkRule" },
+            "release": { "$ref": "#/$defs/networkRule" },
+            "deploy": { "$ref": "#/$defs/networkRule" },
+            "rollback": { "$ref": "#/$defs/networkRule" }
+          }
         },
         "read_only_paths": {
           "type": "array",
@@ -267,7 +327,20 @@
           "uniqueItems": true,
           "description": "Workspace-relative paths mounted read-only inside the sandbox."
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "isolation": { "const": "container" }
+            },
+            "required": ["isolation"]
+          },
+          "then": {
+            "required": ["image"]
+          }
+        }
+      ]
     },
     "landing": {
       "type": "object",
@@ -284,6 +357,11 @@
           "type": "boolean",
           "default": true,
           "description": "Pause after opening a PR (`awaiting_merge`) until merged into `default_branch` before running downstream `release`/`deploy` stages from the exact `merge_commit` (N4)."
+        },
+        "merge_timeout": {
+          "$ref": "#/$defs/duration",
+          "default": "72h",
+          "description": "Maximum wait in `awaiting_merge` before expiring the run; `awaiting_merge` always frees the bay's assembly line slot immediately (R11)."
         },
         "branch_prefix": {
           "type": "string",
@@ -940,6 +1018,11 @@
           "type": "string",
           "description": "Relative path where this stage writes structured JSON output for validation and handoff emission."
         },
+        "sandbox_image": {
+          "type": "string",
+          "pattern": "^.+@sha256:[0-9a-f]{64}$",
+          "description": "Optional digest-pinned per-stage toolchain image overriding `bay.workspace.sandbox.image` (S14, S5, R2)."
+        },
         "allow_failure": {
           "type": "boolean",
           "default": false
@@ -1085,6 +1168,10 @@
             "artifacts_days": {
               "type": "integer",
               "minimum": 1
+            },
+            "memory_days": {
+              "type": "integer",
+              "minimum": 1
             }
           }
         }
@@ -1156,6 +1243,13 @@
           "default": 1000,
           "description": "Maximum episodic records retained for this bay."
         },
+        "max_pin_days": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 365,
+          "default": 365,
+          "description": "Maximum lifetime of pinned memory entries before expiry/re-pinning (R7)."
+        },
         "redact_secrets": {
           "type": "boolean",
           "default": true,
@@ -1163,8 +1257,8 @@
         },
         "share_patterns_with_factory": {
           "type": "boolean",
-          "default": true,
-          "description": "Permit anonymized semantic insights to inform the Factory Manager without leaking bay secrets."
+          "default": false,
+          "description": "Opt-in flag allowing strictly anonymized numeric aggregate tuples (zero prose/paths/payloads) to inform Factory memory (R7)."
         }
       }
     },
@@ -1175,7 +1269,8 @@
       "properties": {
         "enabled": {
           "type": "boolean",
-          "default": true
+          "default": false,
+          "description": "Opt-in flag enabling threshold-gated evolution proposals for this bay (off by default, R8)."
         },
         "min_episodes": {
           "type": "integer",
@@ -1188,7 +1283,7 @@
           "minimum": 0,
           "maximum": 1,
           "default": 0.8,
-          "description": "Minimum pattern confidence score required before reporting."
+          "description": "Minimum daemon-computed confidence score required before reporting (R3)."
         },
         "min_impact_pct": {
           "type": "number",
@@ -1204,8 +1299,8 @@
         "max_open_proposals": {
           "type": "integer",
           "minimum": 1,
-          "default": 5,
-          "description": "Cap on simultaneous unresolved proposals per bay."
+          "default": 3,
+          "description": "Cap on simultaneous unresolved proposals per bay, further clamped by factory-wide `[evolve].max_open_proposals_factory` (default 10, R8)."
         },
         "eval_window_runs": {
           "type": "integer",

@@ -14,10 +14,12 @@ The authoritative proposal schema is [schemas/evolution-proposal.v1.schema.json]
 | **Semantic Memory** | `memory_facts` | Distilled evidence-backed facts clustered from multiple episodes, with `confidence` (`0..1`), hit count, and `episode_ids[]`. Example: *"71% of design-tokens deploys arrive in bursts under 150s."* | Per Bay or Factory |
 | **Procedural Memory** | `memory_playbooks` | Versioned reusable optimization recipes, checklists, and known-good repair hints injected read-only as structured data context (never as executable shell code or interpolated prompts, S2). | Per Bay or Factory |
 
-### Strict Isolation & Sharing Boundaries (S3)
+### Strict Isolation, Opt-In Sharing & Anonymization (S3, R7)
 - **Bay Memory** belongs solely to that Bay. A Bay Manager can read/write **only** its own `bay_id` memory tables — never sibling bays.
 - **Factory Memory** stores cross-bay cascade patterns, approval wait bottlenecks, contract drift trends, template refinements, and remote peer reliability metrics.
-- When `memory.share_patterns_with_factory: true` (default), **anonymized semantic facts** (zero secret values, zero raw payloads) bubble up to inform Factory-wide learning.
+- **Opt-in sharing (`share_patterns_with_factory: false` default, R7):** When explicitly enabled, the daemon exports **anonymized** insights only — stripping all raw payloads, URLs, file/repo paths, branches, commit SHAs, emails, usernames, secrets, and tainted free-form prose, keeping **only** structured numeric aggregate tuples (`{ category, metric_name, delta_pct, sample_count, stack_tags }`).
+- **Taint propagation (R6):** Any `memory_facts` row distilled from `>= 1` tainted episode inherits `tainted = 1`. Any `memory_playbooks` row derived from `>= 1` tainted episode or fact inherits `tainted = 1`, starts with `active = 0` (`pending_review`), and is **never injected into build agents or managers** until a human (`operator`+ / `admin`, CLI/UI/chat — never MCP) approves it via `faktri memory approve-playbook <id>` (audited in S17).
+- **Retention, purge & bounded pins (R7):** Memory tables obey `policy.retention.memory_days` (default `90d`) and `faktri data purge --scope memory` (S12). Pinned entries (`pinned = 1`) are bounded by `pin_expires_at` (max `365d` via `memory.max_pin_days` / `[storage.retention].max_pin_days`) and expire unless explicitly re-pinned.
 
 ### SQLite Schema
 
@@ -28,9 +30,10 @@ CREATE TABLE memory_episodes (
   bay_id         TEXT, -- NULL when scope='factory'
   kind           TEXT NOT NULL, -- run_outcome, repair_pair, handoff_receipt, burst_cancel, approval_wait, operator_correction, contract_mismatch
   summary        TEXT NOT NULL, -- secret-scrubbed concise record
-  tainted        INTEGER NOT NULL DEFAULT 0, -- 1 when derived from external handoff/trigger (S2)
+  tainted        INTEGER NOT NULL DEFAULT 0, -- 1 when derived from external handoff/trigger (S2, R6)
   data_json      TEXT NOT NULL,
   pinned         INTEGER NOT NULL DEFAULT 0,
+  pin_expires_at TEXT, -- bounded max 365d (R7)
   created_at     TEXT NOT NULL
 );
 
@@ -41,6 +44,7 @@ CREATE TABLE memory_facts (
   category       TEXT NOT NULL,
   statement      TEXT NOT NULL,
   confidence     REAL NOT NULL CHECK (confidence >= 0 AND confidence <= 1),
+  tainted        INTEGER NOT NULL DEFAULT 0, -- inherited if any source episode is tainted (R6)
   episode_ids    TEXT NOT NULL, -- JSON array
   evidence_count INTEGER NOT NULL,
   updated_at     TEXT NOT NULL
@@ -53,7 +57,10 @@ CREATE TABLE memory_playbooks (
   title          TEXT NOT NULL,
   version        INTEGER NOT NULL DEFAULT 1,
   content_json   TEXT NOT NULL, -- structured checklist/hints (read-only data, S2)
-  active         INTEGER NOT NULL DEFAULT 1,
+  tainted        INTEGER NOT NULL DEFAULT 0, -- inherited from source episodes/facts (R6)
+  active         INTEGER NOT NULL DEFAULT 0, -- tainted playbooks stay inactive until human approval (R6)
+  approved_by    TEXT, -- authenticated principal_id for tainted playbooks (S1, R6)
+  approved_at    TEXT,
   updated_at     TEXT NOT NULL
 );
 
@@ -65,11 +72,24 @@ CREATE TABLE evolution_proposals (
   category       TEXT NOT NULL,
   title          TEXT NOT NULL,
   proposal_json  TEXT NOT NULL, -- validates against faktri.evolve/v1
-  status         TEXT NOT NULL,
-  requires_admin INTEGER NOT NULL DEFAULT 0,
+  status         TEXT NOT NULL, -- observing..trial, adopting_pr, adopted, reverted, rejected, snoozed
+  graded_by      TEXT NOT NULL DEFAULT 'daemon' CHECK (graded_by = 'daemon'),
+  requires_admin INTEGER NOT NULL DEFAULT 0, -- daemon-computed from diff.target_kind + S5/N9 (R3)
   trial_runs     INTEGER NOT NULL DEFAULT 0,
   created_at     TEXT NOT NULL,
   updated_at     TEXT NOT NULL
+);
+
+CREATE TABLE evolution_trials (
+  proposal_id           TEXT PRIMARY KEY REFERENCES evolution_proposals(proposal_id),
+  bay_id                TEXT NOT NULL,
+  overlay_path          TEXT NOT NULL, -- ~/.faktri/trial-overlays/<bay-id>/<proposal-id>.json
+  bound_manifest_sha256 TEXT NOT NULL, -- S13 base manifest hash this overlay applies over
+  expires_after_runs    INTEGER NOT NULL,
+  runs_evaluated        INTEGER NOT NULL DEFAULT 0,
+  adoption_pr_url       TEXT,
+  adoption_merge_commit TEXT,
+  created_at            TEXT NOT NULL
 );
 ```
 
@@ -81,28 +101,30 @@ CREATE TABLE evolution_proposals (
 flowchart LR
     Runs["Runs, Inputs, Repairs, Receipts & Chat"] --> Ep["Episodic Memory (memory_episodes)"]
     Ep --> Distill["Pattern Clustering (memory_facts)"]
-    Distill --> Gate{"Thresholds Met? (min_episodes, confidence, impact, cooldown)"}
+    Distill --> Gate{"Daemon Thresholds & Grading (R3)"}
     Gate -- "No" --> Obs["Keep Observing (no noise)"]
     Gate -- "Yes (Bay)" --> BM["Bay Manager emits evolution_proposed"]
     BM --> FM["Factory Manager checks cascade & contracts"]
     FM --> User["Report to User (Chat / Digest / CLI)"]
     Gate -- "Yes (Factory)" --> FM
-    User -- "Approve (S1/S5)" --> Trial["Trial Window (eval_window_runs)"]
-    Trial -- "Improved" --> Adopt["Adopted + Playbook Saved"]
-    Trial -- "Regressed" --> Revert["Revert Diff + Record Negative Episode"]
+    User -- "Approve (S1/S5)" --> Trial["Local Trial Overlay (R4, eval_window_runs)"]
+    Trial -- "Daemon verdict: improved" --> AdoptPR["Adoption PR via git-land (R4)"]
+    AdoptPR -- "Merged + faktri trust (S13)" --> Adopt["Adopted + Overlay Removed"]
+    Trial -- "Daemon verdict: regressed" --> Revert["Delete Overlay + Negative Episode"]
 ```
 
 ### 2.1 Threshold Gate (Anti-Noise Protection)
 
-A candidate optimization stays silently in `observing` until **all** configured thresholds pass (`evolve:` in `faktri.yml`, or `[evolve]` in `~/.faktri/config.toml` for the Factory Manager):
+A candidate optimization stays silently in `observing` until **all** configured thresholds pass (`evolve:` in `faktri.yml`, or `[evolve]` in `~/.faktri/config.toml` for the Factory Manager). **Evolution is opt-in (`enabled: false` by default, R8)** so large factories never get flooded with proposals:
 
 | Threshold | Default | Why It Exists |
 | --- | --- | --- |
+| `enabled` | `false` | Opt-in per bay and factory so evolution never generates unexpected noise (R8). |
 | `min_episodes` | `5` | Prevents proposing tweaks from a single flaky run or outlier. |
 | `min_confidence` | `0.80` | Requires consistent repeating evidence across episodes. |
 | `min_impact_pct` | `15` | Filters out trivial 1–2% tweaks that aren't worth operator attention. |
 | `cooldown` | `168h` | Avoids nagging after a user rejects, snoozes, or reverts a similar proposal. |
-| `max_open_proposals` | `5` | Caps unresolved proposals so teams never drown in AI suggestions. |
+| `max_open_proposals` | `3` | Per-bay cap, further clamped by factory-wide **`[evolve].max_open_proposals_factory = 10`** (R8). |
 | `eval_window_runs` | `5` | Defines the post-adoption trial window measuring real vs. baseline metrics. |
 | `auto_revert_on_regression` | `false` | Optional automatic rollback if trial metrics degrade past tolerance. |
 
@@ -122,21 +144,38 @@ A candidate optimization stays silently in `observing` until **all** configured 
 ```mermaid
 stateDiagram-v2
     [*] --> Observing : Pattern detected (< thresholds)
-    Observing --> Proposed : All thresholds met
+    Observing --> Proposed : Daemon thresholds met (R3)
     Proposed --> ReportedToFactory : Bay Manager -> Factory Manager
     Proposed --> AwaitingUser : Factory Manager direct proposal
     ReportedToFactory --> AwaitingUser : Sanity check passed
-    AwaitingUser --> Trial : Approved by operator/admin
+    AwaitingUser --> Trial : Approved (writes local trial overlay, R4)
     AwaitingUser --> Rejected : Rejected (starts cooldown)
     AwaitingUser --> Snoozed : Snoozed (starts cooldown)
-    Trial --> Adopted : eval_window_runs improved
-    Trial --> Reverted : Regressed (manual or auto-revert)
+    Trial --> AdoptingPR : Daemon verdict improved (opens git-land PR, R4)
+    AdoptingPR --> Adopted : PR merged + faktri trust (deletes overlay)
+    Trial --> Reverted : Daemon verdict regressed (deletes overlay)
     Adopted --> [*]
     Rejected --> [*]
     Reverted --> [*]
 ```
 
-When a trial proposal **regresses**, FaktriOS logs a negative episodic record (*"EV-0014 reverted due to regression"*) so the manager does not repeat the failed hypothesis.
+When a trial proposal **regresses**, FaktriOS deletes the trial overlay and logs a negative episodic record (*"EV-0014 reverted due to regression"*) so the manager does not repeat the failed hypothesis.
+
+### 2.4 Daemon-Computed Grading & Privilege Classification (R3)
+
+An AI manager **never grades its own work**. When a manager submits a proposal, it supplies only its hypothesis, `episode_ids[]`, `diff`, and `projected_metrics`. The **trusted daemon** deterministically computes and overwrites three authoritative fields before persisting or displaying the proposal:
+
+1. **`evidence.confidence` & `evidence.baseline_metrics`:** Calculated directly from verified SQLite `memory_episodes` and `run_metrics` rows (fixed empirical rate + Wilson lower bound); any AI-supplied values are discarded.
+2. **`requires_admin`:** Computed by parsing `diff.target_kind` and diffing the patched YAML/JSON against **S5/N9** escalation rules. Proposals with `target_kind: "factory-config"` or `target_kind: "template"` are **ALWAYS `requires_admin: true`** (enforced in both daemon logic and [schemas/evolution-proposal.v1.schema.json](../../schemas/evolution-proposal.v1.schema.json)).
+3. **`trial_evaluation` (`computed_by: "daemon"`):** After `eval_window_runs` complete, the daemon compares SQLite `run_metrics` against `baseline_metrics` and records `verdict: "improved" | "regressed" | "inconclusive"`.
+
+### 2.5 S13-Compliant Delivery: Local Trial Overlay → Adoption PR (R4)
+
+Because **S13** trusts only `faktri.yml` on `bay.repo.trusted_branch`, local edits are ignored and direct pushes skip landing:
+
+- **During `trial` (`faktri-yml` targets):** Approving a proposal writes a signed, bounded **local trial overlay** at `~/.faktri/trial-overlays/<bay-id>/<proposal-id>.json` (tracked in `evolution_trials` with `bound_manifest_sha256` and `expires_after_runs = eval_window_runs`). The daemon layers this overlay in memory over the `trusted_branch` manifest — never editing the checkout or pushing to `main`. Reverting deletes the overlay cleanly. If `trusted_branch` changes `manifest_sha256`, the trial pauses cleanly.
+- **During adoption (`status: "adopting_pr"` → `"adopted"`):** Once the daemon computes `verdict == "improved"`, `builtin/git-land` opens a normal PR (`branch: faktri/evolve/<proposal-id>`, trailer `Faktri-Proposal: <id>`). After human merge into `trusted_branch` and `faktri trust <bay-id>`, the overlay is deleted and status becomes `"adopted"`.
+- **Non-`faktri-yml` targets:** `playbook` updates persist to SQLite `memory_playbooks`; `factory-config` and `template` updates require `admin` and apply directly under the approving `admin` principal (S1, S17).
 
 ---
 
@@ -154,12 +193,12 @@ When a trial proposal **regresses**, FaktriOS logs a negative episodic record (*
 
 ---
 
-## 4. Security & Governance Invariants (S1–S5)
+## 4. Security & Governance Invariants (S1–S5, R3, R4)
 
-- **No silent self-mutation (S1, S5):** Managers **never** silently apply evolution diffs. Non-privileged optimizations (e.g., `debounce` tuning, procedural playbooks) require `operator`+ approval. Any proposal touching `manager.autonomy`, `deps[].mode`, `verify`, `protected_paths`, `sandbox`, `environments`, or `budget` ceilings sets **`requires_admin: true`** and requires an authenticated `admin`.
+- **No silent self-mutation & daemon-computed admin gates (S1, S5, R3):** Managers **never** silently apply evolution diffs. Non-privileged optimizations (e.g., `debounce` tuning, procedural playbooks) require `operator`+ approval. Any proposal touching `manager.autonomy`, `deps[].mode`, `verify`, `immutable_paths`/`protected_paths`, `sandbox`, `environments`, `budget` ceilings, or targeting `factory-config` / `template` is **daemon-marked `requires_admin: true`** and requires an authenticated `admin`.
 - **Zero secrets in memory:** The secret scanner runs before every insert into `memory_episodes`, `memory_facts`, or `memory_playbooks` and hard-blocks persisting active secret values.
-- **Untrusted taint tracking (S2):** Episodes originating from external handoffs or webhook triggers are flagged `tainted = 1`; they may inform statistics and playbooks as plain data, never as shell/prompt interpolations.
-- **Operator control:** Users can inspect, pin important memories (exempt from retention expiry), or forget stale/wrong memories anytime.
+- **Untrusted taint tracking (S2, R6):** Episodes originating from external handoffs or webhook triggers are flagged `tainted = 1`. Taint propagates automatically `episode → fact → playbook`; tainted playbooks stay inactive (`active = 0`) and never feed build agents or managers until a human approves them via `faktri memory approve-playbook <id>` (CLI/UI/chat, never MCP).
+- **Operator control & bounded pins (R7):** Users can inspect, pin important memories (bounded by `max_pin_days`, default `365d`), purge via `faktri data purge --scope memory`, or forget stale/wrong memories anytime.
 
 ---
 
@@ -167,7 +206,7 @@ When a trial proposal **regresses**, FaktriOS logs a negative episodic record (*
 
 - **CLI:**
   - `faktri memory list [--bay <id> | --factory] [--tier episodic|semantic|procedural]`
-  - `faktri memory show <id>` · `faktri memory pin <id>` · `faktri memory forget <id>`
+  - `faktri memory show <id>` · `faktri memory pin <id>` · `faktri memory approve-playbook <id>` (R6) · `faktri memory forget <id>`
   - `faktri evolve list [--status awaiting_user|trial|adopted] [--bay <id>]`
   - `faktri evolve show <proposal-id>`
   - `faktri evolve approve <proposal-id>` · `reject <proposal-id> [--reason <text>]` · `snooze <proposal-id> [--for 7d]` · `revert <proposal-id>`

@@ -27,10 +27,12 @@ Every FaktriOS action is attributed to a logged-in principal with an RBAC role (
 ### Initialize the admin account & start the daemon
 
 ```bash
-$ faktri admin init --user karthik
+$ faktri admin init --user karthik --profile solo
 Initialized factory "laptop-main" at ~/.faktri
+Profile: solo (allow_self_approval: true, combined_review: true, max_dep_mode: auto)
 Created admin principal: usr_karthik (role: admin)
 Generated factory signing key: ed25519:laptop-main:2026-01
+Offline break-glass recovery key (save once, never shown again): fkr_9a7c...4d2e
 Stored credentials in OS keychain.
 
 $ faktri daemon start
@@ -38,6 +40,8 @@ FaktriOS daemon running (pid 18421)
   CLI socket : ~/.faktri/faktri.sock (mode 0600)
   Web UI     : http://127.0.0.1:7421 (login required)
 ```
+
+> **Shared / team factories:** Pass `--profile team` to enforce strict two-person review (`allow_self_approval: false`) while still keeping one combined review per run. MCP sessions remain capped at `operator` in both profiles.
 
 ### Log in and verify your session
 
@@ -220,43 +224,34 @@ Simulation completed cleanly. Use faktri logs sim-20261229-0011 for full output.
 
 ```bash
 $ faktri run payments-api --input @task.json --wait
-Run run-20261229-0042 started for payments-api (workspace: git-worktree + container sandbox on all stages)
+Run run-20261229-0042 started for payments-api (profile: solo, sandbox: toolchain-node22@sha256:..., network_by_role)
 
-  [1/5] implement        (claude-code)  Round 1  SUCCEEDED  51.4s
-  [2/5] verify-tests     (ci-shell)     Round 1  FAILED     14.2s  (TestChargeIdempotency missing header check)
+  [1/4] implement        (claude-code)  Round 1  SUCCEEDED  51.4s  (egress: api.anthropic.com)
+  [2/4] verify-tests     (ci-shell)     Round 1  FAILED     14.2s  (TestChargeIdempotency missing header check)
         -> repair loop round 2/3 dispatched to implement with scrubbed test feedback
-  [1/5] implement        (claude-code)  Round 2  SUCCEEDED  42.8s
-  [2/5] verify-tests     (ci-shell)     Round 2  SUCCEEDED  14.3s
-  [3/5] land-pr          (git-land)     Round 1  AWAITING_MERGE
+  [1/4] implement        (claude-code)  Round 2  SUCCEEDED  42.8s
+  [2/4] verify-tests     (ci-shell)     Round 2  SUCCEEDED  14.3s  (egress: registry.npmjs.org)
+  [3/4] land-pr          (git-land)     Round 1  AWAITING_MERGE
         -> PR opened: https://github.com/acme/payments-api/pull/418
-        -> waiting for PR merge into main (wait_for_merge: true; git-main ignores FaktriOS commits)
-        -> merged at commit 9a7c5e3b; clean sandboxed worktree checked out at merge commit
-  [4/5] release-approval (human-gate)            WAITING_APPROVAL
-        approval_id: apr_8841  (human-only approver via CLI/UI/chat | expires in 24h)
+        -> combined review apr_8841 (pr_merge_satisfies_review: true; expires in 24h)
 ```
 
-### Approve the release gate
+### Approve the single combined review
 
 ```bash
 $ faktri approve apr_8841 --note "Reviewed PR #418 and idempotency test coverage"
-Approved apr_8841 as usr_karthik (Karthik, role: approver, auth_method: cli-session).
+Approved apr_8841 as usr_karthik (Karthik, role: admin, auth_method: cli-session, self_approved: true).
+  -> merged PR #418 at commit 9a7c5e3b; clean sandboxed worktree checked out at merge commit
 
-  [5/5] publish-release  (ci-shell)     Round 1  SUCCEEDED  19.3s  (sandboxed; secrets unlocked after human review)
+  [4/4] publish-release  (ci-shell)     Round 1  SUCCEEDED  19.3s  (egress: registry.npmjs.org; secrets unlocked)
 Emitted handoff 01JGF9A8M3K2Q7W9X5Z1B4C6D8 (event: release, v2.4.0, Ed25519 signed).
 Dispatched to dependents:
-  - web-app (mode: approve) -> waiting as apr_8849
+  - web-app (auto in solo profile / approve in team profile) -> started run run-20261229-0058
 ```
 
 The immutable envelope stored in the ledger matches [`examples/handoff-sample.json`](examples/handoff-sample.json) — including `landing.pr_url`, `landing.merge_commit`, `contract.payload_sha256`, per-stage round counts, structured `provenance.approver` (human-only, never MCP), and Ed25519 signature.
 
-### Approve the downstream handoff and verify receipts
-
-```bash
-$ faktri approve apr_8849 --note "Safe non-breaking SDK bump"
-Approved apr_8849 -> started web-app run run-20261229-0058.
-```
-
-> **Note:** On `web-app`, `sync-deps` updates `package.json`, which is in `protected_paths` (not hard-immutable `immutable_paths`). Before `verify-build` runs inside its container sandbox, FaktriOS pauses for human diff approval (`protected_path_change`), then continues cleanly through verification, PR landing, `deploy-approval`, and sandboxed `deploy-preview`.
+> **One combined review on `web-app` too:** When `sync-deps` updates `package.json` (`protected_paths`), `bay.review.mode: combined` pauses **once** before `verify-build` for a bundled diff + PR + `deploy-preview` review (re-prompting only if a repair round alters the tree), then runs `deploy-preview` with `api.vercel.com` egress unlocked solely for `role: deploy`. *(In `--profile team`, a second teammate approves instead of `self_approved: true`.)*
 
 ```bash
 $ faktri status payments-api
@@ -471,11 +466,12 @@ EV-0014  bay    web-app  handoff-tuning  0.91  no     Increase design-tokens deb
 $ faktri evolve show EV-0014
 Proposal EV-0014 (faktri.evolve/v1) — status: awaiting_user
   Scope / By : bay (web-app) -> proposed by bay-manager -> reviewed by factory-manager
+  Graded by  : daemon (R3 — confidence, baseline, requires_admin & verdict are daemon-computed)
   Evidence   : 7 episodes (confidence: 0.91)
-  Baseline   : avg_verify=342s | burst_cancels=71.4% | avg_cost=$1.84/run
-  Projected  : avg_verify=212s | burst_cancels=0.0%  | avg_cost=$1.12/run
-  Admin req  : false (non-privileged link tuning)
-  Eval trial : 5 subsequent runs (auto-revert: false)
+  Baseline   : avg_verify=342s | burst_cancels=71.4% | avg_usd=$1.84/run
+  Projected  : avg_verify=212s | burst_cancels=0.0%  | avg_usd=$1.12/run
+  Admin req  : false (non-privileged link tuning; factory-config/template are always true)
+  Eval trial : 5 subsequent runs (local trial overlay; auto-revert: false)
 
 Diff (apps/web-app/faktri.yml):
 --- a/apps/web-app/faktri.yml
@@ -487,29 +483,31 @@ Diff (apps/web-app/faktri.yml):
      concurrency: cancel-previous
 ```
 
-### Approve the proposal and watch the trial window
+### Approve the proposal and watch the local trial overlay
 
 ```bash
 $ faktri evolve approve EV-0014
-Applied EV-0014 to apps/web-app/faktri.yml as usr_karthik (role: admin).
+Approved EV-0014 as usr_karthik (role: admin).
+Wrote local trial overlay: ~/.faktri/trial-overlays/web-app/EV-0014.json (trusted_branch untouched, S13).
 Status: trial (evaluating over next 5 runs; run `faktri evolve revert EV-0014` anytime).
 ```
 
-*(Note: Any proposal touching `manager.autonomy`, `deps[].mode`, `verify` rules, `protected_paths`, `sandbox`, `environments`, or `budget` ceilings automatically sets `requires_admin: true` and blocks non-admin approvals.)*
+*(Note: Any proposal touching `manager.autonomy`, `deps[].mode`, `verify` rules, `immutable_paths`/`protected_paths`, `sandbox`, `environments`, `budget` ceilings, or targeting `factory-config`/`template` is **daemon-marked `requires_admin: true`** and blocks non-admin approvals.)*
 
-After 5 runs, the proposal automatically measures actual vs. baseline metrics:
+After 5 runs, the daemon computes `trial_evaluation` from SQLite `run_metrics` and opens a normal adoption PR via `builtin/git-land`:
 
 ```bash
 $ faktri evolve list --bay web-app
-ID       STATUS   TRIAL  RESULT
-EV-0014  adopted  5/5    avg_verify=218s (-36%), burst_cancels=0.0%, avg_cost=$1.15/run
+ID       STATUS       TRIAL  DAEMON VERDICT
+EV-0014  adopting_pr  5/5    improved (avg_verify=218s -36%, burst_cancels=0.0%, avg_usd=$1.15/run)
+  adoption PR: https://github.com/acme/web-app/pull/861 (merge + `faktri trust web-app` to finalize)
 ```
 
-If metrics regress, revert in one command:
+Once the PR merges and you run `faktri trust web-app`, the trial overlay is removed and `EV-0014` transitions to `adopted`. If metrics regress during trial, revert cleanly in one command:
 
 ```bash
 $ faktri evolve revert EV-0014
-Reverted EV-0014 and recorded negative feedback episode in web-app memory.
+Deleted trial overlay EV-0014 and recorded negative feedback episode in web-app memory.
 ```
 
 ---

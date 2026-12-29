@@ -2,6 +2,8 @@
 
 This document is the authoritative security contract for FaktriOS. Every feature — local CLI runs, Manager Agents, typed handoffs, PR landing, and multi-factory federation — MUST enforce **S1 through S20** below.
 
+> **Implementation scope (R5):** Controls are tiered into **`v1-core`** (`S1–S5`, `S10`, `S11`, `S13–S17`) and **`later`** (`S6–S9`, `S12`, `S18–S20`). See the [Scope Tier Matrix](07-roadmap-and-tech-stack.md#4-scope-tier-matrix-v1-core-vs-later-r5).
+
 ---
 
 ## S1 — Identity, Authentication & RBAC ("Who Is Acting?")
@@ -25,7 +27,7 @@ Every mutating action, approval, pause/resume, config override, and manager chat
 
 - **Unix socket (`~/.faktri/faktri.sock`):** Mode `0600` (owner only) AND requires a valid signed session token header (`Authorization: Bearer <token>`). Local processes without a logged-in session token receive `401 Unauthorized`.
 - **Loopback Web UI (`127.0.0.1:7421`):** Zero unauthenticated access. Requires login via `faktri login` / Web UI sign-in, issuing `HttpOnly`, `SameSite=Strict` session cookies plus an anti-CSRF header token on all state-changing requests (`POST`/`PATCH`/`DELETE`).
-- **Bootstrap:** `faktri admin init` creates the initial `admin` principal (strong random secret or passkey/OIDC binding) and initializes the Factory identity store in SQLite (`principals`, `sessions`).
+- **Bootstrap:** `faktri admin init --profile solo|team` creates the initial `admin` principal, prints a **one-time 256-bit offline break-glass recovery key** (R14), sets `[security].profile`, and initializes the Factory identity store in SQLite (`principals`, `sessions`). Re-running `admin init` on an initialized factory **refuses with `409 Conflict`**.
 - **CLI sessions:** `faktri login` stores a short-lived signed session token (default TTL `12h`, renewable) in the OS keystore (macOS Keychain / Linux Secret Service / Windows DPAPI & Credential Manager — see **S6**). `faktri whoami` displays the active principal and role; `faktri logout` revokes it immediately.
 - **Chat channel identity (Slack / Discord / Telegram):** External actions (approvals, triggers, pause/resume) verify platform webhook signatures AND resolve the sender's immutable platform user ID against an `admin`-maintained `principal_external_ids` table. Unmapped chat users are denied (`403 Forbidden`).
 - **MCP sessions (F18, N2):** `faktri mcp serve` authenticates as a real principal (`auth_method: "mcp-session"`), supports `--bay <bay-id>` least-privilege scoping (S3), and is **hard-capped at `min(principal.role, operator)`** even if an `approver` or `admin` connects. Approvals (`role: gate`, `mode: approve` handoffs, environment promotions, `protected_path_change`, S5 policy escalations, and `requires_admin: true` evolutions) require a **direct human** via CLI, Web UI, or verified chat — never `mcp-session`.
@@ -61,12 +63,30 @@ Automated triggers (`cron`, `git`, `mode: auto` handoffs) and autonomous Manager
 
 Service identities are stored in `principals` with `kind = 'service'`, can **never** hold `approver` or `admin` roles, and are logged in `audit_events` under their exact service ID (never disguised as a human principal).
 
-### 1.5 Scoped Roles & No Self-Approval (N7)
+### 1.5 Scoped Roles & No Self-Approval (N7, R13)
 
 Roles are granted with explicit scope in `principal_role_bindings(principal_id, role, scope_kind, scope_ref)` where `scope_kind IN ('factory', 'bay', 'environment')` (managed by `admin` via `faktri users grant` / `revoke`):
 
 - A user with `approver` on `bay:payments-api` or `env:payments-api/staging` **cannot** approve `bay:web-app` or `env:payments-api/production`.
-- **No self-approval:** The daemon rejects any approval (`403 self_approval_forbidden`) where `approver.principal_id` equals the run initiator (`triggered_by`), the PR author, or the evolution/policy proposal author. Solo developers may opt in explicitly via admin-only `[security.ceilings].allow_self_approval = true` (default `false`); every such approval stamps `provenance.approver.self_approved: true` and writes an audit flag (S17).
+- **Git author mapping (R13):** Inbound `git` push/PR triggers run under `actor_principal_id = svc_git:<bay>:<trigger>` AND record **`origin_human_principal_id`** resolved from the verified webhook pusher / commit author ID via `principal_external_ids`.
+- **No self-approval (`team` profile default):** Under `team`, the daemon rejects any approval (`403 self_approval_forbidden`) where `approver.principal_id` matches any of `{ triggered_by, origin_human_principal_id, pr_author_principal_id, proposal_author_principal_id }` (blocking git pushers from approving their own change). Under `solo` (or explicit `[security.ceilings].allow_self_approval = true`), self-approval is permitted and stamps `provenance.approver.self_approved: true` plus an audit flag (S17).
+
+### 1.6 Named Governance Profiles (`solo` & `team`, R1)
+
+Set during `faktri admin init --profile solo|team` (defaults to `solo` for single-developer local bootstrap; switching profiles requires `admin` and is logged in `audit_events`, S17):
+
+| Setting | `solo` *(default local)* | `team` *(shared / prod)* |
+| --- | :---: | :---: |
+| `allow_self_approval` | `true` *(stamps `self_approved: true`)* | `false` *(strict two-person rule)* |
+| `combined_review` (`bay.review.mode`) | `combined` *(1 review/run)* | `combined` *(1 review/run)* |
+| `pr_merge_satisfies_review` | `true` | `true` |
+| `max_dep_mode` ceiling | `auto` | `approve` |
+| MCP role cap (N2) | `operator` *(never approves)* | `operator` *(never approves)* |
+
+### 1.7 Audited Break-Glass Admin Recovery (R14)
+
+- **One-time recovery key:** `faktri admin init` prints a 256-bit offline recovery key **once** and stores only its Argon2id/SHA-256 hash in SQLite `recovery_keys`. (`team` factories may also configure multiple `admin` principals or an OIDC admin group.)
+- **Recovery command:** `faktri admin recover --user <id>` requires the daemon to be **stopped** and prompts for the offline recovery key. On match it grants/restores `admin`, **immediately rotates the recovery key**, appends a signed `admin_break_glass_recovery` event to `audit_events` (exported to any external anchor, R15), and emits a high-priority alert to security channels on next daemon start.
 
 ---
 
@@ -87,14 +107,14 @@ Untrusted external data — handoff payloads (local or remote), webhook bodies, 
 | **Deterministic `shell` / `docker` stages** | Daemon writes validated JSON to read-only `.faktri/run-context/inputs.json` and sets `$FAKTRI_INPUT_FILE` (plus `$FAKTRI_RUN_ID` metadata). Prefer `stage.argv` arrays (`execve`, no shell parsing) over `stage.command`. |
 | **Agentic `build` stages (`claude-code`, `codex`, `openhands`)** | `stage.prompt` holds **static trusted instructions** only. External data is mounted read-only at `.faktri/run-context/inputs.json` (and `.faktri/run-context/repair-feedback.json` during repair rounds) and passed out-of-band as a structured `data_payload` clearly demarcated as untrusted data. |
 | **Input schema hardening** | `bay.inputs` and `deps[].input_schema` enforce strict types, `enum`, `pattern`, `format`, and `maxLength` before any stage begins. |
-| **Memory taint & secret scrubbing (F20)** | Episodes derived from external handoffs/triggers are flagged `tainted = 1` (data-only, never interpolated); active secret values are hard-blocked from persisting into any memory table. |
+| **Memory taint propagation & scrubbing (F20, R6)** | Episodes derived from external handoffs/triggers are flagged `tainted = 1`. Taint propagates **`episode → fact → playbook`**; tainted playbooks stay `active = 0` and require human approval (`faktri memory approve-playbook`) before reaching build agents or managers. Active secrets are hard-blocked from all memory tables. |
 
-### 2.3 Untrusted Text Shown to Manager Agents (N10)
+### 2.3 Untrusted Text Shown to Manager Agents (N10, R9)
 
 Factory Managers and Bay Managers routinely read handoff payloads, stage logs, PR titles/descriptions, tainted memory entries, and messages from external Factory Managers. To prevent **indirect prompt injection through manager chat**:
 
 - **Structured data separation:** All external/untrusted text is passed to the Manager LLM strictly inside demarcated `role: "tool_data"` / `tainted: true` blocks — never concatenated into trusted system instructions.
-- **Taint-gated mutation lock:** Once a Manager turn reads any tainted payload, log, PR text, tainted memory entry, or `origin: "remote_untrusted"` message (S8), the daemon **locks automatic mutating tool execution for that turn** — even when `manager.autonomy` is `autonomous`. The Manager may only read diagnostics or draft a proposal card requiring an explicit local human click/confirmation (`operator`/`approver`/`admin`).
+- **Conversation-level taint lock (R9):** Reading any tainted payload, log, PR text, tainted memory entry, or `origin: "remote_untrusted"` message (S8) sets `chat_threads.tainted = 1` and **locks automatic mutating tool execution for the entire conversation thread across all subsequent turns** — even when `manager.autonomy` is `autonomous`. The lock persists until the user starts a fresh thread (`faktri chat --new`) or explicitly clears taint (`faktri chat --clear-taint`, stripping tainted messages from LLM context).
 
 ---
 
@@ -102,14 +122,15 @@ Factory Managers and Bay Managers routinely read handoff payloads, stage logs, P
 
 A `git-worktree` isolates Git branches, **not the host machine**. Without OS/container sandboxing, a compromised build agent can read `~/.ssh`, `~/.faktri`, API keys, sibling bays, or the local daemon socket.
 
-### 3.1 Universal Stage Sandbox (`bay.workspace.sandbox`, N1, N2)
+### 3.1 Universal Stage Sandbox (`bay.workspace.sandbox`, N1, N2, R2)
 
 - **Mandatory isolation for ALL workspace-executing stages:** Not only `build`, but **every** stage executing commands, tests, or scripts from the repository tree (`build`, `verify`, `release`, `deploy`, `rollback`) MUST run inside `sandbox.isolation: container` *(default)* or `os-sandbox` (Linux Landlock/seccomp/bubblewrap, macOS Seatbelt, or Windows AppContainer / WSL2 container, F17). Only daemon-internal built-ins (`builtin/human-gate`, `builtin/git-land`) execute inside the daemon without running workspace code. Setting `isolation: none` fails validation unless an `admin` explicitly enables `allow_unsandboxed_agents = true` in `[security.ceilings]`.
+- **Pinned toolchain image (R2, S14):** When `isolation: container`, `bay.workspace.sandbox.image` (required, `@sha256:<64-hex>` digest-pinned; overridable per stage via `stage.sandbox_image`) supplies `make`, `npm`, `cargo`, `go`, `jq`, and all project build tools. When `isolation: os-sandbox`, host toolchains are used and checked by `faktri doctor`.
 - **Minimal mounts:**
   - Read-write: **only** the single Run worktree directory.
   - Read-only: `.faktri/run-context/` (inputs, repair feedback, trusted metadata) and any declared `sandbox.read_only_paths`.
   - **Explicitly blocked:** `$HOME`, `~/.ssh`, `~/.aws`, `~/.faktri`, sibling bay directories, `/var/run/docker.sock`, the daemon's Unix socket / Named Pipe, **Web UI port `7421`, MCP port `7422`**, and all other host loopback listeners.
-- **Network egress:** Default `sandbox.network: allowlist`, restricting outbound connections to hostnames listed in `sandbox.allowed_hosts` (e.g., model API endpoint + package registry). `none` blocks all egress.
+- **Role-scoped network egress (R2):** `sandbox.network_by_role.<role>` sets independent egress policies per stage role (`build`, `verify`, `release`, `deploy`, `rollback`), isolating `build` agents from `release`/`deploy` targets (e.g., `api.vercel.com`, `deploy.acme.internal`). Unlisted roles fall back to top-level `sandbox.network` (default `none` when `network_by_role` is set). All hosts remain clamped by `[security.ceilings].allowed_egress_hosts` (N16).
 
 ### 3.2 Manager Agent Capability Scoping
 
@@ -128,9 +149,9 @@ If a build agent edits the same checkout that holds `faktri.yml` or `Makefile`, 
 
 1. **Trusted Base Snapshot:** At Run start, the daemon reads `faktri.yml`, `.faktri/**`, and every path matching `policy.immutable_paths` (e.g., `Makefile`, `scripts/check-*`, `scripts/deploy-preview.sh`) from `bay.repo.trusted_branch` — never from the agent's working branch.
 2. **Tier 1 — Immutable Control Paths (`policy.immutable_paths` + implicit `faktri.yml`, `.faktri/**`):** Before running `role: verify`, the daemon diffs the build worktree against the trusted baseline. Any modification, deletion, or symlink swap affecting `faktri.yml`, `.faktri/**`, or `policy.immutable_paths` **immediately hard-fails the Run** with reason `immutable_path_modified`. This failure **NEVER** enters an automatic repair loop (F2).
-3. **Tier 2 — Human-Approval-Gated Protected Paths (`policy.protected_paths`, e.g., `package.json`, `Cargo.toml`, `go.mod`):** When a `build` stage modifies a file matching `policy.protected_paths`, the daemon does **NOT** fail the run. Instead, **before running `role: verify`** (so untrusted `postinstall` or build scripts never execute unreviewed), it pauses the Run in `awaiting_protected_file_approval` and creates a bound human approval (`subject_kind: "protected_path_change"`, S16, human-only CLI/UI/chat per N2). On approval, sandboxed `verify` runs against the approved tree (with Tier 1 files still overlaid from `trusted_branch`); on rejection, the Run stops as `protected_path_rejected`.
+3. **Tier 2 — Human-Approval-Gated Protected Paths (`policy.protected_paths`, e.g., `package.json`, `Cargo.toml`, `go.mod`):** When a `build` stage modifies a file matching `policy.protected_paths`, the daemon pauses **before running `role: verify`** (so untrusted `postinstall` or build scripts never execute unreviewed). Under `bay.review.mode: combined` *(default, R1)*, it opens a **single combined `run_review`** approval bundling `protected_paths` diffs plus downstream `land`/`release`/`deploy` secret authorization (invalidated if a later repair round mutates `tree_sha256`, S16). Under `mode: per-gate`, it opens a standalone `protected_path_change` approval. On approval, sandboxed `verify` runs against the approved tree (Tier 1 files remain overlaid from `trusted_branch`); on rejection, the Run stops as `protected_path_rejected`.
 4. **No `allow_failure` on `verify`:** Enforced directly in [schemas/faktri.v1.schema.json](../../schemas/faktri.v1.schema.json) (`if role == "verify" then allow_failure == false`) and by `faktri validate`.
-5. **Mandatory Verification & Merge Gate (N4):** Every `role: land`, `role: release`, and `role: deploy` stage MUST transitively `needs:` at least one `role: verify` stage bound to the exact commit SHA. When `bay.landing.wait_for_merge` is `true` *(default)*, `role: release` and non-preview `role: deploy` stages execute **only** from the **merged commit** on `default_branch`/`trusted_branch`.
+5. **Mandatory Verification & Verified Human Merge Gate (N4, R1, R10):** Every `role: land`, `role: release`, and `role: deploy` stage MUST transitively `needs:` at least one `role: verify` stage bound to the exact commit SHA. When `bay.landing.wait_for_merge` is `true` *(default)*, `role: release` and non-preview `role: deploy` stages execute **only** from the **merged commit** on `default_branch`/`trusted_branch`. When `bay.review.pr_merge_satisfies_review: true` *(default, R1)*, the daemon verifies via the Git provider API that `>= required_approvers` approved reviews on `verified_pr_head` came from an immutable Git user ID mapped in `principal_external_ids` (**never the landing bot or unreviewed `pr-auto-merge`**, R10). Unverified merges fall back to `WaitingApproval`.
 6. **Trusted Verification Execution:** `role: verify` stages run inside `bay.workspace.sandbox` (N1) with Tier 1 commands and scripts overlaid from the trusted baseline snapshot so agent edits cannot shadow or tamper with checker binaries.
 
 ---
@@ -141,14 +162,17 @@ A Bay's `faktri.yml` lives inside a project repo and can be modified by PRs or c
 
 ### 5.1 Admin-Only Factory Ceilings (`~/.faktri/config.toml`)
 
-Only an `admin` principal can edit `[security.ceilings]` (file mode `0600` or Windows user-SID ACL, checksum-tracked in SQLite):
+Only an `admin` principal can edit `[security]` / `[security.ceilings]` (file mode `0600` or Windows user-SID ACL, checksum-tracked in SQLite):
 
 ```toml
+[security]
+profile = "solo"                      # R1: "solo" (default local) or "team" (two-person rule)
+
 [security.ceilings]
 max_manager_autonomy = "supervised"   # assist < supervised < autonomous
-max_dep_mode = "approve"              # notify < approve < auto
+max_dep_mode = "auto"                 # solo default: "auto"; team default: "approve" (R1)
 require_gate_before_release = true
-allow_self_approval = false           # N7 (true only for solo-dev opt-in)
+allow_self_approval = true            # solo default: true; team default: false (N7, R1)
 allow_remote_trigger_ceiling = false
 allow_remote_config_ceiling = false
 allow_unsandboxed_agents = false
@@ -156,7 +180,7 @@ allow_agent_secrets = false           # S10
 allowed_harness_types = ["shell", "docker", "git-land", "claude-code", "codex"] # S14
 allow_unpinned_images = false         # S14
 allowed_model_providers = ["anthropic", "openai"] # S11
-allowed_egress_hosts = ["api.anthropic.com", "api.openai.com", "registry.npmjs.org", "proxy.golang.org", "sum.golang.org", "crates.io", "static.crates.io", "pypi.org", "files.pythonhosted.org"] # N16
+allowed_egress_hosts = ["api.anthropic.com", "api.openai.com", "api.vercel.com", "registry.npmjs.org", "proxy.golang.org", "sum.golang.org", "crates.io", "static.crates.io", "pypi.org", "files.pythonhosted.org"] # N16, R2
 max_daily_usd = 100.0                 # F13 daily spend cap ceiling
 max_manager_daily_usd = 20.0          # S19 manager spend cap ceiling
 max_assembly_lines_per_bay = 4        # F21 max parallel git-worktree assembly lines per bay
@@ -166,11 +190,11 @@ Effective runtime permissions are always `min(bay_manifest_value, factory_ceilin
 
 ### 5.2 Safe Defaults, Registration Gate (N8) & Approved Privilege Baseline
 
-A new Bay starts from **Factory Safe Defaults**: `manager.autonomy: supervised`, `deps[].mode: notify | approve`, `bay.assembly_lines.max_lines: 1`, `bay.assembly_lines.default_mode: queue`, `sandbox: container / allowlist` (default stack hosts only), `landing: pr-only`, `wait_for_merge: true`, `ignore_faktri_commits: true`, `allow_remote_*: false`, `allow_fork_prs: false`, `allow_agent_secrets: false`, `redact_secrets: true`, zero external `custom` plugins, and zero unpinned images.
+A new Bay starts from **Factory Safe Defaults**: `manager.autonomy: supervised`, `deps[].mode: notify | approve`, `bay.assembly_lines.max_lines: 1`, `bay.assembly_lines.default_mode: queue`, `bay.review: { mode: combined, pr_merge_satisfies_review: true }`, `sandbox: container / network: none` (role-scoped default stack hosts only), `landing: pr-only`, `wait_for_merge: true`, `ignore_faktri_commits: true`, `allow_remote_*: false`, `allow_fork_prs: false`, `allow_agent_secrets: false`, `redact_secrets: true`, zero external `custom` plugins, and zero unpinned images.
 
 - **Admin gate at registration (N8):** An `operator` registering a new Bay (`faktri register` / `bay create`) whose manifest exceeds Safe Defaults — **even if below `[security.ceilings]`** — enters `pending_admin_approval` until an `admin` approves (`faktri policy approve <bay-id>`). Removing and re-registering a Bay retains tombstoned baseline history in `audit_events` and re-evaluates from Safe Defaults so re-registration can never bypass admin approval.
 
-For every registered Bay, the Factory stores an immutable **approved privilege snapshot** in SQLite (`bay_privilege_baselines`). Whenever a `faktri.yml` sync, PR, registration (N8), or **evolution proposal (`requires_admin: true`, F20)** introduces any **privilege escalation**, the change requires an authenticated `admin` (`faktri policy approve <bay-id>` or `faktri evolve approve <id>`):
+For every registered Bay, the Factory stores an immutable **approved privilege snapshot** in SQLite (`bay_privilege_baselines`). Whenever a `faktri.yml` sync, PR, registration (N8), or **evolution proposal (`requires_admin: true`, F20, R3)** introduces any **privilege escalation**, the change requires an authenticated `admin` (`faktri policy approve <bay-id>` or `faktri evolve approve <id>`):
 
 - Increasing `manager.autonomy` (e.g., `supervised` → `autonomous`)
 - Relaxing any `deps[].mode` or `deps[].events.*.mode` (e.g., `notify` → `approve` or `approve` → `auto`)
@@ -178,9 +202,10 @@ For every registered Bay, the Factory stores an immutable **approved privilege s
 - Lowering `environments[].require_approval` or `required_approvers` (F12)
 - Raising `budget.max_daily_usd` / `max_daily_tokens` or `manager.budget`, or weakening `budget.on_exceed` (F13, S19)
 - Setting `policy.redact_secrets: false` (N9)
-- Adding any entry to `bay.workspace.sandbox.allowed_hosts` (N9, N16)
+- Adding any entry to `bay.workspace.sandbox.allowed_hosts` or `network_by_role.*.allowed_hosts` (N9, N16, R2)
 - Adding any new secret name to `stage.secrets` or `environments[].secrets` (N9)
-- Changing any `harnesses.<name>.image` (even digest bumps) or adding/modifying `plugin` / `plugin_sha256` (N9, S14)
+- Changing `bay.workspace.sandbox.image`, `stage.sandbox_image`, any `harnesses.<name>.image` (even digest bumps), or adding/modifying `plugin` / `plugin_sha256` (N9, S14, R2)
+- Switching `[security].profile` (e.g., `team` → `solo`, R1)
 - Adding or enabling any `triggers[]` entry, or widening `branch`, `paths`, or `events` (N9)
 - Removing entries from `policy.immutable_paths` or `policy.protected_paths` (N5)
 - Disabling `bay.landing.wait_for_merge` or `triggers[].ignore_faktri_commits` (N4)
@@ -217,7 +242,7 @@ Cross-factory envelopes MUST prove *who* sent them, *who* they are for, that the
 - **Authenticated sender binding:** On every federated delivery, `envelope.source.factory_id` MUST match the authenticated peer identity of the TLS/token session, AND `envelope.signature.key_id` MUST match an active/retiring pinned public key owned by that exact peer. Mismatches fail with `403 Forbidden` and write an audit event (S17).
 - **Explicit target binding:** Cross-factory envelopes MUST set `target: { factory_id, bay_id? }` covered by the detached Ed25519 signature. A receiver MUST reject any envelope whose `target.factory_id` does not equal its own `factory_id` (or whose `target.bay_id`, if set, does not match the destination bay) — preventing misrouted or reflected replay across peers.
 - **Envelope expiry:** Cross-factory envelopes MUST carry `expires_at` (RFC 3339 UTC, default `emitted_at + 24h`, configurable per bay). Consumers reject expired envelopes as `expired_rejected`.
-- **Monotonic ordering (`source.sequence`):** Producers assign a strictly increasing integer `source.sequence` per `(source_factory_id, source_bay_id)`. Consumers persist `last_accepted_sequence` per `(target_bay_id, dep_alias)` in `latest_handoffs`. If an older release/deploy arrives after a newer one (e.g., following an offline outage), it is recorded as `stale_ignored` and MUST NOT overwrite `latest_handoffs` or trigger an automatic downgrade run. `withdraw` envelopes remain keyed explicitly to `supersedes_handoff_id` and are allowed to act on their target release even if newer releases exist.
+- **Monotonic ordering (`(source.epoch, source.sequence)`, R16):** Producers assign a restore `epoch` (default `1`, bumped automatically on `faktri backup restore`) and strictly increasing integer `source.sequence` per `(source_factory_id, source_bay_id, epoch)`. Consumers persist `(last_accepted_epoch, last_accepted_sequence)` per `(target_bay_id, dep_alias)` in `latest_handoffs` and compare lexicographically so older releases become `stale_ignored` while post-restore handoffs advance cleanly. `withdraw` envelopes remain keyed explicitly to `supersedes_handoff_id` and are allowed to act on their target release even if newer releases exist.
 
 ---
 
@@ -237,7 +262,7 @@ When both peer scope `configure` and Bay `policy.allow_remote_config: true` are 
 
 | Category | Allowed via Remote Config Overlay | Strictly Forbidden (Always Denied) |
 | --- | --- | --- |
-| **Triggers** | `triggers[].enabled` (`true`/`false`) | `triggers[].allow_fork_prs`, adding/removing triggers |
+| **Triggers** | `triggers[].enabled = false` *(disable-only kill-switch, R12)* | `triggers[].enabled = true` (admin only, S5/R12), `triggers[].allow_fork_prs`, adding/removing triggers |
 | **Dependencies** | `deps[].debounce` (bounded `0s`–`1h`) | `deps[].mode`, `deps[].bay`, `deps[].when`, `deps[].input_schema`, `deps[].approve_supersede` |
 | **Harnesses** | `harnesses.<name>.model` (within `policy.allowed_model_providers` & ceiling), tightening `timeout` (reducing only) | `type`, `command`, `argv`, `prompt`, `plugin`, `plugin_sha256`, `image`, `args`, `env`, `secrets` |
 | **Notifications** | Adding non-security notification channels | Removing `on_failure`/`on_approval_needed`/`reminders` or lowering escalation settings |
@@ -279,8 +304,8 @@ Prevent sensitive source code, tokens, or payloads from leaving the machine to u
 
 Logs, chat history, handoffs, artifacts, and retained worktrees accumulate sensitive project data on disk.
 
-- **Configurable retention:** Factory defaults live in `[storage.retention]` (`config.toml`); bays may tighten limits via `policy.retention` (`run_logs_days`, `chat_history_days`, `failed_worktree_hours`, `artifacts_days`). Default caps: `run_logs_days = 30`, `chat_history_days = 90`, `artifacts_days = 30`, `failed_worktree_hours = 48`, `ledger_days = 365`, `audit_days = 365` (audit records cannot be shortened below `[storage.retention].min_audit_days` by non-admins).
-- **Secure deletion:** Scheduled pruning and manual `faktri data purge [--bay <id>] [--before <date>] [--scope logs|chat|artifacts|worktrees]` delete expired rows/files, run SQLite `PRAGMA secure_delete = ON` + periodic `VACUUM`, and remove orphaned worktree directories. Every purge is logged in `audit_events` (S17).
+- **Configurable retention:** Factory defaults live in `[storage.retention]` (`config.toml`); bays may tighten limits via `policy.retention` (`run_logs_days`, `chat_history_days`, `failed_worktree_hours`, `artifacts_days`, `memory_days`). Default caps: `run_logs_days = 30`, `chat_history_days = 90`, `artifacts_days = 30`, `memory_days = 90`, `max_pin_days = 365` (R7), `failed_worktree_hours = 48`, `ledger_days = 365`, `audit_days = 365` (audit records cannot be shortened below `[storage.retention].min_audit_days` by non-admins).
+- **Secure deletion:** Scheduled pruning and manual `faktri data purge [--bay <id>] [--before <date>] [--scope logs|chat|artifacts|worktrees|memory]` delete expired rows/files, run SQLite `PRAGMA secure_delete = ON` + periodic `VACUUM`, and remove orphaned worktree directories. Every purge is logged in `audit_events` (S17).
 - **Cross-platform file protection:** `~/.faktri` uses mode `0700` (files `0600`) on Linux/macOS and a user-SID-only DACL (inheriting disabled, `SYSTEM` + owning user only) on Windows (F17). Verified by `faktri doctor`.
 - **Mandatory encrypted backups & audited admin restore (N20):** `faktri backup create` is **`admin`-only** and **always encrypts** the SQLite backup archive (age / AES-256-GCM; plaintext archives are forbidden, and private keys stay in the OS keystore — never exported). `faktri backup restore <archive>` is **`admin`-only**, displays a privilege diff of reverted roles, `bay_privilege_baselines`, and `trusted_manifests` (requiring `--confirm-state-rollback` if privileges would revert), verifies checksums and audit chain integrity, and appends a signed `backup_restored` event into the restored hash-chained `audit_events` log (S17).
 
@@ -327,7 +352,8 @@ Manifest paths like `../../etc/passwd` or remote `$ref: https://evil.example/sch
 - **Immutable approval binding:** Every `approvals` record computes and stores `bound_digest` (SHA-256) and `expires_at` (default `24h`, configurable per gate):
   - For `mode: approve` handoff deliveries: `bound_digest = SHA-256(handoff_id || payload_sha256 || source.git_commit || manifest_sha256)`.
   - For `role: gate` / environment promotions: `bound_digest = SHA-256(run_id || stage_id || git_commit || verified_tree_sha256 || manifest_sha256)`.
-  - For `protected_path_change` diff approvals (N5): `bound_digest = SHA-256(run_id || tree_sha256 || protected_files_unified_diff_sha256 || manifest_sha256)`.
+  - For `protected_path_change` diff approvals (`mode: per-gate`, N5): `bound_digest = SHA-256(run_id || tree_sha256 || protected_files_unified_diff_sha256 || manifest_sha256)`.
+  - For combined **`run_review`** (`bay.review.mode: combined`, R1): `bound_digest = SHA-256(run_id || tree_sha256 || protected_files_unified_diff_sha256 || manifest_sha256 || authorized_roles)` (covers protected paths + `land`/`release`/`deploy` secret authorization in one review; invalidated and re-prompted if a subsequent repair round mutates `tree_sha256`).
 - **Debounce never mutates open approvals:** `deps[].debounce` applies **only** to `mode: auto` and `mode: notify`. Once an approval item is opened for `mode: approve`, its payload and `bound_digest` are **frozen**.
 - **Supersede vs. queue (`deps[].approve_supersede`):** When a newer handoff arrives while an approval is pending:
   - `supersede` *(default)*: marks the old approval `superseded` (invalidating its `approval_id`) and opens a **new** approval ID for the newer handoff, sending an updated notification. Clicking the stale Approve link/button returns **`409 Conflict`**.
@@ -341,7 +367,7 @@ Manifest paths like `../../etc/passwd` or remote `$ref: https://evil.example/sch
 Recording only handoffs and manager messages leaves gaps across logins, config edits, pairings, and replays.
 
 - **Comprehensive append-only `audit_events` table:** Every security-relevant event writes a row attributed to the authenticated principal (or peer/system actor):
-  - Auth & RBAC (`login`, `logout`, `login_failed`, `user_add`, `role_change`, `user_rm`, `external_id_link`)
+  - Auth & RBAC (`login`, `logout`, `login_failed`, `user_add`, `role_change`, `user_rm`, `external_id_link`, `admin_break_glass_recovery`)
   - Approvals (`approval_created`, `approval_granted`, `approval_rejected`, `approval_superseded`, `approval_expired`)
   - Config, policy & trust (`bay_register`, `manifest_trusted`, `config_override_set`, `remote_config_applied`, `policy_escalation_approved`, `ceiling_changed`)
   - Federation & keys (`key_created`, `key_rotated`, `key_revoked`, `peer_paired`, `peer_scope_changed`, `peer_revoked`, `sender_rejected`, `stale_ignored`)
@@ -350,7 +376,8 @@ Recording only handoffs and manager messages leaves gaps across logins, config e
   - Each row stores `seq`, `prev_hash`, `event_hash = SHA-256(prev_hash || seq || ts || actor_id || action || target_ref || canonical_detail_json)`.
   - SQLite triggers reject `UPDATE` and `DELETE` on `audit_events` (except retention-verified archival by `admin` after checkpointing).
   - Periodically (e.g., hourly and before backup), the daemon signs the latest `event_hash` into `audit_checkpoints` using the Factory's Ed25519 key (S6).
-- **Verification:** `faktri audit list [--actor <id>] [--action <type>] [--since <dur>]`, **`faktri audit verify`**, and `faktri doctor` recompute the entire hash chain and verify checkpoint signatures, immediately flagging any tampering, missing sequence numbers, or modified rows.
+- **Optional external checkpoint anchoring (R15):** Configure `[audit.checkpoint_export]` (`target: "s3-object-lock" | "webhook" | "git-repo" | "syslog"`, `endpoint`, `interval`) to export signed checkpoints off-host so compromising the local daemon account cannot rewrite and re-sign history undetected.
+- **Verification:** `faktri audit list [--actor <id>] [--action <type>] [--since <dur>]`, **`faktri audit verify [--anchor <url|file>]`**, and `faktri doctor` recompute the entire hash chain and verify checkpoint signatures (plus external anchor match when supplied), immediately flagging any tampering, missing sequence numbers, or modified rows.
 
 ---
 

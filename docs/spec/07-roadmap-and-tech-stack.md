@@ -8,7 +8,7 @@ Build **FaktriOS** as:
 - **Database:** Embedded **SQLite** (WAL mode, pure-Go driver such as `modernc.org/sqlite` or `mattn/go-sqlite3`)
 - **JSON Schema Validation:** Draft 2020-12 Go validator (`santhosh-tekuri/jsonschema/v6`) with RFC 8785 JSON canonicalization
 - **Crypto & Federation:** Go standard library `crypto/ed25519`, `crypto/tls` (TLS 1.3 + mTLS), `net/http`, WebSocket
-- **Phase 2 Local Web UI:** **TypeScript + React (Vite)** built into static assets and embedded directly into the Go binary via `go:embed`
+- **Phase 4 (M4) Local Web UI:** **TypeScript + React (Vite)** built into static assets and embedded directly into the Go binary via `go:embed`
 
 ### Why Go + Embedded React/TS?
 
@@ -47,7 +47,7 @@ FaktriOS/
 │   ├── store/                   # SQLite migrations, backup/restore, retention purge, doctor checks (F15, S12)
 │   ├── federation/              # Pairing, version handshake (F16), key lifecycle (S6), HTTPS REST/WS, outbox/inbox worker
 │   └── api/                     # Local Unix-socket / Windows Named Pipe & loopback/TLS HTTP/WS server (S18)
-├── web/                         # Phase 2 React + TypeScript + Vite SPA (embedded via go:embed)
+├── web/                         # Phase 4 (M4) React + TypeScript + Vite SPA (embedded via go:embed)
 ├── schemas/                     # Authoritative Draft 2020-12 JSON Schemas
 ├── examples/                    # Reference multi-bay manifests, handoff/receipt, template & proposal samples
 └── docs/spec/                   # This specification suite
@@ -72,39 +72,93 @@ See [09 — Security & Governance](09-security-and-governance.md) for the author
 
 ---
 
-## 4. Phased Implementation Roadmap
+## 4. Scope Tier Matrix (`v1-core` vs. `later`, R5)
+
+Before adding more controls or features, every existing security control (`S1–S20`) and feature (`F1–F21`) is classified into **`v1-core`** (required for the lean single-bay runner M1 and local multi-bay M2) or **`later`** (deferred to M3/M4 so M1 ships cleanly and rapidly).
+
+### 4.1 Security Controls (`S1–S20`)
+
+| ID | Control | Tier | Milestone / Scope Note |
+| --- | --- | :---: | --- |
+| `S1` | Auth, RBAC & `solo`/`team` profiles (R1) | `v1-core` | M1 (local auth, `solo` default allows self-approval, `team` two-person rule) |
+| `S2` | Outside data is never code (no `${inputs.*}`) | `v1-core` | M1 (static prompts/commands + `.faktri/run-context/inputs.json`) |
+| `S3` | Universal stage sandbox + role egress (R2) | `v1-core` | M1 (pinned `sandbox.image` + `network_by_role`) |
+| `S4` | Trusted verify & two-tier protected files | `v1-core` | M1 (`immutable_paths` vs. `protected_paths`, `allow_failure: false`) |
+| `S5` | Ceilings, Safe Defaults & admin escalation | `v1-core` | M1 (local `[security.ceilings]` + `faktri policy approve`) |
+| `S10` | No secrets for agents by default | `v1-core` | M1 (deterministic stages only; secrets wait for human review) |
+| `S11` | Provider allowlist & universal redaction | `v1-core` | M1 (provider allowlist + redaction before logs/handoffs/prompts) |
+| `S13` | Trusted manifest & fork PR isolation | `v1-core` | M1 (`trusted_branch` + `faktri trust` + zero-secret forks) |
+| `S14` | Pinned plugins & digest-pinned images | `v1-core` | M1 (`@sha256:` `sandbox.image` & `docker` images, `plugin_sha256`) |
+| `S15` | Path containment & offline schemas | `v1-core` | M1 (no `..`/symlink escape, no HTTP `$ref`) |
+| `S16` | Bound approvals & combined `run_review` (R1) | `v1-core` | M1 (frozen `bound_digest` + `expires_at` + single combined review) |
+| `S17` | Tamper-evident hash-chained audit log | `v1-core` | M1 (append-only `audit_events` + `faktri audit verify`) |
+| `S6` | Federation key lifecycle & rotation | `later` | M3 (local OS-keystore login/landing creds remain in M1 via `S1`/`N21`) |
+| `S7` | Sender, target, expiry & sequence ordering | `later` | M3 (federation protocol) |
+| `S8` | Remote text has no authority | `later` | M3 (federation chat isolation) |
+| `S9` | Remote config allowlist | `later` | M3 (federation config overlays) |
+| `S12` | Automated retention purge & encrypted backups | `later` | M3 (basic `0700`/`0600` ACLs ship in M1) |
+| `S18` | Safe UI content & TLS beyond loopback | `later` | M4 (embedded Web UI) |
+| `S19` | Full rate limits, cascade cap & manager budgets | `later` | M3 (basic stage budget & `max_queue_depth` ship in M1) |
+| `S20` | Full multi-factory threat table | `later` | M3 (complete federation/UI review) |
+
+**Summary:** `12` `v1-core` · `8` `later`
+
+### 4.2 Features (`F1–F21`)
+
+| ID | Feature | Tier | Milestone / Scope Note |
+| --- | --- | :---: | --- |
+| `F1` | Landing (`git-land`, PR, `wait_for_merge`) | `v1-core` | M1 |
+| `F2` | Bounded `verify → build` repair loop | `v1-core` | M1 |
+| `F10` | Stage outputs & artifacts (`produces`/`consumes`) | `v1-core` | M1 |
+| `F21` | Bay task queue & parallel Assembly Lines | `v1-core` | M1 (`queue` default, `--parallel` `git-worktree` lines) |
+| `F3` | Multi-upstream sync (`deps_sync: any/all`) | `v1-core` | M2 |
+| `F4` | Conditions (`when` on deps & stages) | `v1-core` | M2 |
+| `F5` | Pause scopes (`factory` / `bay` / `link`) | `v1-core` | M2 |
+| `F6` | Result receipts (`"2 of 3 green"`) | `v1-core` | M2 |
+| `F8` | Cascade preview (`faktri plan`) | `v1-core` | M2 |
+| `F9` | Simulated handoff (`simulate-handoff`) | `v1-core` | M2 |
+| `F13` | Cost & delivery metrics & daily budgets | `v1-core` | M2 |
+| `F7` | Withdraw a release (`withdraw` + rollback) | `later` | M3 |
+| `F11` | Monorepo auto-discovery & path filters | `later` | M3 |
+| `F12` | Environments & promotion (`staging` → `prod`) | `later` | M3 |
+| `F14` | Approval reminders, escalations & daily digest | `later` | M3 |
+| `F15` | `faktri doctor` & encrypted backup/restore | `later` | M3 |
+| `F16` | Federation version handshake | `later` | M3 |
+| `F17` | Windows parity (Named Pipe, DPAPI, AppContainer) | `later` | M3 |
+| `F18` | MCP server (`faktri mcp serve`, `operator` cap) | `later` | M3 |
+| `F19` | Guided onboarding & composable template catalog | `later` | M4 |
+| `F20` | Memory & daemon-graded self-evolution (R3, R4) | `later` | M4 |
+
+**Summary:** `11` `v1-core` · `10` `later`
+
+---
+
+## 5. Phased Implementation Roadmap
 
 ### M0 — Spec & Schema Freeze *(Current)*
-- Modular `docs/spec/` suite (`01`–`12`) covering Manager Agents, Chat UI, Security **S1–S20** & **N1–N21**, and Features **F1–F21**, plus `USERGUIDE.md`.
+- Modular `docs/spec/` suite (`01`–`12`) covering Manager Agents, Chat UI, Security **S1–S20** & **N1–N21**, Review Fixes **R1–R16** & Consistency Fixes **C1–C5**, and Features **F1–F21**, plus `USERGUIDE.md`.
 - `schemas/faktri.v1.schema.json`, `schemas/handoff-envelope.v1.schema.json`, `schemas/handoff-receipt.v1.schema.json`, `schemas/template.v1.schema.json`, and `schemas/evolution-proposal.v1.schema.json` finalized.
 - Concrete examples (`payments-api` → `web-app`, `handoff-sample.json`, `receipt-sample.json`, `examples/templates/rust-tauri-desktop.template.json`, `evolution-proposal-sample.json`).
-- **Exit criterion:** Schema and terminology agreed with zero open structural contradictions.
+- **Exit criterion:** Schema, tier matrix, and terminology agreed with zero open structural contradictions.
 
-### M1 — Authenticated CLI, Sandboxed Runner, Repair Loop, Artifacts & Landing
-- `faktri admin init`, `login`, `logout`, `whoami`, `users grant|revoke`, `keys`, `trust`, `audit`, `data purge`, `init`, `bay create`, `template add|update|diff|upgrade`, `register [--scan]`, `validate`, `graph`, `run`, `queue`, `promote`, `pause [--cancel-running]`, `resume`, `doctor`, `backup create|restore`, `status`, `logs`.
-- Scoped human RBAC + no self-approval (N7), fixed-scope service identities (N6), Safe Defaults registration gate (N8), mandatory auth on Unix socket & Windows Named Pipe (F17), OS keystore (S6), mandatory encrypted admin-only backups (S12, N20), append-only hash-chained `audit_events` (S17), and `doctor` (F15).
-- 8 curated v1 combos + `compatible_with` rules + `admin`-pinned Git template packs + 3-way upgrades (F19, N15, N16, N18, N19).
-- **Bay Task Queue & Parallel Assembly Lines (`git-worktree`):** default serial FIFO queueing (`execution_mode: queue`), opt-in parallel Assembly Lines (`--parallel`) up to `bay.assembly_lines.max_lines`, `faktri queue`, per-repo Git mutex, per-env deploy mutex, and `awaiting_merge` slot release (F21).
-- `git-worktree` (monorepo `repo.root` + path filters, F11) + universal stage sandboxing blocking `7421`/`7422` (S3, N1, N2), trusted `verify` & `trusted_branch` / fork-PR isolation (S4, S13), two-tier `immutable_paths` vs. approval-gated `protected_paths` (N5), pinned plugins/images (S14), path containment & offline schemas (S15), `needs_policy` skipped stages (N13), `produces`/`consumes` artifacts (F10), `environments` promotion (F12), `git-land` with OS-keystore bot token (`credential_ref`, N21) + `wait_for_merge` + `ignore_faktri_commits` (F1, N4), bounded `repair` loops (F2), and human-only `human-gate` with bound approvals (S16, N2).
-- Per-bay **Bay Manager** runtime (`svc_manager:*`, N6) with daemon repo detection (`/api/v1/repo/detect`, N17), taint-gated mutation lock (N10), provider allowlist, universal redaction, budgets, & bay configuration interview (`faktri chat <bay-id>`, F19, S11, S19).
-- **Exit criterion:** One monorepo Bay created via template or guided interview executes end-to-end `build → verify (with repair) → land → gate → release → promote` locally with authenticated RBAC, `audit verify`, and `doctor` green.
+### M1 — Lean `v1-core` Single-Bay Runner (Linux/macOS)
+- **Auth & profiles (`S1`, `R1`):** `faktri admin init --profile solo|team`, `login`, `logout`, `whoami`, `users grant|revoke`, Unix socket (`0600` + Bearer auth), and OS-keystore credentials for local login & `git-land` (`N21`).
+- **Core security (`S2–S5`, `S10`, `S11`, `S13–S17`):** No `${inputs.*}` interpolation, pinned container `sandbox.image` + `network_by_role` (`R2`), trusted `verify` + two-tier `immutable_paths`/`protected_paths` (`N5`), ceilings & `faktri policy approve`, `trusted_branch`/`faktri trust`, path containment & offline schemas, bound **combined `run_review`** (`R1`), and hash-chained `audit_events`.
+- **Single-bay engine (`F1`, `F2`, `F10`, `F21`):** `git-worktree` Bay Task Queue (`queue` default) & parallel Assembly Lines (`faktri queue`, per-repo Git mutex), bounded `repair` loop, `produces`/`consumes` artifacts, and `builtin/git-land` with `wait_for_merge` + `ignore_faktri_commits` (`N4`).
+- **Exit criterion:** One single-bay repo on Linux/macOS runs `build → verify (with repair) → land → release` end-to-end under `--profile solo` with **one combined review**, pinned container toolchain, `audit verify` green, and no deferred `later` features required.
 
-### M2 — Typed Handoffs, Receipts, Withdraw, Metrics, Memory & Factory Manager
-- `outputs` validation, JCS SHA-256 hashing, universal secret leak scanner (S11), immutable `handoffs` (with `target`, `expires_at`, `source.sequence`, `cascade_depth`, `withdrawn`, S7, S19, N3) + `handoff_receipts` (F6), `withdraw` (origin check + evicting `latest_handoffs`, F7, N3, N11), `plan` cascade preview (F8), `simulate-handoff` (zero-secret stop before `land`/`release`/`deploy`/`rollback`, F9, N12), approved-only `latest_handoffs` hydration (N3), `replay`.
-- Local cross-bay wiring (`deps[]` with per-event `events.{release,deploy,withdraw}`, `when`, `deps_sync` `any`/`all`, `notify`/`approve`/`auto`, `debounce`/`approve_supersede`, `concurrency`, `map`, S2 safe `.faktri/run-context/inputs.json`, S16 bound approvals, N11).
-- Per-run & per-day `budget` caps + Manager budgets + `faktri metrics` (F13, S19), approval `reminders` / escalations & daily digest (F14).
-- Scoped 3-tier **Memory** (`memory_episodes`, `memory_facts`, `memory_playbooks`) & threshold-gated **Self-Evolution** (`faktri memory`, `faktri evolve`, `evolution_proposed`, trial windows & rollback, F20).
-- **Factory Manager** runtime with guided bay creation & wiring interview (`create_bay`, F19), `faktri.msg/v1` bus, S5 `[security.ceilings]` + `faktri policy approve`, full `faktri chat`, and `operator`-capped `faktri mcp serve` (F18, N2).
-- **Exit criterion:** Factory Manager interviews a user to create and wire a new Bay from a template; `faktri plan` predicts downstream cascade; `faktri release payments-api` emits a validated envelope, receives `"succeeded"` receipts, supports `withdraw`, enforces daily/manager budgets, and emits threshold-gated evolution proposals.
+### M2 — `v1-core` Local Multi-Bay & Managers
+- Local cross-bay handoffs (`outputs`, JCS SHA-256, secret scan, `handoffs`, `replay`), `deps_sync` (`any`/`all`, **F3**), `when` conditions (**F4**), `pause`/`resume` (**F5**), result receipts (**F6**), `faktri plan` (**F8**), `simulate-handoff` (**F9**), and per-run/daily budgets + `faktri metrics` (**F13**).
+- Local **Bay Manager** & **Factory Manager** runtimes (`svc_manager:*`, taint lock `N10`, `faktri.msg/v1`, `faktri chat`).
+- **Exit criterion:** `payments-api` releases a validated envelope to `web-app`, `faktri plan` predicts the cascade, `web-app` runs with `network_by_role` (`api.vercel.com` on `deploy` only), and receipts report `"1 of 1 dependents green"`.
 
-### M3 — Channels & Remote Factory Federation
-- Daemon scheduler (`cron`), `git`/generic `webhook` triggers (path-filtered, rate-limited, fork-isolated, F11, S13, S19), and `slack`/`discord`/`telegram` adapters with verified user-ID mapping (S1), universal redaction (S11), and approval reminders (F14).
-- `faktri remote init / add / approve / list / config / rotate-token / revoke / rm`.
-- `Factory Manager ↔ External Factory Manager` HTTPS REST + WebSocket stream with **Version Handshake** (`hello`/`hello_ack`, `426`, F16), OS-keystore key lifecycle & revocation (S6), sender/target/expiry/monotonic order checks (S7), `remote_untrusted` chat scope isolation (S8), strict remote config allowlist (S9), `receipt`/`withdraw` propagation, `federated_chat_relay`, heartbeats with `paused_scopes`, store-and-forward outbox/inbox, and DLQ.
-- **Exit criterion:** Factory B releases/withdraws while Factory A is offline or paused; on reconnect/resume, Factory A negotiates protocol version, verifies sender/target/expiry/order, deduplicates, runs dependents, and returns signed receipts.
+### M3 — `later`: Ops, Platform, Federation & MCP
+- `F7` (`withdraw` + rollback), `F11` (monorepo path filters), `F12` (environments promotion), `F14` (reminders & digest), `F15` (`faktri doctor` & encrypted backup/restore, `S12`), `F16` (version handshake), `F17` (Windows parity), `F18` (`operator`-capped MCP server).
+- Full federation security (`S6`–`S9`, `S19`, `S20`), `git`/generic webhooks, `slack`/`discord`/`telegram` adapters, and `faktri remote` HTTPS/WS store-and-forward engine.
+- **Exit criterion:** Two remote factories pair across Linux/macOS/Windows, exchange signed releases/withdrawals/receipts across outages, enforce full rate/cascade/manager limits, and pass `doctor` + encrypted backup restore drills.
 
-### M4 — Authenticated Local Web UI & Multi-Manager Chat (`faktri ui`)
-- Embedded React/TypeScript SPA served over `127.0.0.1:7421` with mandatory login, `HttpOnly`/`SameSite=Strict` cookies, CSRF protection, sanitized Markdown, strict CSP, daemon-only Action Cards, `Host`/`Origin` anti-DNS-rebinding, and TLS 1.3 required beyond loopback (S1, S18).
-- **Manager Chat Workspace** + **Guided Bay Setup & Template Picker** (F19) + **Memory & Evolution Center** (F20) + **Inter-Manager Transcript Inspector** + Daily Digest cards.
-- Topology DAG with **Pause/Resume** (F5) & **Cascade Preview** (F8), Bay Flow Inspector (`repair`, `artifacts`, **Environment Promotion**, F12), Handoff Ledger with **Receipt Rollup Badges** (F6), **Cost & Delivery Dashboard** (F13), Approval & **Admin Escalation Inbox** (S5, S16), Remote Factories Manager (showing protocol version & key expiry, F16, S6), and Live Run Log Streamer.
-- **Exit criterion:** Full local, federated, and MCP-assisted workflow usable securely from the browser across Linux, macOS, and Windows with zero separate server install.
+### M4 — `later`: Embedded Web UI, Templates & Daemon-Graded Evolution
+- Authenticated local Web UI (`faktri ui`, `S18`) with Manager Chat Workspace, Assembly Lines view, Topology DAG, Receipt Rollups, Approval Inbox, and Live Log Streamer.
+- Guided onboarding & 8 curated composable templates (`F19`, `N15–N19`).
+- Scoped 3-tier **Memory** & **daemon-graded Self-Evolution** (`F20`, `R3` daemon computes confidence/baseline/`requires_admin`/verdict, `R4` local trial overlay → `git-land` adoption PR + `faktri trust`).
+- **Exit criterion:** Full local, federated, template-driven, and evolution-assisted workflow usable securely from the browser with zero AI self-grading or S13 bypasses.

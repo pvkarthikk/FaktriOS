@@ -122,6 +122,10 @@
           "type": "object",
           "description": "Default bay.assembly_lines configuration (max_lines, default_mode, max_queue_depth) for bays created from this template (F21)."
         },
+        "review": {
+          "type": "object",
+          "description": "Default bay.review configuration (mode, pr_merge_satisfies_review) (R1)."
+        },
         "harnesses": {
           "type": "object"
         },

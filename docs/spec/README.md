@@ -32,6 +32,8 @@ FaktriOS is a decentralized, federated **Software Factory-as-a-Service** framewo
 | **Bay Task Queue** | Per-Bay FIFO queue storing incoming tasks. Defaults to `execution_mode: queue` (one task at a time, continuous assignment) while `parallel` tasks allocate extra Assembly Lines up to `bay.assembly_lines.max_lines` (F21). |
 | **Bay Manager** | The dedicated owner agent for a single Bay. Knows live status, inputs, outputs, and handoff triggers; talks directly to users and its Factory Manager. |
 | **Principal / RBAC** | An authenticated human or mapped external identity holding one role (`viewer`, `operator`, `approver`, or `admin`). Required for every mutating API/CLI/chat action. |
+| **Governance Profile** | Factory-wide `[security].profile` preset (`solo` default allowing self-approval with `self_approved: true`, or `team` enforcing two-person rule; MCP always capped at `operator`, R1). |
+| **Combined Run Review** | Single bound human approval per run (`bay.review.mode: combined`) bundling `protected_paths`, PR merge (`pr_merge_satisfies_review`), and `release`/`deploy` secret authorization (R1, S16). |
 | **Trusted Manifest** | SHA-256-pinned `faktri.yml` loaded solely from `bay.repo.trusted_branch`; changes require explicit `faktri trust` approval (S13). |
 | **Approval Binding** | Immutable `bound_digest` (SHA-256) and `expires_at` tying each approval decision to the exact payload/commit shown to the approver (S16). |
 | **Tamper-Evident Audit Log** | Append-only SHA-256 hash-chained `audit_events` table with Ed25519-signed checkpoints verified by `faktri audit verify` (S17). |
@@ -67,12 +69,12 @@ FaktriOS is a decentralized, federated **Software Factory-as-a-Service** framewo
 | Document | Scope |
 | --- | --- |
 | [01 — Overview & Domain Model](01-overview-and-domain-model.md) | Vision, problem statement, core entities, dependency graph semantics, run/handoff state machines, v1 non-goals |
-| [02 — `faktri.yml` Manifest Specification](02-faktri-yml-spec.md) | Field-by-field reference matching `faktri/v1`, `bay.assembly_lines`, `bay.template`, `environments`, `budget`, `memory`, `evolve`, walkthrough |
+| [02 — `faktri.yml` Manifest Specification](02-faktri-yml-spec.md) | Field-by-field reference matching `faktri/v1`, `bay.assembly_lines`, `bay.review`, `bay.template`, `environments`, `budget`, `memory`, `evolve`, walkthrough |
 | [03 — Typed Handoff Protocol](03-typed-handoff-protocol.md) | Producer emission, consumer ingestion, receipts (F6), withdraw (F7), cascade preview (F8), simulated handoffs (F9), ledger & replay |
 | [04 — Harnesses & Channels](04-harnesses-and-channels.md) | Harness contract, sandboxing, assembly lines & task queueing (F21), trusted verify, repair loops, landing, stage artifacts (F10), monorepo (F11), environments (F12) |
 | [05 — Federation & Remote Factories](05-federation-and-remote-factories.md) | Enrollment, key lifecycle (S6), version handshake (F16), HTTPS/WS protocol, S7–S9 controls, offline queue, pause states |
-| [06 — CLI & Local Web UI](06-cli-and-web-ui.md) | Phase 1 CLI (auth, keys, trust, audit, data purge, bay create, memory, evolve, plan, doctor, mcp), Phase 2 Web UI (S18), local API |
-| [07 — Roadmap & Tech Stack ADR](07-roadmap-and-tech-stack.md) | Go + embedded React/TS ADR (incl. Windows), repo layout, S1–S20 threat model table, milestones M0–M4 |
+| [06 — CLI & Local Web UI](06-cli-and-web-ui.md) | Phase 1 CLI (auth, keys, trust, audit, data purge, bay create, memory, evolve, plan, doctor, mcp), Phase 4 (M4) Web UI (S18), local API |
+| [07 — Roadmap & Tech Stack ADR](07-roadmap-and-tech-stack.md) | Go + embedded React/TS ADR, repo layout, S1–S20 threat model table, `v1-core` vs. `later` scope tier matrix (R5), milestones M0–M4 |
 | [08 — Manager Agents & Chat UI](08-manager-agents-and-chat.md) | Factory Manager & Bay Manager hierarchy, guided interviews, evolution reporting, daily digest, CLI & Web Manager Chat UI |
 | [09 — Security & Governance](09-security-and-governance.md) | Complete **S1–S20** security controls: auth/RBAC, injection, sandboxing, trusted verify, ceilings, keys, ordering, secrets, redaction, supply chain, bound approvals, audit log, UI safety, limits, threat table |
 | [10 — Operations, Platform & MCP](10-operations-platform-and-mcp.md) | F13 cost/delivery metrics & daily budgets, F14 reminders/digest, F15 doctor/backup, F16 handshake, F17 Windows, F18 MCP server |

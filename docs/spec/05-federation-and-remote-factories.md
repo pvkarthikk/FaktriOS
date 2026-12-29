@@ -80,7 +80,7 @@ A remote peer's effective permission is the **intersection** of:
 | `handoff` | Deliver signed `HandoffEnvelope` payloads (`release`, `deploy`, `withdraw`) to Dependent Bays declaring that remote Provider Bay in `deps:` | Dependency link must exist in `deps:` |
 | `receipt` | Return signed `faktri.receipt/v1` outcome receipts for handoffs sent to this peer (F6) | Matching outbound handoff must exist |
 | `trigger` | Trigger manual/remote runs on a remote Bay | `policy.allow_remote_trigger: true` |
-| `configure` | Patch **strictly allowlisted** overlay keys only: `triggers[].enabled`, `deps[].debounce` (`0s`–`1h`), `harnesses.<name>.model` (within `allowed_model_providers`), tightening `timeout`, and adding non-security notification channels. **Never** `policy.*`, commands, `argv`, `prompt`, `plugin`, `image`, `secrets`, `env`, `sandbox`, `landing`, `autonomy`, `deps[].mode`, or raising `budget` (S9). | `policy.allow_remote_config: true` |
+| `configure` | Patch **strictly allowlisted** overlay keys only: **`triggers[].enabled = false` (disable-only kill-switch; enabling requires local `admin`, S5/R12)**, `deps[].debounce` (`0s`–`1h`), `harnesses.<name>.model` (within `allowed_model_providers`), tightening `timeout`, and adding non-security notification channels. **Never** `triggers[].enabled = true`, `policy.*`, commands, `argv`, `prompt`, `plugin`, `image`, `secrets`, `env`, `sandbox`, `landing`, `autonomy`, `deps[].mode`, or raising `budget` (S9, R12). | `policy.allow_remote_config: true` |
 
 Remote config overrides are **stored in an overlay layer** (`~/.faktri/overrides/<bay-id>.json`) and never silently rewrite the Bay's Git-tracked `faktri.yml`. Operators inspect active overrides via `faktri remote config show` and reset them anytime. Unknown or denied keys return `403 Forbidden` and write an entry to `audit_events` (S17).
 
@@ -112,9 +112,9 @@ Whenever `catalog_hash` changes (a Bay manifest was edited or added on the Remot
 
 **Security & pause invariants across factories:**
 - **Data only (S2):** Remote handoff payloads and trigger bodies are delivered exclusively as structured JSON data (`.faktri/run-context/inputs.json`), never interpolated into shell commands or prompts.
-- **Sender, target, expiry & order (S7):** `source.factory_id` and `signature.key_id` MUST match the authenticated peer; `target` MUST name the receiving Factory (and optional bay); envelopes past `expires_at` are rejected; older `source.sequence` deliveries after an offline period become `stale_ignored` and never overwrite newer state.
+- **Sender, target, expiry & order (S7, R16):** `source.factory_id` and `signature.key_id` MUST match the authenticated peer; `target` MUST name the receiving Factory (and optional bay); envelopes past `expires_at` are rejected; deliveries are ordered lexicographically by `(source.epoch, source.sequence)` so post-restore `epoch` bumps advance cleanly while older deliveries become `stale_ignored`.
 - **Remote text has no authority (S8):** Inbound remote manager messages carry `origin: "remote_untrusted"` and can never trigger runs, edit config, approve gates, alter pause states, or apply evolutions without an explicit local human decision (even in `autonomous` mode).
-- **No remote privilege escalation (S5, S9):** Remote config overlays (`PATCH /v1/federation/bays/{id}/config`) are restricted to the S9 allowlist and clamped by `[security.ceilings]`.
+- **No remote privilege escalation (S5, S9, R12):** Remote config overlays (`PATCH /v1/federation/bays/{id}/config`) are restricted to the S9 allowlist and clamped by `[security.ceilings]` (disable-only for triggers).
 - **Pause handling (F5):** When a remote `factory`, `bay`, or `dep` link is paused, incoming handoffs are acknowledged (`200 OK`) and stored durably as `paused_queued` until an `operator` or `admin` resumes that scope.
 
 ---

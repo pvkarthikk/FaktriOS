@@ -33,7 +33,7 @@ When a stage with `role: release` or `role: deploy` completes with exit status `
 3. **Secret leak check:** Compare all string values recursively against the Factory's active secret values for that Run (when `policy.redact_secrets` is `true`, which is default). **Hard-fail** emission if a secret value appears verbatim in a handoff payload — never silently emit a redacted token into a machine contract without alerting the operator.
 4. **Schema validation:** Validate `payload` against `outputs.<event>.schema` using JSON Schema Draft 2020-12 (`format` assertions enabled).
 5. **Canonicalize & hash:** Canonicalize `payload` using RFC 8785 (JCS) and compute lowercase hex `payload_sha256`.
-6. **Seal envelope:** Generate ULID `handoff_id`, deterministic `idempotency_key` (`<factory_id>:<bay_id>:<run_id>:<event>`), populate `source`, `contract`, and `provenance`, and optionally attach an Ed25519 `signature` covering the canonical envelope excluding `signature`.
+6. **Seal envelope:** Generate ULID `handoff_id`, deterministic `idempotency_key` (`<factory_id>:<bay_id>:<run_id>:<event>`), populate `source` (including `epoch` and monotonic `sequence`, R16), `contract`, and `provenance`, and attach a detached Ed25519 `signature` covering the canonical envelope excluding `signature` (**mandatory** for all cross-factory handoffs; optional for local same-factory handoffs, C3).
 7. **Atomic persist:** Insert the envelope into `handoffs` and fan-out delivery rows into `handoff_deliveries` in a single SQLite transaction.
 
 ---
@@ -43,12 +43,12 @@ When a stage with `role: release` or `role: deploy` completes with exit status `
 When a Dependent Bay receives a `HandoffEnvelope`:
 
 1. **Verify envelope structure & size (S19):** Reject oversized envelopes (`> max_handoff_bytes`, HTTP `413`), check `source.cascade_depth <= max_cascade_depth` (`cascade_limit_exceeded`), and validate against `faktri.handoff/v1`.
-2. **Verify sender, target, expiry, signature & ordering (S7):**
+2. **Verify sender, target, expiry, signature & ordering (S7, R16):**
    - For remote deliveries, confirm `envelope.source.factory_id` matches the authenticated peer session and `signature` verifies against an active/retiring pinned public key owned by that peer (`403 Forbidden` otherwise).
    - Confirm `envelope.target.factory_id` matches this Factory (and `target.bay_id`, if present, matches the destination bay).
    - Reject expired envelopes (`now > expires_at`) as `expired_rejected`.
    - Confirm `payload_sha256` matches JCS-canonicalized `payload`.
-   - For `release`/`deploy`, compare `source.sequence` against `latest_handoffs.last_accepted_sequence` for `(target_bay_id, dep_alias)`; older arrivals after offline periods are recorded as `stale_ignored` and never overwrite newer state.
+   - For `release`/`deploy`, compare `(source.epoch, source.sequence)` lexicographically against `(latest_handoffs.last_accepted_epoch, latest_handoffs.last_accepted_sequence)` for `(target_bay_id, dep_alias)`; older arrivals after offline periods are recorded as `stale_ignored` and never overwrite newer state. A higher `epoch` after `faktri backup restore` resets sequence ordering cleanly (R16).
 3. **Deduplicate:** Check `(target_bay_id, idempotency_key)`. Duplicate deliveries return `200 OK` (ACK) without triggering duplicate runs.
 4. **Validate consumer contract (N11):** Resolve the effective per-event config from `deps[].events.<event>` (falling back to top-level `deps[]` defaults) so `release`, `deploy`, and `withdraw` each validate against their own `input_schema`, `when`, `map`, and `mode`. On mismatch, record delivery state as `schema_mismatch`, emit `on_failure` notification, and **block** auto-execution.
 5. **Evaluate condition (`when`, F4):** If `when` is defined and evaluates to `false`, persist the delivery as `filtered_out` (no run, no approval noise, and **do not** update `latest_handoffs`).
@@ -59,7 +59,7 @@ When a Dependent Bay receives a `HandoffEnvelope`:
    - `approve`: Freeze the incoming envelope and create an `approvals` record bound to `bound_digest` and `expires_at` (**`debounce` never mutates an open approval**, S16). **Do NOT update `latest_handoffs` while `awaiting_approval`, `rejected`, `expired`, or `superseded` (N3).** Newer arrivals either `supersede` the old approval or `queue` separately (`deps[].approve_supersede`). Notify `notify_channels` and wait for a **direct human** `approver`/`admin` (CLI/Web UI/chat — never MCP, N2).
    - `auto`: Apply `debounce` timer and `concurrency` rule (`queue`, `cancel-previous`, `drop`), accept the delivery, then proceed to Step 8.
 8. **Commit accepted handoff to `latest_handoffs` & hydrate inputs (F3, S2, N3):**
-   - **Only after acceptance** (`mode: auto` passing all checks, OR `mode: approve` after authenticated human approval and confirming `handoffs.withdrawn == 0`), upsert `latest_handoffs` for `(target_bay_id, dep_alias)` with `handoff_id`, `last_accepted_sequence`, `approval_id`, and `accepted_at`.
+   - **Only after acceptance** (`mode: auto` passing all checks, OR `mode: approve` after authenticated human approval and confirming `handoffs.withdrawn == 0`), upsert `latest_handoffs` for `(target_bay_id, dep_alias)` with `handoff_id`, `last_accepted_epoch`, `last_accepted_sequence`, `approval_id`, and `accepted_at`.
    - Evaluate `deps[].map` expressions and write `.faktri/run-context/inputs.json` containing the triggering dependency (`fresh: true`) plus approved, non-withdrawn sibling dependencies hydrated from `latest_handoffs` (`present`, `fresh: false`, `payload`, `mapped`).
    - External values are written **strictly as JSON data**, never interpolated into `command` or `prompt` (S2).
 
@@ -77,11 +77,11 @@ See [examples/handoff-sample.json](../../examples/handoff-sample.json) for a com
 | `event` | Yes | `"release"`, `"deploy"`, or `"withdraw"` (F7). |
 | `target` | Remote | `{ factory_id, bay_id? }` bound under the signature preventing cross-peer misrouting (S7). |
 | `expires_at` | Remote | RFC 3339 UTC expiry timestamp; consumers reject expired envelopes as `expired_rejected` (S7). |
-| `source` | Yes | `factory_id`, `bay_id`, `run_id`, `emitted_at`, monotonic `sequence` (S7), `cascade_depth` / `root_run_id` (S19), optional `git_commit`, `git_ref`, `release_tag`, and `landing` (`branch`, `pr_url`, `merge_commit`, F1). |
+| `source` | Yes | `factory_id`, `bay_id`, `run_id`, `emitted_at`, restore `epoch` + monotonic `sequence` (S7, R16), `cascade_depth` / `root_run_id` (S19), optional `git_commit`, `git_ref`, `release_tag`, and `landing` (`branch`, `pr_url`, `merge_commit`, F1). |
 | `contract` | Yes | `schema_id`, `schema_version` (semver), `payload_sha256`. |
 | `payload` | Yes | Validated JSON object emitted by the Provider Bay. |
-| `provenance` | No | `trigger_type`, per-stage summary (`id`, `role`, `harness`, `model`, `status`, `rounds`, `duration_ms`, F2), and structured authenticated `approver` (`principal_id`, `display_name`, `role`, `auth_method`, `approved_at`, `approval_id`, `approved_digest`, S1, S16). |
-| `signature` | No | Detached Ed25519 signature (`algorithm`, `key_id`, `value`) required for cross-factory handoffs. |
+| `provenance` | No | `trigger_type`, per-stage summary (`id`, `role`, `harness`, `model`, `status`, `rounds`, `duration_ms`, F2), and structured authenticated `approver` (`principal_id`, `display_name`, `role`, `auth_method`, `approved_at`, `approval_id`, `approved_digest`, `self_approved`, S1, S16). |
+| `signature` | Remote | Detached Ed25519 signature (`algorithm`, `key_id`, `value`); mandatory for cross-factory handoffs (C3). |
 
 ---
 
@@ -91,8 +91,9 @@ Before releasing a Provider Bay, `faktri check-contracts` compares every Depende
 
 | Producer Schema Change | Classification | Effect |
 | --- | --- | --- |
-| Adding a new **optional** property | Non-breaking | Allowed (even if consumer sets `additionalProperties: false`? **Warn** — flagged as incompatible if consumer forbids extra properties). |
-| Adding a new **required** property | Non-breaking for consumers unless missing from producer | Allowed for consumers that only read existing fields; **Breaking** if consumer fails validation on extra fields. |
+| Adding a new property (consumer allows extra properties) | Non-breaking | Allowed; existing consumer `map` paths keep working unchanged. |
+| Adding a new property (consumer sets `additionalProperties: false`) | **Breaking** | Fails `check-contracts` (exit code `3`); consumer rejects unknown fields. |
+| Consumer adds a new `required` field missing from producer schema | **Breaking** | Fails `check-contracts` (exit code `3`); producer does not guarantee the field. |
 | Removing a property referenced by consumer `required` or `map` | **Breaking** | Fails `check-contracts` (exit code `3`). |
 | Changing a property's `type` (e.g., `string` → `integer`) | **Breaking** | Fails `check-contracts`. |
 | Widening an `enum` (adding a value not in consumer `enum`) | **Breaking** | Fails `check-contracts`. |
@@ -126,7 +127,8 @@ CREATE TABLE handoffs (
   source_factory_id TEXT NOT NULL,
   source_bay_id     TEXT NOT NULL,
   source_run_id     TEXT NOT NULL,
-  source_sequence   INTEGER,                -- monotonic per (source_factory_id, source_bay_id) (S7)
+  source_epoch      INTEGER NOT NULL DEFAULT 1, -- bumped on backup restore (R16)
+  source_sequence   INTEGER,                -- monotonic per (source_factory_id, source_bay_id, source_epoch) (S7, R16)
   target_factory_id TEXT,                   -- bound recipient factory (S7)
   target_bay_id     TEXT,                   -- optional bound recipient bay (S7)
   cascade_depth     INTEGER NOT NULL DEFAULT 0, -- bounded by max_cascade_depth (S19)
@@ -155,11 +157,12 @@ CREATE TABLE handoff_deliveries (
   UNIQUE (handoff_id, target_factory_id, target_bay_id)
 );
 
--- Multi-upstream hydration cache (F3) + monotonic order tracking (S7) — APPROVED & NON-WITHDRAWN ONLY (N3)
+-- Multi-upstream hydration cache (F3) + monotonic order tracking (S7, R16) — APPROVED & NON-WITHDRAWN ONLY (N3)
 CREATE TABLE latest_handoffs (
   target_bay_id          TEXT NOT NULL,
   dep_alias              TEXT NOT NULL,
   handoff_id             TEXT NOT NULL REFERENCES handoffs(handoff_id),
+  last_accepted_epoch    INTEGER NOT NULL DEFAULT 1,
   last_accepted_sequence INTEGER,
   approval_id            TEXT,              -- NULL for mode: auto; required for mode: approve (N3)
   accepted_at            TEXT NOT NULL,
@@ -168,10 +171,10 @@ CREATE TABLE latest_handoffs (
   PRIMARY KEY (target_bay_id, dep_alias)
 );
 
--- Immutable approval binding table (S1, S16, N2, N5)
+-- Immutable approval binding table (S1, S16, N2, N5, R1)
 CREATE TABLE approvals (
   approval_id       TEXT PRIMARY KEY,
-  subject_kind      TEXT NOT NULL CHECK (subject_kind IN ('handoff_delivery', 'stage_gate', 'env_promotion', 'protected_path_change')),
+  subject_kind      TEXT NOT NULL CHECK (subject_kind IN ('handoff_delivery', 'stage_gate', 'env_promotion', 'protected_path_change', 'run_review')),
   subject_ref       TEXT NOT NULL,
   bound_digest      TEXT NOT NULL,          -- SHA-256 binding exact payload/commit/manifest/diff shown to human approver
   status            TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'superseded', 'expired')),

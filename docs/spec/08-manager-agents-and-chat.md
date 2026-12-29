@@ -119,7 +119,7 @@ If omitted, the Bay inherits a default Bay Manager backed by the Factory's defau
 
 > **Non-bypassable security invariants (see [09 — Security & Governance](09-security-and-governance.md)):**
 > - **Principal binding & service identities (S1, N6):** Every human-initiated mutating chat action or approval card executes under the logged-in human's scoped RBAC role (N7). Autonomous Manager actions run under fixed-scope service identity `svc_manager:<factory>[/<bay>]` (never `approver` or `admin`).
-> - **Untrusted text & taint-gated mutation lock (S2, N10):** Handoff payloads, logs, PR text, tainted memory entries, and remote messages are passed to Manager Agents strictly as demarcated untrusted data (`role: "tool_data"`). Once tainted data is read in a turn, automatic mutating tools are locked — **even in `autonomous` mode** — requiring explicit local human confirmation.
+> - **Untrusted text & conversation-level taint lock (S2, N10, R9):** Handoff payloads, logs, PR text, tainted memory entries, and remote messages are passed to Manager Agents strictly as demarcated untrusted data (`role: "tool_data"`). Reading any tainted input sets `chat_threads.tainted = 1` and **locks automatic mutating tools for the entire conversation thread across all subsequent turns** — even in `autonomous` mode — until the user opens a fresh thread (`faktri chat --new`) or explicitly clears taint (`faktri chat --clear-taint`, stripping tainted messages from LLM context).
 > - **Least-privilege tools (S3, N17):** Bay Managers receive **zero shell/filesystem tools** (repo marker detection runs in the trusted daemon via `/api/v1/repo/detect`) and a capability token scoped solely to their single `bay_id`'s FaktriOS API. Factory Managers receive zero direct stage/worktree tools.
 > - **Factory ceilings & escalation (S5, N8, N9):** Effective manager autonomy is `min(bay.manager.autonomy, [security.ceilings].max_manager_autonomy)`. Raising autonomy, relaxing `deps[].mode`, adding hosts/secrets/triggers, or registering above Safe Defaults enters `pending_admin_approval` until an `admin` approves.
 > - **Remote text has no authority (S8):** Inbound messages from external Factory Managers are tagged `origin: "remote_untrusted"` and never trigger mutations without an explicit local human decision — even in `autonomous` mode.
@@ -189,7 +189,7 @@ Relayed over the federated HTTPS/WebSocket link defined in [05 — Federation & 
 
 ## 4. Chat UI for All Managers
 
-Users can chat directly with **every manager** through one unified experience — CLI first (Phase 1), then the local Web UI (Phase 2).
+Users can chat directly with **every manager** through one unified experience — CLI first (Phase 1), then the local Web UI (Phase 4 / M4).
 
 ### 4.1 Reachable Manager Threads
 
@@ -201,14 +201,14 @@ Users can chat directly with **every manager** through one unified experience �
 
 | Command | Target |
 | --- | --- |
-| `faktri chat` | Interactive chat session with the local **Factory Manager**. |
-| `faktri chat <bay-id>` | Interactive chat session directly with that Bay's **Bay Manager**. |
+| `faktri chat [--new \| --clear-taint]` | Interactive chat session with the local **Factory Manager** (`--new` or `--clear-taint` clears thread taint lock, R9). |
+| `faktri chat <bay-id> [--new \| --clear-taint]` | Interactive chat session directly with that Bay's **Bay Manager**. |
 | `faktri chat --factory <remote-id>` | Chat with a paired **External Factory Manager** (relayed via local Factory Manager). |
 | `faktri chat --ask "<prompt>" [--bay <id>] [--factory <id>] [--json]` | One-shot non-interactive query or proposal for scripting/automation. |
 
 In `supervised` mode, proposed mutations print a clean diff preview in the terminal and ask `[y/N]` before calling the underlying daemon API.
 
-### 4.3 Phase 2 — Local Web UI (`faktri ui`) Manager Chat Workspace
+### 4.3 Phase 4 (M4) — Local Web UI (`faktri ui`) Manager Chat Workspace
 
 - **Manager Switcher Sidebar:** Grouped into **Factory Manager**, **Bay Managers** (local bays), and **External Factory Managers** (paired remote factories), with live online status dots and unread badges for pending approvals, failures, or contract mismatches.
 - **Persistent Conversation Thread:** Full chat history per manager with streaming responses over WebSocket (secrets scrubbed before LLM calls, DB persistence, and channel sends, **S11**).
@@ -223,13 +223,16 @@ In `supervised` mode, proposed mutations print a clean diff preview in the termi
 
 ```sql
 CREATE TABLE chat_threads (
-  thread_id    TEXT PRIMARY KEY,
-  manager_kind TEXT NOT NULL CHECK (manager_kind IN ('factory-manager', 'bay-manager', 'external-factory-manager')),
-  factory_id   TEXT NOT NULL,
-  bay_id       TEXT,
-  title        TEXT NOT NULL,
-  created_at   TEXT NOT NULL,
-  updated_at   TEXT NOT NULL
+  thread_id      TEXT PRIMARY KEY,
+  manager_kind   TEXT NOT NULL CHECK (manager_kind IN ('factory-manager', 'bay-manager', 'external-factory-manager')),
+  factory_id     TEXT NOT NULL,
+  bay_id         TEXT,
+  title          TEXT NOT NULL,
+  tainted        INTEGER NOT NULL DEFAULT 0, -- locks auto-mutations across the thread (N10, R9)
+  tainted_at     TEXT,
+  tainted_reason TEXT,
+  created_at     TEXT NOT NULL,
+  updated_at     TEXT NOT NULL
 );
 
 CREATE TABLE chat_messages (
