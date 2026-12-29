@@ -16,6 +16,7 @@ type Finding struct {
 // Registry validates documents strictly offline against embedded schemas (S15).
 type Registry interface {
 	ValidateFaktriV1(raw map[string]any) []Finding
+	ValidateNamed(name string, doc any) []Finding
 	CheckOfflineRefs(rootPath string, v any) []Finding
 	ReadSchema(name string) ([]byte, error)
 }

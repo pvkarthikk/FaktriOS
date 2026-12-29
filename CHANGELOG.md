@@ -2,6 +2,15 @@
 
 All notable changes to FaktriOS are documented in this file.
 
+## [v0.4.0] — 2026-12-29 (Phase 4 — Typed Handoffs, Multi-Bay Pre-Flight, Receipts & Adapters)
+
+### Added
+- 8 Phase 4 capability seams under `internal/seams/{handoff,receipt,preflight,watcher,metrics,trace,channel,pause}` and SQLite migration `0005_handoffs_ops.sql`.
+- 3 zero-edit contract adapter plugins (`plugins/contract/{protobuf,graphql,tstypes}`) plugging directly into Phase 1's `contract.registry` (`G2`, `AC-4.16`).
+- `plugins/handoff/local`: RFC 8785 JCS canonicalization, Ed25519 envelope signing, `S11` pre-emit secret scanning, embedded `handoff-envelope.v1.schema.json` validation, `deps_sync: all` (`F3`), `when` filtering (`F4`), `G5` `migration_brief` delivery to `.faktri/run-context/migration-brief.json`, `N3` `latest_handoffs` guard, `F5` pause queuing + FIFO drain, and `Q3` `handoff_withdrawn` pre-stage cancellation.
+- `plugins/receipt/rollup` (`faktri.receipt/v1` schema validation + `G14` release badges), `plugins/preflight/local` (`G3` zero-secret downstream pre-flight, `N12`), `plugins/watcher/registry` (`git`, `github`, `registry` external watchers emitting `tainted: true` envelopes, `G4`), **Sealed** `plugins/pause/scopes` (`N14` admin pause lock), `plugins/metrics/sqlite` (`F13` daily spend & auto-pause), `plugins/trace/local` (`G10` `root_run_id` cascade tree), and `plugins/channel/core` (`cron`, `git` polling obeying `ignore_faktri_commits`, `cli:stdout`, `webhook`).
+- 7 Phase 4 CLI plugins (`preflight`, `simulate-handoff`, `pause`/`resume`, `replay`/`handoffs`, `metrics`, `trace`, `badge`), unit tests, and acceptance tests (`tests/acceptance/phase04_test.go`).
+
 ## [v0.3.0] — 2026-12-29 (Phase 3 — M1 Exit: Single-Bay Engine, Sandbox, Assembly Lines & Landing)
 
 ### Added

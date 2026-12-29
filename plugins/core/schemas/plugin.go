@@ -39,6 +39,58 @@ type registry struct {
 	once         sync.Once
 	faktriSchema *jsonschema.Schema
 	compileErr   error
+	mu           sync.Mutex
+	named        map[string]*jsonschema.Schema
+}
+
+func (r *registry) compiledNamed(name string) (*jsonschema.Schema, error) {
+	r.mu.Lock()
+	if r.named != nil {
+		if s, ok := r.named[name]; ok {
+			r.mu.Unlock()
+			return s, nil
+		}
+	}
+	r.mu.Unlock()
+
+	raw, err := embedded.FS.ReadFile(name)
+	if err != nil {
+		return nil, fmt.Errorf("read embedded schema %s: %w", name, err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var doc any
+	if err := dec.Decode(&doc); err != nil {
+		return nil, fmt.Errorf("parse embedded schema %s: %w", name, err)
+	}
+	id := "https://faktrios.dev/schemas/" + name
+	c := jsonschema.NewCompiler()
+	c.UseLoader(offlineLoader{})
+	if err := c.AddResource(id, doc); err != nil {
+		return nil, err
+	}
+	s, err := c.Compile(id)
+	if err != nil {
+		return nil, err
+	}
+	r.mu.Lock()
+	if r.named == nil {
+		r.named = map[string]*jsonschema.Schema{}
+	}
+	r.named[name] = s
+	r.mu.Unlock()
+	return s, nil
+}
+
+func (r *registry) ValidateNamed(name string, doc any) []schemaseam.Finding {
+	s, err := r.compiledNamed(name)
+	if err != nil {
+		return []schemaseam.Finding{{Rule: "schema", Path: "$", Message: err.Error()}}
+	}
+	if err := s.Validate(doc); err != nil {
+		return formatSchemaError(err)
+	}
+	return nil
 }
 
 func (r *registry) compiled() (*jsonschema.Schema, error) {

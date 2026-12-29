@@ -480,7 +480,7 @@ func (s *service) ListBays() ([]policyseam.BayRecord, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.Query(`SELECT id, name, repo_path, manifest_path, trusted_branch, status, created_at, updated_at FROM bays ORDER BY id ASC`)
+	rows, err := db.Query(`SELECT id, name, repo_path, manifest_path, trusted_branch, status, manifest_yaml, created_at, updated_at FROM bays ORDER BY id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -488,7 +488,7 @@ func (s *service) ListBays() ([]policyseam.BayRecord, error) {
 	out := []policyseam.BayRecord{}
 	for rows.Next() {
 		var r policyseam.BayRecord
-		if err := rows.Scan(&r.ID, &r.Name, &r.RepoPath, &r.ManifestPath, &r.TrustedBranch, &r.Status, &r.CreatedAt, &r.UpdatedAt); err != nil {
+		if err := rows.Scan(&r.ID, &r.Name, &r.RepoPath, &r.ManifestPath, &r.TrustedBranch, &r.Status, &r.ManifestYAML, &r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)

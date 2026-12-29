@@ -9,30 +9,41 @@ import (
 	approvalcombined "github.com/pvkarthikk/FaktriOS/plugins/approval/combined"
 	auditchain "github.com/pvkarthikk/FaktriOS/plugins/audit/chain"
 	authrbac "github.com/pvkarthikk/FaktriOS/plugins/auth/rbac"
+	channelcore "github.com/pvkarthikk/FaktriOS/plugins/channel/core"
 	cmdadmin "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-admin"
 	cmdapprove "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-approve"
 	cmdaudit "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-audit"
 	cmdauth "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-auth"
+	cmdbadge "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-badge"
 	cmdcontracts "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-contracts"
 	cmddaemon "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-daemon"
 	cmdgraph "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-graph"
 	cmdimpact "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-impact"
 	cmdinit "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-init"
 	cmdlogs "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-logs"
+	cmdmetrics "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-metrics"
+	cmdpause "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-pause"
 	cmdplan "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-plan"
 	cmdplugins "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-plugins"
 	cmdpolicy "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-policy"
+	cmdpreflight "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-preflight"
 	cmdqueue "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-queue"
 	cmdregister "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-register"
+	cmdreplay "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-replay"
 	cmdrun "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-run"
+	cmdsimulate "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-simulate"
 	cmdstatus "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-status"
+	cmdtrace "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-trace"
 	cmdtrust "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-trust"
 	cmdusers "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-users"
 	cmdvalidate "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-validate"
 	cmdversion "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-version"
 	cliroot "github.com/pvkarthikk/FaktriOS/plugins/cli/root"
+	cgraphql "github.com/pvkarthikk/FaktriOS/plugins/contract/graphql"
 	"github.com/pvkarthikk/FaktriOS/plugins/contract/openapi"
+	cprotobuf "github.com/pvkarthikk/FaktriOS/plugins/contract/protobuf"
 	contractreg "github.com/pvkarthikk/FaktriOS/plugins/contract/registry"
+	ctstypes "github.com/pvkarthikk/FaktriOS/plugins/contract/tstypes"
 	"github.com/pvkarthikk/FaktriOS/plugins/core/schemas"
 	daemoncore "github.com/pvkarthikk/FaktriOS/plugins/daemon/core"
 	engineartifacts "github.com/pvkarthikk/FaktriOS/plugins/engine/artifacts"
@@ -40,6 +51,7 @@ import (
 	enginerepair "github.com/pvkarthikk/FaktriOS/plugins/engine/repair"
 	enginerunner "github.com/pvkarthikk/FaktriOS/plugins/engine/runner"
 	graphcore "github.com/pvkarthikk/FaktriOS/plugins/graph/core"
+	handofflocal "github.com/pvkarthikk/FaktriOS/plugins/handoff/local"
 	harnessclaudecode "github.com/pvkarthikk/FaktriOS/plugins/harness/claudecode"
 	harnesscodex "github.com/pvkarthikk/FaktriOS/plugins/harness/codex"
 	harnessdocker "github.com/pvkarthikk/FaktriOS/plugins/harness/docker"
@@ -54,11 +66,17 @@ import (
 	rulestier "github.com/pvkarthikk/FaktriOS/plugins/manifest/rules-tier"
 	mscaffold "github.com/pvkarthikk/FaktriOS/plugins/manifest/scaffold"
 	mvalidator "github.com/pvkarthikk/FaktriOS/plugins/manifest/validator"
+	metricssqlite "github.com/pvkarthikk/FaktriOS/plugins/metrics/sqlite"
+	pausescopes "github.com/pvkarthikk/FaktriOS/plugins/pause/scopes"
 	policyceilings "github.com/pvkarthikk/FaktriOS/plugins/policy/ceilings"
+	preflightlocal "github.com/pvkarthikk/FaktriOS/plugins/preflight/local"
+	receiptrollup "github.com/pvkarthikk/FaktriOS/plugins/receipt/rollup"
 	redactdefault "github.com/pvkarthikk/FaktriOS/plugins/redact/default"
 	sandboxcontainer "github.com/pvkarthikk/FaktriOS/plugins/sandbox/container"
 	storesqlite "github.com/pvkarthikk/FaktriOS/plugins/store/sqlite"
+	tracelocal "github.com/pvkarthikk/FaktriOS/plugins/trace/local"
 	trustgit "github.com/pvkarthikk/FaktriOS/plugins/trust/git"
+	watcherreg "github.com/pvkarthikk/FaktriOS/plugins/watcher/registry"
 	worktreegit "github.com/pvkarthikk/FaktriOS/plugins/worktree/git"
 )
 
@@ -95,11 +113,20 @@ func DefaultLoader() *cordis.Loader {
 		},
 	})
 
-	// Phase 2–3: local persistent daemon, auth/RBAC, policy, trust, audit, sandbox, harnesses & single-bay engine.
+	// Phase 2–4: local persistent daemon, engine, multi-bay handoffs, receipts, preflight, watchers, adapters.
 	l.Register(cordis.Profile{
 		Name:    "local-daemon",
 		Extends: []string{"ci"},
 		Entries: []cordis.ProfileEntry{
+			// Phase 4 CLI consumers
+			{Plugin: cmdbadge.Plugin},
+			{Plugin: cmdtrace.Plugin},
+			{Plugin: cmdmetrics.Plugin},
+			{Plugin: cmdreplay.Plugin},
+			{Plugin: cmdpause.Plugin},
+			{Plugin: cmdsimulate.Plugin},
+			{Plugin: cmdpreflight.Plugin},
+
 			// Phase 3 CLI consumers
 			{Plugin: cmdapprove.Plugin},
 			{Plugin: cmdlogs.Plugin},
@@ -116,6 +143,21 @@ func DefaultLoader() *cordis.Loader {
 			{Plugin: cmdauth.Plugin},
 			{Plugin: cmdadmin.Plugin},
 			{Plugin: cmddaemon.Plugin},
+
+			// Phase 4 adapters (zero-edit plug-in to contract.registry), handoffs, receipts, preflight, watchers, pause, metrics, trace, channels
+			{Plugin: ctstypes.Plugin},
+			{Plugin: cgraphql.Plugin},
+			{Plugin: cprotobuf.Plugin},
+			{Plugin: channelcore.Plugin},
+			{Plugin: watcherreg.GitHubPlugin},
+			{Plugin: watcherreg.RegistryPlugin},
+			{Plugin: watcherreg.Plugin},
+			{Plugin: tracelocal.Plugin},
+			{Plugin: metricssqlite.Plugin},
+			{Plugin: preflightlocal.Plugin},
+			{Plugin: receiptrollup.Plugin},
+			{Plugin: handofflocal.Plugin},
+			{Plugin: pausescopes.Plugin},
 
 			// Phase 3 execution engine, harnesses, sandbox, worktree, Sealed combined approval
 			{Plugin: enginequeue.Plugin},
