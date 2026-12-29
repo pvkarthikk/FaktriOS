@@ -1,0 +1,341 @@
+name: Test, Build Dist & Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Version label for dry-run build (does not publish a GitHub Release)'
+        required: false
+        default: 'v0.0.0-dev'
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  GO_MODULE: github.com/pvkarthikk/FaktriOS
+  CGO_ENABLED: '0'
+
+jobs:
+  test-linux:
+    name: Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Go project exists
+        run: |
+          if [ ! -f go.mod ] || [ ! -d cmd/faktri ]; then
+            echo "::error::go.mod or cmd/faktri/ not found. Tag releases starting with Phase 1 (v0.1.0)."
+            exit 1
+          fi
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check if Web UI exists
+        id: web
+        run: |
+          if [ -f web/package.json ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Node.js (Phase 8 Web UI)
+        if: steps.web.outputs.exists == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Web UI assets
+        if: steps.web.outputs.exists == 'true'
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Validate JSON Schemas
+        run: |
+          for f in schemas/*.json; do
+            jq empty "$f"
+          done
+
+      - name: Run go vet
+        run: go vet ./...
+
+      - name: Run unit tests with race detector
+        run: CGO_ENABLED=1 go test -v -race -count=1 ./...
+
+      - name: Run acceptance tests
+        run: |
+          if [ -d tests/acceptance ]; then
+            go test -v -tags=acceptance -count=1 ./tests/acceptance/...
+          else
+            echo "No tests/acceptance directory yet; skipping."
+          fi
+
+  test-windows:
+    name: Test & Smoke Windows .exe
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Go project exists
+        shell: pwsh
+        run: |
+          if (-not (Test-Path "go.mod") -or -not (Test-Path "cmd/faktri")) {
+            Write-Error "go.mod or cmd/faktri/ not found. Tag releases starting with Phase 1 (v0.1.0)."
+            exit 1
+          }
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check if Web UI exists
+        id: web
+        shell: pwsh
+        run: |
+          if (Test-Path "web/package.json") {
+            "exists=true" >> $env:GITHUB_OUTPUT
+          } else {
+            "exists=false" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Set up Node.js (Phase 8 Web UI)
+        if: steps.web.outputs.exists == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Web UI assets
+        if: steps.web.outputs.exists == 'true'
+        working-directory: web
+        shell: pwsh
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run unit tests (Windows)
+        shell: pwsh
+        run: go test -v -count=1 ./...
+
+      - name: Build native Windows .exe
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          $version = if ($env:GITHUB_REF -like "refs/tags/*") { $env:GITHUB_REF_NAME } elseif ($env:INPUT_TAG) { $env:INPUT_TAG } else { "v0.0.0-dev" }
+          $commit = $env:GITHUB_SHA.Substring(0, 7)
+          $buildDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $ldflags = "-s -w -X $($env:GO_MODULE)/internal/version.Version=$version -X $($env:GO_MODULE)/internal/version.Commit=$commit -X $($env:GO_MODULE)/internal/version.BuildDate=$buildDate"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $env:CGO_ENABLED = "0"
+          go build -trimpath -ldflags="$ldflags" -o dist\faktri-windows-amd64.exe ./cmd/faktri
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Smoke-test Windows .exe
+        shell: pwsh
+        run: |
+          .\dist\faktri-windows-amd64.exe version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\faktri-windows-amd64.exe --help
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\faktri-windows-amd64.exe validate examples/core-only/api-service/faktri.yml --tier v1-core --ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\dist\faktri-windows-amd64.exe validate examples/core-only/web-client/faktri.yml --tier v1-core --ci
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  build-dist:
+    name: Cross-Build dist Binaries (incl. .exe)
+    runs-on: ubuntu-latest
+    needs: [test-linux, test-windows]
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          elif [ -n "${INPUT_TAG}" ]; then
+            VERSION="${INPUT_TAG}"
+          else
+            VERSION="v0.0.0-dev"
+          fi
+          COMMIT="$(git rev-parse --short=7 HEAD)"
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "commit=${COMMIT}" >> "$GITHUB_OUTPUT"
+          echo "build_date=${BUILD_DATE}" >> "$GITHUB_OUTPUT"
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check if Web UI exists
+        id: web
+        run: |
+          if [ -f web/package.json ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Node.js (Phase 8 Web UI)
+        if: steps.web.outputs.exists == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Web UI assets
+        if: steps.web.outputs.exists == 'true'
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Build dist binaries for Windows, Linux, and macOS
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          COMMIT: ${{ steps.meta.outputs.commit }}
+          BUILD_DATE: ${{ steps.meta.outputs.build_date }}
+        run: |
+          mkdir -p dist
+          LDFLAGS="-s -w -X ${GO_MODULE}/internal/version.Version=${VERSION} -X ${GO_MODULE}/internal/version.Commit=${COMMIT} -X ${GO_MODULE}/internal/version.BuildDate=${BUILD_DATE}"
+
+          GOOS=windows GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/faktri-windows-amd64.exe ./cmd/faktri
+          GOOS=windows GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/faktri-windows-arm64.exe ./cmd/faktri
+          GOOS=linux   GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/faktri-linux-amd64 ./cmd/faktri
+          GOOS=linux   GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/faktri-linux-arm64 ./cmd/faktri
+          GOOS=darwin  GOARCH=amd64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/faktri-darwin-amd64 ./cmd/faktri
+          GOOS=darwin  GOARCH=arm64 go build -trimpath -ldflags="${LDFLAGS}" -o dist/faktri-darwin-arm64 ./cmd/faktri
+
+          ls -lh dist/
+
+      - name: Verify Windows PE32+ .exe headers
+        run: |
+          file dist/faktri-windows-amd64.exe | tee /dev/stderr | grep -q "PE32+"
+          file dist/faktri-windows-arm64.exe | tee /dev/stderr | grep -q "PE32+"
+
+      - name: Smoke-test Linux binary
+        run: |
+          chmod +x dist/faktri-linux-amd64
+          ./dist/faktri-linux-amd64 version
+          ./dist/faktri-linux-amd64 validate examples/core-only/api-service/faktri.yml --tier v1-core --ci
+          ./dist/faktri-linux-amd64 validate examples/core-only/web-client/faktri.yml --tier v1-core --ci
+
+      - name: Generate SHA-256 checksums
+        run: |
+          (cd dist && sha256sum faktri-* > checksums.txt)
+          cat dist/checksums.txt
+
+      - name: Upload dist artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: faktri-dist-${{ steps.meta.outputs.version }}
+          path: dist/
+          retention-days: 90
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    runs-on: ubuntu-latest
+    needs: [build-dist]
+    if: startsWith(github.ref, 'refs/tags/v')
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download dist artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: faktri-dist-${{ needs.build-dist.outputs.version }}
+          path: dist/
+
+      - name: Compose release notes
+        env:
+          TAG: ${{ needs.build-dist.outputs.version }}
+        run: |
+          case "$TAG" in
+            v0.1.*) PHASE="Phase 1 — Foundation, Manifest Validator & Stateless CI Mode"; PLAN="docs/plan/phase-01-foundation-ci.md" ;;
+            v0.2.*) PHASE="Phase 2 — SQLite State Store, Daemon IPC, Auth/RBAC, Policy & Audit Log"; PLAN="docs/plan/phase-02-daemon-auth-audit.md" ;;
+            v0.3.*) PHASE="Phase 3 (M1 Exit) — Single-Bay Engine, Sandbox, Assembly Lines & Landing"; PLAN="docs/plan/phase-03-single-bay-engine.md" ;;
+            v0.4.*) PHASE="Phase 4 — Typed Handoffs, Multi-Bay Orchestration, Pre-Flight & Receipts"; PLAN="docs/plan/phase-04-handoffs-multibay.md" ;;
+            v1.0.*) PHASE="Phase 5 (M2 Exit / v1-core GA) — Managers, CLI Chat, ACP, Discover & GitHub Tracker"; PLAN="docs/plan/phase-05-managers-acp-v1core.md" ;;
+            v1.1.*) PHASE="Phase 6 — Operations, Withdraw, Environments, Windows Parity & MCP Server"; PLAN="docs/plan/phase-06-ops-windows-mcp.md" ;;
+            v1.2.*) PHASE="Phase 7 (M3 Exit) — Multi-Factory Federation, Security Hardening & Provenance"; PLAN="docs/plan/phase-07-federation-provenance.md" ;;
+            v1.3.*) PHASE="Phase 8 (M4 Exit) — Embedded Web UI, Change Sets, Templates & Governed Evolution"; PLAN="docs/plan/phase-08-webui-templates-evolve.md" ;;
+            *)      PHASE="FaktriOS Release"; PLAN="docs/plan/README.md" ;;
+          esac
+
+          {
+            echo "## FaktriOS \`${TAG}\`"
+            echo ""
+            echo "**Phase:** ${PHASE}"
+            echo "**Plan & Acceptance Criteria:** [\`${PLAN}\`](https://github.com/${GITHUB_REPOSITORY}/blob/${TAG}/${PLAN})"
+            echo ""
+            echo "### Distribution Artifacts (\`dist/\`)"
+            echo ""
+            echo "| Platform | Architecture | Binary |"
+            echo "| --- | --- | --- |"
+            echo "| Windows | amd64 | \`faktri-windows-amd64.exe\` |"
+            echo "| Windows | arm64 | \`faktri-windows-arm64.exe\` |"
+            echo "| Linux | amd64 | \`faktri-linux-amd64\` |"
+            echo "| Linux | arm64 | \`faktri-linux-arm64\` |"
+            echo "| macOS | amd64 | \`faktri-darwin-amd64\` |"
+            echo "| macOS | arm64 | \`faktri-darwin-arm64\` |"
+            echo "| All | — | \`checksums.txt\` |"
+            echo ""
+            echo "### SHA-256 Checksums"
+            echo ""
+            echo '```text'
+            cat dist/checksums.txt
+            echo '```'
+          } > release-notes.md
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.build-dist.outputs.version }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [[ "$TAG" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+            gh release edit "$TAG" --notes-file release-notes.md $PRERELEASE_FLAG
+          else
+            gh release create "$TAG" dist/* \
+              --title "FaktriOS ${TAG}" \
+              --notes-file release-notes.md \
+              --generate-notes \
+              --verify-tag \
+              $PRERELEASE_FLAG
+          fi

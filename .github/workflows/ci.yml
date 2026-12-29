@@ -1,0 +1,101 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  validate-spec:
+    name: Validate Schemas, Examples & Workflows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate JSON Schemas and JSON samples
+        run: |
+          for f in schemas/*.json examples/*.json examples/templates/*.json; do
+            jq empty "$f"
+            echo "OK: $f"
+          done
+
+      - name: Validate YAML syntax (examples and workflows)
+        run: |
+          ruby -ryaml -e '
+            files = Dir.glob("examples/**/*.yml") + Dir.glob(".github/workflows/*.yml")
+            files.sort.each do |f|
+              YAML.load_file(f)
+              puts "OK: #{f}"
+            end
+          '
+
+  go-test-and-crossbuild:
+    name: Go Vet, Test & Windows .exe Cross-Build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check if Go module exists
+        id: go_present
+        run: |
+          if [ -f go.mod ] && [ -d cmd/faktri ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "No go.mod yet (Phase 0 spec repo); skipping Go build/test checks."
+          fi
+
+      - name: Set up Go
+        if: steps.go_present.outputs.exists == 'true'
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check if Web UI exists
+        id: web
+        if: steps.go_present.outputs.exists == 'true'
+        run: |
+          if [ -f web/package.json ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Node.js (Phase 8 Web UI)
+        if: steps.web.outputs.exists == 'true'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Build Web UI assets
+        if: steps.web.outputs.exists == 'true'
+        working-directory: web
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run go vet
+        if: steps.go_present.outputs.exists == 'true'
+        run: go vet ./...
+
+      - name: Run Go unit tests with race detector
+        if: steps.go_present.outputs.exists == 'true'
+        run: CGO_ENABLED=1 go test -race -count=1 ./...
+
+      - name: Verify Linux and Windows .exe cross-builds
+        if: steps.go_present.outputs.exists == 'true'
+        run: |
+          CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -o /tmp/faktri-linux-amd64 ./cmd/faktri
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o /tmp/faktri-windows-amd64.exe ./cmd/faktri
+          file /tmp/faktri-windows-amd64.exe | grep -q "PE32+"
