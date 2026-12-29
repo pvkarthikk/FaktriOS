@@ -170,6 +170,7 @@ FaktriOS exposes its authenticated daemon actions as a **Model Context Protocol 
 | Tool | Required Role | Purpose |
 | --- | --- | --- |
 | `list_bays` | `viewer` | List registered local (and cached remote) Bays. |
+| `list_templates` | `viewer` | Browse built-in and user-supplied composable templates (`lang × framework × app_type`, F19). |
 | `get_graph` | `viewer` | Fetch dependency DAG with pause badges and contract status. |
 | `plan_cascade` | `viewer` | Run `faktri plan <bay>` cascade preview (F8). |
 | `validate_manifest` | `viewer` | Validate `faktri.yml` against schema + S2/S3/S4 rules. |
@@ -179,6 +180,7 @@ FaktriOS exposes its authenticated daemon actions as a **Model Context Protocol 
 | `get_handoffs` | `viewer` | Query immutable handoff ledger. |
 | `get_receipts` | `viewer` | Fetch result receipts and `"X of Y green"` rollup (F6). |
 | `get_metrics` | `viewer` | Query spend, lead time, failure rate, and budgets (F13). |
+| `start_bay_interview` | `operator` | Start a Factory Manager or Bay Manager guided onboarding interview (F19). |
 | `trigger_run` | `operator` | Start a `run`, `release`, or `deploy` for a Bay. |
 | `simulate_handoff` | `operator` | Test a dependent Bay from a JSON payload file (F9). |
 | `withdraw_release` | `operator` | Emit a `withdraw` event superseding a prior release (F7). |

@@ -1,0 +1,192 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://faktrios.dev/schemas/template.v1.schema.json",
+  "title": "FaktriOS Composable Bay Template (faktri.template/v1)",
+  "description": "Declarative blueprint used by Factory Managers and Bay Managers (alongside interactive interviews) to scaffold and configure faktri.yml manifests across languages, frameworks, and application types.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "template", "defaults"],
+  "properties": {
+    "apiVersion": {
+      "const": "faktri.template/v1",
+      "description": "Template schema version identifier."
+    },
+    "template": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "version", "kind", "scope"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/slug"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Human-readable template display name."
+        },
+        "version": {
+          "$ref": "#/$defs/semver"
+        },
+        "description": {
+          "type": "string",
+          "description": "Summary of what this template configures."
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["language", "framework", "app-type", "combo"],
+          "description": "Composition layer represented by this template."
+        },
+        "scope": {
+          "type": "string",
+          "enum": ["factory", "bay", "both"],
+          "description": "Whether the Factory Manager, Bay Manager, or both reference this template."
+        },
+        "extends": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "description": "Ordered parent template IDs merged left-to-right before applying this template's defaults."
+        },
+        "stack": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "lang": {
+              "type": "string",
+              "minLength": 1
+            },
+            "framework": {
+              "type": "string",
+              "minLength": 1
+            },
+            "app_type": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        }
+      }
+    },
+    "questions": {
+      "type": "array",
+      "description": "Ordered interview questions asked by the Factory Manager or Bay Manager when applying this template.",
+      "items": {
+        "$ref": "#/$defs/interviewQuestion"
+      }
+    },
+    "defaults": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Declarative manifest sections deep-merged into the generated faktri.yml.",
+      "properties": {
+        "workspace": {
+          "type": "object"
+        },
+        "landing": {
+          "type": "object"
+        },
+        "harnesses": {
+          "type": "object"
+        },
+        "triggers": {
+          "type": "array"
+        },
+        "outputs": {
+          "type": "object"
+        },
+        "flow": {
+          "type": "array"
+        },
+        "environments": {
+          "type": "array"
+        },
+        "budget": {
+          "type": "object"
+        },
+        "protected_paths": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true
+        },
+        "notifications": {
+          "type": "object"
+        },
+        "manager": {
+          "type": "object"
+        }
+      }
+    }
+  },
+  "$defs": {
+    "slug": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9-]{1,62}[a-z0-9]$",
+      "description": "Lowercase alphanumeric slug (3-64 chars, hyphens allowed internally)."
+    },
+    "semver": {
+      "type": "string",
+      "pattern": "^(0|[1-9]\\d*)\\.(0|[1-9]\\d*)\\.(0|[1-9]\\d*)(?:-((?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*)(?:\\.(?:0|[1-9]\\d*|\\d*[a-zA-Z-][0-9a-zA-Z-]*))*))?(?:\\+([0-9a-zA-Z-]+(?:\\.[0-9a-zA-Z-]+)*))?$",
+      "description": "Semantic version string (e.g. `1.0.0`)."
+    },
+    "interviewQuestion": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "prompt", "type"],
+      "properties": {
+        "id": {
+          "$ref": "#/$defs/slug"
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Question text shown to the user during the guided interview."
+        },
+        "type": {
+          "type": "string",
+          "enum": ["text", "select", "multi-select", "boolean", "bay-ref", "path"],
+          "description": "Input control type for CLI prompts and Web UI form cards."
+        },
+        "required": {
+          "type": "boolean",
+          "default": true
+        },
+        "default": {
+          "description": "Default value suggested to the user."
+        },
+        "options": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "description": "Selectable choices when type is `select` or `multi-select`."
+        },
+        "target_path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Dot-path inside the generated faktri.yml populated by the answer (e.g. `bay.landing.strategy`)."
+        },
+        "when": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional safe condition expression controlling whether this question is asked."
+        }
+      }
+    }
+  }
+}

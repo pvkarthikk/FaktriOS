@@ -45,6 +45,7 @@ Unknown top-level keys are rejected (`additionalProperties: false`) so typos are
 | `workspace.workdir` | `string` | No | `"."` | Relative subdirectory inside the workspace. |
 | `workspace.sandbox` | `{ isolation, network, allowed_hosts?, read_only_paths? }` | No | `container` / `allowlist` | OS/container boundary isolating agent builds from keys, host FS, and sibling bays (S3). |
 | `landing` | `{ strategy, branch_prefix?, merge_method?, draft_pr?, commit_signoff?, delete_branch_on_merge? }` | No | `pr-only` / `faktri/` / `squash` | How verified build edits become branches, commits, PRs, and merges (F1). |
+| `template` | `{ id, version?, source?, stack? }` | No | — | Origin template metadata (`builtin`, `factory`, `bay`, `git`) and `lang`/`framework`/`app_type` stack (F19). |
 
 ### 2.2 `harnesses`
 

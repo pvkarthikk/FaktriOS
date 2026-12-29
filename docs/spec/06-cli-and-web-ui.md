@@ -27,6 +27,8 @@ FaktriOS ships **CLI-first (Phase 1)** followed by a **local self-hosted Web UI 
 | `faktri login` / `logout` / `whoami` | `[--user <id>] [--oidc]` | Authenticate CLI session (OS keychain token), revoke session, or print active principal/role (S1). |
 | `faktri users` | `list \| add <id> --role <role> \| link-chat <id> <provider>:<uid> \| rm <id>` | Admin-only principal, RBAC role, and external chat ID mapping management (S1). |
 | `faktri init` | `[dir] [--bay <id>] [--template <name>]` | Scaffold a valid `faktri.yml` and `.faktri/outputs/` directory in a repository. |
+| `faktri bay create` | `[--guided] [--template <id>] [--lang <l>] [--framework <f>] [--app <a>] [--path <dir>]` | Create a new Bay manually, from a composable template, or via a Factory Manager interview (F19). |
+| `faktri template` | `list \| show <id> \| add <name> <path\|git-url> \| rm <name> \| validate <path>` | Browse built-in templates or register/validate custom user templates (F19). |
 | `faktri register` | `[path] [--scan <repo-dir>]` | Register a Bay (or `--scan` a monorepo for all `faktri.yml` files, F11). |
 | `faktri validate` | `[path] [--all] [--strict]` | Validate `faktri.yml` against `faktri.v1.schema.json`, check S2/S3/S4 rules (no injection, sandbox, verify `allow_failure: false`), and detect DAG cycles. |
 | `faktri check-contracts` | `[bay-id] [--strict] [--against <ref>]` | Compare Provider `outputs` schemas against all local/remote Dependent `input_schema` and `map` paths; report breaking changes. |
@@ -70,7 +72,8 @@ The Web UI is a single-page app compiled to static assets and embedded inside th
 
 | View | Key Capabilities |
 | --- | --- |
-| **Manager Chat Workspace** | Unified chat UI for **all managers** — local Factory Manager, every Bay Manager, and paired External Factory Managers — with unread badges, streaming replies, and inline action cards (config diffs, approval gates, handoff envelopes, pause/resume controls, daily digest, run progress). |
+| **Manager Chat Workspace** | Unified chat UI for **all managers** — local Factory Manager, every Bay Manager, and paired External Factory Managers — with unread badges, streaming replies, and inline action cards (config diffs, interview forms, approval gates, handoff envelopes, pause/resume controls, daily digest, run progress). |
+| **Guided Bay Setup & Template Picker** | Filterable template catalog (`lang × framework × app_type` + `builtin` / `factory` / `bay` user templates) paired with Factory/Bay Manager interview cards and live `faktri.yml` diff preview (F19). |
 | **Inter-Manager Transcript Inspector** | Audited side panel showing live `Factory Manager ↔ Bay Manager` and `Factory Manager ↔ External Factory Manager` (`faktri.msg/v1`) exchanges. |
 | **Multi-Factory Topology DAG & Cascade Preview** | Interactive graph grouping Bays by Factory node (local + remote); edges show `release`/`deploy`/`withdraw`, `when` filter, `notify`/`approve`/`auto`, **Pause/Resume toggle with queued count badge** (F5), and **Cascade Preview** overlay (F8). |
 | **Bay Flow Inspector & Environment Promotion** | Visual DAG of a single Bay's stages (`build`, `verify`, `gate`, `land`, `release`, `deploy`, `rollback`), `repair` loop indicator, `produces`/`consumes` artifacts (F10), and **Environment Promotion Pipeline** (`staging` → `production`, F12). |
@@ -91,6 +94,9 @@ Served over a Unix domain socket (`~/.faktri/faktri.sock`, mode `0600`) on Linux
 | `/api/v1/auth/login` | `POST` | Authenticate principal and issue session cookie / bearer token (S1). |
 | `/api/v1/auth/logout` | `POST` | Revoke the active session token/cookie (S1). |
 | `/api/v1/auth/me` | `GET` | Return current authenticated principal ID, display name, and RBAC role (S1). |
+| `/api/v1/templates` | `GET` / `POST` | List built-in and user templates or register a custom template pack (`operator`+ for `POST`, F19). |
+| `/api/v1/interviews` | `POST` | Start a Factory Manager or Bay Manager guided setup interview (F19). |
+| `/api/v1/interviews/{id}/answer` | `POST` | Submit an interview answer and receive the next question or validated `faktri.yml` diff card (F19). |
 | `/api/v1/pause` / `/api/v1/resume` | `POST` | Pause or resume a `factory`, `bay`, or single `link` scope (`operator`+, F5). |
 | `/api/v1/policy/approvals` | `GET` | List Bays in `pending_admin_approval` with privilege escalation diffs (`admin`, S5). |
 | `/api/v1/policy/approvals/{id}/decision` | `POST` | Approve or deny a privilege escalation baseline (`admin`, S5). |

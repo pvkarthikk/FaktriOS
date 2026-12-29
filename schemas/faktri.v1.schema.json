@@ -173,6 +173,48 @@
         },
         "landing": {
           "$ref": "#/$defs/landing"
+        },
+        "template": {
+          "$ref": "#/$defs/bayTemplate"
+        }
+      }
+    },
+    "bayTemplate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id"],
+      "description": "Origin template metadata recorded when a bay is created or configured from a built-in or user-supplied template (F19).",
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Template identifier (e.g. `rust-tauri-desktop`, `combo/go-cobra-cli`, or `user/my-api`)."
+        },
+        "version": {
+          "$ref": "#/$defs/semver"
+        },
+        "source": {
+          "type": "string",
+          "enum": ["builtin", "factory", "bay", "git"],
+          "description": "Layer from which the template was resolved."
+        },
+        "stack": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "lang": {
+              "type": "string",
+              "minLength": 1
+            },
+            "framework": {
+              "type": "string",
+              "minLength": 1
+            },
+            "app_type": {
+              "type": "string",
+              "minLength": 1
+            }
+          }
         }
       }
     },

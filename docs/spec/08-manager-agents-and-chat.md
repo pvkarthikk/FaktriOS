@@ -148,6 +148,7 @@ All communication between a Factory Manager and a Bay Manager (or between two Fa
 
 | `type` | Direction | Purpose |
 | --- | --- | --- |
+| `create_bay` | FM → BM | Register a newly created Bay (from a template/interview) and hand ownership to its new Bay Manager (F19). |
 | `configure_bay` | FM → BM | Propose or apply non-secret configuration changes to the Bay (triggers, harness defaults, budgets, policy overlays). |
 | `configure_handoff` | FM → BM | Add, update, or remove a `deps[]` binding, reaction mode (`notify`/`approve`/`auto`), `input_schema`, or `map`. |
 | `query_status` | FM → BM | Request current run status, inputs, outputs, triggers, pending approvals, or recent errors. |
@@ -253,8 +254,9 @@ CREATE TABLE manager_messages (
 
 ---
 
-## 5. Manager Operational Capabilities (F6, F7, F8, F14)
+## 5. Manager Operational Capabilities (F6, F7, F8, F14, F19)
 
+- **Guided Bay Creation & Configuration Interviews (F19):** The **Factory Manager** interviews users step-by-step to create and wire new Bays (using shipped or user-supplied factory templates across languages, frameworks, and app types), previews a validated `faktri.yml` diff, and delegates ownership via `create_bay`. Each **Bay Manager** also interviews users directly to configure or evolve its own Bay using bay/factory/built-in templates. See [11 — Bay Templates & Guided Onboarding](11-bay-templates-and-onboarding.md).
 - **Receipt Rollup Summaries (F6):** Bay Managers report live `"X of Y dependents green"` receipt status for every release/deploy; Factory Managers summarize cross-bay rollups directly in chat.
 - **Withdrawal Coordination (F7):** Operators can ask the Factory Manager (or owning Bay Manager) to draft a `withdraw` envelope pulling a faulty release — showing every downstream bay that will cancel queued deliveries or run `role: rollback`.
 - **Cascade Preview in Chat (F8):** Asking *"what happens if `payments-api` releases v2.5.0?"* runs read-only `faktri plan` and renders an inline Cascade Preview card listing triggered bays, `when` skips, pauses, and required approvals.
