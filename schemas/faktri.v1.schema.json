@@ -14,6 +14,9 @@
     "bay": {
       "$ref": "#/$defs/bay"
     },
+    "manager": {
+      "$ref": "#/$defs/manager"
+    },
     "harnesses": {
       "type": "object",
       "description": "Named harness configurations available to stages in this bay's flow.",
@@ -476,6 +479,42 @@
           "type": "boolean",
           "default": true,
           "description": "Scrub known secret values from logs, handoff payloads, and remote status reports."
+        }
+      }
+    },
+    "manager": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional configuration for the Bay Manager agent that owns this bay, knows its live status/inputs/outputs/triggers, and communicates with users and the Factory Manager.",
+      "properties": {
+        "harness": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Harness or adapter powering this Bay Manager agent (e.g. `claude-code`, `codex`, or custom plugin)."
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Model identifier used by this Bay Manager agent."
+        },
+        "instructions": {
+          "type": "string",
+          "description": "Bay-specific domain instructions, guardrails, and persona for the Bay Manager."
+        },
+        "chat_channels": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          },
+          "uniqueItems": true,
+          "description": "External chat surfaces bridged to this Bay Manager (e.g. `slack:#payments-releases`)."
+        },
+        "autonomy": {
+          "type": "string",
+          "enum": ["assist", "supervised", "autonomous"],
+          "default": "supervised",
+          "description": "Controls whether the Bay Manager only drafts proposals (`assist`), asks confirmation before mutations/triggers (`supervised`), or executes permitted bay operations automatically (`autonomous`)."
         }
       }
     }

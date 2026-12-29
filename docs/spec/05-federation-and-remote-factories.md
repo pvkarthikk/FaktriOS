@@ -2,7 +2,7 @@
 
 FaktriOS allows one **Host Factory** (e.g., an engineer's workstation or team hub) to pair with, configure (with explicit consent), trigger, and aggregate reports from **Remote Factories** running on other PCs, LAN build boxes, Tailscale peers, or cloud VMs.
 
-Every Factory remains sovereign: local secrets never leave the node, and remote actions are strictly governed by scoped capabilities and per-bay `policy`.
+Every Factory remains sovereign: federation operates strictly **Factory Manager ↔ External Factory Manager**. Remote Factory Managers never bypass the local Factory Manager to talk directly to local Bay Managers, local secrets never leave the node, and remote actions are strictly governed by scoped capabilities and per-bay `policy`.
 
 ---
 
@@ -52,6 +52,7 @@ All peer credentials, pinned TLS fingerprints, and Ed25519 public keys are store
 | `/v1/federation/health` | `GET` | `readonly` | Factory version, uptime, active run count, disk/queue stats. |
 | `/v1/federation/runs` | `GET` | `readonly` | List recent and active runs with status and stage summaries. |
 | `/v1/federation/runs/{id}/logs` | `GET` | `readonly` | Fetch scrubbed logs for a specific run (or stream via WS). |
+| `/v1/federation/messages` | `POST` | `readonly` or `chat` | Exchange `faktri.msg/v1` inter-manager messages and `federated_chat_relay` threads between Factory Managers. |
 | `/v1/federation/bays/{id}/trigger` | `POST` | `trigger` | Start a run on a bay where `policy.allow_remote_trigger == true`. |
 | `/v1/federation/bays/{id}/config` | `PATCH` | `configure` | Push non-secret config overrides where `policy.allow_remote_config == true`. |
 | `/v1/federation/handoffs` | `POST` | `handoff` | Deliver a signed `faktri.handoff/v1` envelope to matching Dependent Bays. |
@@ -68,6 +69,7 @@ A remote peer's effective permission is the **intersection** of:
 | Scope | Allowed Operations | Local Consent Required |
 | --- | --- | --- |
 | `readonly` | Sync catalog, receive heartbeats, view runs, tail scrubbed logs, view ledger metadata | Granted at pairing |
+| `chat` | Relay user chat messages to/from the remote **External Factory Manager** (`federated_chat_relay`) | Granted at pairing |
 | `handoff` | Deliver signed `HandoffEnvelope` payloads to Dependent Bays declaring that remote Provider Bay in `deps:` | Dependency link must exist in `deps:` |
 | `trigger` | Trigger manual/remote runs on a remote Bay | `policy.allow_remote_trigger: true` |
 | `configure` | Apply non-secret config overrides (e.g., toggle triggers, adjust `debounce`, override harness `model`, update non-secret `env`) | `policy.allow_remote_config: true` |

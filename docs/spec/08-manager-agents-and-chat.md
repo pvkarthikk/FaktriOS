@@ -1,0 +1,247 @@
+# 08 — Manager Agents & Chat UI
+
+FaktriOS adds an explicit **hierarchical Manager Agent layer** above deterministic execution and typed handoffs. Instead of forcing humans to juggle raw YAML files, scattered terminal logs, and cross-repo webhooks, every Factory and every Bay is staffed by a dedicated Manager Agent — with a unified **Chat UI for all managers**.
+
+---
+
+## 1. Communication Hierarchy & Ownership Boundaries
+
+FaktriOS enforces a strict chain of command so responsibility, context, and blast radius stay cleanly separated:
+
+```mermaid
+flowchart TB
+    User["User / Operator"]
+    ExtFM["External Factory Manager (remote factory)"]
+
+    subgraph LocalFactory["Local Factory (laptop-main)"]
+        FM["Factory Manager (1 per Factory)"]
+
+        subgraph Bay1["Bay: payments-api"]
+            BM1["Bay Manager (payments-api)"]
+            B1Flow["Flow: stages, harnesses, gates, outputs"]
+            BM1 --> B1Flow
+        end
+
+        subgraph Bay2["Bay: web-app"]
+            BM2["Bay Manager (web-app)"]
+            B2Flow["Flow: stages, harnesses, gates, outputs"]
+            BM2 --> B2Flow
+        end
+    end
+
+    User <-->|"Chat / CLI / Web UI"| FM
+    User <-->|"Direct bay chat"| BM1
+    User <-->|"Direct bay chat"| BM2
+    FM <-->|"Federation protocol (HTTPS/WS)"| ExtFM
+    FM <-->|"Inter-manager messages (faktri.msg/v1)"| BM1
+    FM <-->|"Inter-manager messages (faktri.msg/v1)"| BM2
+    B1Flow -. "Typed release handoff (routed via daemon)" .-> BM2
+```
+
+### 1.1 Factory Manager (1 per Factory)
+
+- **Scope:** Factory-wide orchestrator and diplomat.
+- **Talks ONLY to:**
+  1. **Users** (direct chat via CLI, local Web UI, or bridged external chat channels).
+  2. **Local Bay Managers** (delegates all bay-level actions and receives bay reports).
+  3. **External Factory Managers** (paired remote factories over the federation protocol).
+- **Responsibilities:**
+  - Registers, creates, and configures Bays by sending configuration requests to their Bay Managers.
+  - Wires cross-bay dependencies (`deps[]`), handoff triggers, reaction modes (`notify`, `approve`, `auto`), and schema compatibility checks.
+  - Answers factory-wide questions ("which bays are blocked?", "what happens if `payments-api` releases a breaking change?").
+  - Coordinates multi-bay rollouts and relays requests/reports with External Factory Managers.
+- **Hard Boundary:** The Factory Manager **never** bypasses a Bay Manager to directly invoke raw stages, run shell/agent harnesses inside a Bay, or edit a Bay's workspace state.
+
+### 1.2 Bay Manager (1 per Bay)
+
+- **Scope:** Authoritative owner of a single Bay.
+- **Talks to:**
+  1. **Users** directly (bay-scoped chat via CLI, Web UI, or `manager.chat_channels`).
+  2. **Its local Factory Manager** (receives config/handoff directives and reports status upward).
+- **Owns & Knows:**
+  - Its Bay's `faktri.yml`, stages, harnesses, workspaces, budgets, and local policy.
+  - Live **run status**, active/queued/failed runs, and scrubbed stage logs.
+  - **Inputs**, **outputs**, and emitted/received `HandoffEnvelope` payloads.
+  - **Handoff triggers**, upstream dependency health, pending approvals, and contract mismatches.
+- **Hard Boundary:** A Bay Manager **never** communicates directly with External Factory Managers or reaches into sibling Bays outside typed handoffs and coordination through the Factory Manager.
+
+---
+
+## 2. Manager Configuration & Autonomy Levels
+
+### 2.1 Factory Manager Configuration (`~/.faktri/config.toml`)
+
+Configured once per Factory node:
+
+```toml
+[manager]
+harness = "claude-code"
+model = "claude-sonnet-4-6"
+autonomy = "supervised"
+chat_channels = ["slack:#factory-ops"]
+instructions = "Coordinate bays safely, summarize cross-bay blast radius before changing handoffs, and always escalate breaking contract changes."
+```
+
+### 2.2 Bay Manager Configuration (`faktri.yml`)
+
+Each Bay may customize its own Bay Manager using the optional top-level `manager:` block (validated by [schemas/faktri.v1.schema.json](../../schemas/faktri.v1.schema.json)):
+
+```yaml
+manager:
+  harness: claude-code
+  model: claude-sonnet-4-6
+  autonomy: supervised
+  instructions: |
+    You own the payments-api bay. Track OpenAPI compatibility closely and
+    flag breaking schema changes before release.
+  chat_channels:
+    - slack:#payments-releases
+```
+
+If omitted, the Bay inherits a default Bay Manager backed by the Factory's default manager harness and `autonomy: supervised`.
+
+### 2.3 Autonomy Levels
+
+| Level | Allowed Without Confirmation | Requires User Confirmation |
+| --- | --- | --- |
+| `assist` | Read status, inspect inputs/outputs/logs, validate manifests, check contracts, draft config diffs and messages | Every config change, run trigger, handoff dispatch, or approval decision |
+| `supervised` *(default)* | All `assist` actions plus non-destructive diagnostics and dry-runs | Mutating `faktri.yml`/overrides, starting `release`/`deploy`, changing handoff links, approving gates |
+| `autonomous` | Executes permitted bay operations, retries, and non-breaking config adjustments within local `policy` | Any action touching `role: gate`, breaking contract changes, or disabled `policy.allow_remote_*` flags |
+
+> **Non-bypassable invariant:** Regardless of autonomy level, **neither** the Factory Manager **nor** any Bay Manager can skip deterministic `verify` stages, forge human `role: gate` approvals, bypass `policy.allow_remote_trigger` / `policy.allow_remote_config` consent, or leak secret values across handoffs or chat transcripts.
+
+---
+
+## 3. Inter-Manager Message Protocol (`faktri.msg/v1`)
+
+All communication between a Factory Manager and a Bay Manager (or between two Factory Managers) uses typed, auditable JSON messages persisted in SQLite.
+
+### 3.1 Envelope Structure
+
+```json
+{
+  "msg_version": "faktri.msg/v1",
+  "message_id": "01JGF9M2X4K9...",
+  "correlation_id": "01JGF9M1A8B3...",
+  "from": { "kind": "factory-manager", "factory_id": "laptop-main" },
+  "to": { "kind": "bay-manager", "factory_id": "laptop-main", "bay_id": "web-app" },
+  "type": "configure_handoff",
+  "payload": {
+    "dep_bay": "payments-api",
+    "on": ["release"],
+    "mode": "approve",
+    "map": {
+      "payments_api_version": "$.payload.api_version",
+      "payments_sdk_package": "$.payload.sdk_package"
+    }
+  },
+  "created_at": "2026-12-29T09:10:00Z"
+}
+```
+
+### 3.2 Message Types: `Factory Manager ↔ Bay Manager`
+
+| `type` | Direction | Purpose |
+| --- | --- | --- |
+| `configure_bay` | FM → BM | Propose or apply non-secret configuration changes to the Bay (triggers, harness defaults, budgets, policy overlays). |
+| `configure_handoff` | FM → BM | Add, update, or remove a `deps[]` binding, reaction mode (`notify`/`approve`/`auto`), `input_schema`, or `map`. |
+| `query_status` | FM → BM | Request current run status, inputs, outputs, triggers, pending approvals, or recent errors. |
+| `dispatch_handoff` | FM → BM | Route an incoming validated `HandoffEnvelope` (local or remote) to the owning Bay Manager. |
+| `request_run` | FM → BM | Request that the Bay Manager start a Run (`run`, `release`, or `deploy`) with validated inputs. |
+| `status_report` | BM → FM | Structured snapshot of Bay health, active runs, latest outputs, and dependency states. |
+| `handoff_emitted` | BM → FM | Report that the Bay sealed and emitted a `release` or `deploy` `HandoffEnvelope`. |
+| `approval_needed` | BM → FM | Escalate a paused `gate` stage or `mode: approve` handoff delivery for operator awareness. |
+| `contract_mismatch` | BM → FM | Alert that an incoming or proposed schema change breaks the Bay's `input_schema` or `map`. |
+
+### 3.3 Message Types: `Factory Manager ↔ External Factory Manager`
+
+Relayed over the federated HTTPS/WebSocket link defined in [05 — Federation & Remote Factories](05-federation-and-remote-factories.md):
+
+| `type` | Purpose |
+| --- | --- |
+| `catalog_sync` | Exchange registered Bay metadata, `outputs` schemas, and `policy` consent flags. |
+| `handoff_deliver` | Deliver a signed `faktri.handoff/v1` envelope across factories. |
+| `remote_status_query` | Ask the External Factory Manager for status of its bays, runs, or queues. |
+| `remote_config_propose` | Propose a non-secret config or handoff override (requires `configure` scope + target Bay `policy.allow_remote_config: true`). |
+| `federated_chat_relay` | Relay a user chat message from the local Factory Manager to an External Factory Manager and stream the reply back. |
+
+---
+
+## 4. Chat UI for All Managers
+
+Users can chat directly with **every manager** through one unified experience — CLI first (Phase 1), then the local Web UI (Phase 2).
+
+### 4.1 Reachable Manager Threads
+
+- **Local Factory Manager** (`factory:local`)
+- **Every Local Bay Manager** (`bay:<bay-id>`)
+- **Paired External Factory Managers** (`remote:<factory-id>`, always proxied through the local Factory Manager)
+
+### 4.2 Phase 1 — CLI Chat (`faktri chat`)
+
+| Command | Target |
+| --- | --- |
+| `faktri chat` | Interactive chat session with the local **Factory Manager**. |
+| `faktri chat <bay-id>` | Interactive chat session directly with that Bay's **Bay Manager**. |
+| `faktri chat --factory <remote-id>` | Chat with a paired **External Factory Manager** (relayed via local Factory Manager). |
+| `faktri chat --ask "<prompt>" [--bay <id>] [--factory <id>] [--json]` | One-shot non-interactive query or proposal for scripting/automation. |
+
+In `supervised` mode, proposed mutations print a clean diff preview in the terminal and ask `[y/N]` before calling the underlying daemon API.
+
+### 4.3 Phase 2 — Local Web UI (`faktri ui`) Manager Chat Workspace
+
+- **Manager Switcher Sidebar:** Grouped into **Factory Manager**, **Bay Managers** (local bays), and **External Factory Managers** (paired remote factories), with live online status dots and unread badges for pending approvals, failures, or contract mismatches.
+- **Persistent Conversation Thread:** Full chat history per manager with streaming responses over WebSocket.
+- **Inline Action Cards:** Rich structured cards rendered right inside chat messages:
+  - **Config Diff Card** (proposed `faktri.yml` or override change with **Apply / Cancel** buttons)
+  - **Approval Gate Card** (upstream handoff provenance, contract status, **Approve / Reject** buttons)
+  - **Handoff Envelope Card** (expandable validated JSON payload, SHA-256 & signature badge, **Replay** button)
+  - **Run Progress Card** (live stage statuses, scrubbed log preview, token/USD meter)
+- **Inter-Manager Transcript Inspector:** Dedicated side panel / tab showing real-time `Factory Manager ↔ Bay Manager` and `Factory Manager ↔ External Factory Manager` messages (`faktri.msg/v1`) so users always have full transparency into what managers delegated and reported.
+
+### 4.4 SQLite Persistence Schema
+
+```sql
+CREATE TABLE chat_threads (
+  thread_id    TEXT PRIMARY KEY,
+  manager_kind TEXT NOT NULL CHECK (manager_kind IN ('factory-manager', 'bay-manager', 'external-factory-manager')),
+  factory_id   TEXT NOT NULL,
+  bay_id       TEXT,
+  title        TEXT NOT NULL,
+  created_at   TEXT NOT NULL,
+  updated_at   TEXT NOT NULL
+);
+
+CREATE TABLE chat_messages (
+  message_id   TEXT PRIMARY KEY,
+  thread_id    TEXT NOT NULL REFERENCES chat_threads(thread_id),
+  sender_role  TEXT NOT NULL CHECK (sender_role IN ('user', 'manager', 'system')),
+  sender_id    TEXT NOT NULL,
+  content_md   TEXT NOT NULL,
+  action_card  TEXT, -- optional JSON action card payload
+  created_at   TEXT NOT NULL
+);
+
+CREATE TABLE manager_messages (
+  message_id     TEXT PRIMARY KEY,
+  correlation_id TEXT,
+  from_kind      TEXT NOT NULL,
+  from_factory   TEXT NOT NULL,
+  from_bay       TEXT,
+  to_kind        TEXT NOT NULL,
+  to_factory     TEXT NOT NULL,
+  to_bay         TEXT,
+  msg_type       TEXT NOT NULL,
+  payload_json   TEXT NOT NULL,
+  created_at     TEXT NOT NULL
+);
+```
+
+### 4.5 Local Chat HTTP / WebSocket API
+
+| Endpoint | Method | Purpose |
+| --- | --- | --- |
+| `/api/v1/chats` | `GET` | List all manager chat threads (local Factory Manager, Bay Managers, paired External Factory Managers) with unread counts. |
+| `/api/v1/chats/{manager_id}/messages` | `GET` / `POST` | Fetch message history or send a new user message (or action-card confirmation). |
+| `/api/v1/chats/{manager_id}/stream` | `GET` (WS) | Stream manager replies, action cards, and status updates in real time. |
+| `/api/v1/managers/transcripts` | `GET` | Query audited inter-manager messages (`?correlation_id=`, `?bay_id=`, `?factory_id=`). |

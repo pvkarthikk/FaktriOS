@@ -12,6 +12,7 @@ Unknown top-level keys are rejected (`additionalProperties: false`) so typos are
 | --- | --- | --- | --- |
 | `apiVersion` | `"faktri/v1"` | Yes | Manifest schema version constant. |
 | `bay` | `object` | Yes | Identity, repo metadata, tags, and workspace isolation strategy. |
+| `manager` | `object` | No | Optional Bay Manager agent config (`harness`, `model`, `autonomy`, `instructions`, `chat_channels`). |
 | `harnesses` | `map<slug, Harness>` | No | Named execution adapters available to stages in `flow`. |
 | `triggers` | `Trigger[]` | No | Inbound CLI, Git, webhook, cron, or chat channels that can start this Bay. |
 | `deps` | `Dependency[]` | No | Upstream Provider Bays (local or `<factory>/<bay>`) whose events notify this Bay. |
@@ -131,6 +132,18 @@ When a stage with `role: release` (or `deploy`) finishes successfully, FaktriOS 
   - `allow_remote_config` (default `false`): Remote factories may push non-secret config overrides only when `true`.
   - `max_concurrent_runs` (default `1`): Per-bay concurrency ceiling.
   - `redact_secrets` (default `true`): Scrubs known secret values from logs, handoff payloads, and remote status streams.
+
+### 2.8 `manager`
+
+Optional configuration for the **Bay Manager** agent that owns this Bay, tracks its live status/inputs/outputs/handoff triggers, and communicates with users and the Factory Manager. See [08 — Manager Agents & Chat UI](08-manager-agents-and-chat.md) for the full communication hierarchy and protocol.
+
+| Field | Type | Required | Default | Notes |
+| --- | --- | --- | --- | --- |
+| `harness` | `string` | No | Factory default | Harness/adapter powering this Bay Manager agent (e.g., `claude-code`, `codex`, or custom plugin). |
+| `model` | `string` | No | Harness default | Model identifier for the Bay Manager. |
+| `autonomy` | `"assist" \| "supervised" \| "autonomous"` | No | `"supervised"` | Controls whether changes/triggers require explicit confirmation. Never bypasses `verify`, `gate`, or `policy`. |
+| `instructions` | `string` | No | `""` | Bay-specific domain instructions, guardrails, and persona. |
+| `chat_channels` | `string[]` | No | `[]` | External chat surfaces bridged to this Bay Manager (e.g., `"slack:#payments-releases"`). |
 
 ---
 

@@ -166,3 +166,12 @@ policy:
   allow_remote_config: false
   max_concurrent_runs: 1
   redact_secrets: true
+
+manager:
+  harness: claude-code
+  model: claude-sonnet-4-6
+  autonomy: supervised
+  instructions: |
+    You own the payments-api bay. Track OpenAPI compatibility closely, flag breaking schema changes before release, and coordinate with the Factory Manager and operators on release approvals.
+  chat_channels:
+    - slack:#payments-releases

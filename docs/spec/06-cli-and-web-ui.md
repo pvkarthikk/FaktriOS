@@ -36,6 +36,7 @@ FaktriOS ships **CLI-first (Phase 1)** followed by a **local self-hosted Web UI 
 | `faktri replay` | `<handoff-id> [--bay <bay-id>]` | Re-dispatch an immutable stored `HandoffEnvelope` to a Dependent Bay (or retry a dead-letter delivery). |
 | `faktri status` | `[bay-id] [--approvals] [--dlq] [--remotes]` | Show active runs, pending approvals, dead-letter handoffs, and remote Factory health. |
 | `faktri logs` | `<run-id> [--stage <id>] [--follow]` | Stream or inspect scrubbed stdout/stderr logs for a local or remote run. |
+| `faktri chat` | `[bay-id] [--factory <id>] [--ask <prompt>]` | Chat with the local Factory Manager (default), a Bay Manager (`<bay-id>`), or a paired External Factory Manager (`--factory`). |
 | `faktri daemon` | `start \| stop \| status` | Manage the local FaktriOS daemon (scheduler, webhook listener, outbox/inbox worker, federation stream). |
 | `faktri remote init` | `--id <factory-id> [--listen <addr>] [--scopes <list>]` | Initialize this Factory for incoming federation pairing and print an invite URI. |
 | `faktri remote add` | `<name> <invite-uri>` | Enroll a remote Factory with this Host Factory. |
@@ -55,6 +56,8 @@ The Web UI is a single-page app compiled to static assets and embedded inside th
 
 | View | Key Capabilities |
 | --- | --- |
+| **Manager Chat Workspace** | Unified chat UI for **all managers** — local Factory Manager, every Bay Manager, and paired External Factory Managers — with unread badges, streaming replies, and inline action cards (config diffs, approval gates, handoff envelopes, run progress). |
+| **Inter-Manager Transcript Inspector** | Audited side panel showing live `Factory Manager ↔ Bay Manager` and `Factory Manager ↔ External Factory Manager` (`faktri.msg/v1`) exchanges. |
 | **Multi-Factory Topology DAG** | Interactive graph grouping Bays by Factory node (local + remote), color-coded by live run status; edges labeled with `release`/`deploy` and `notify`/`approve`/`auto`. Click any edge to inspect contract compatibility. |
 | **Bay Flow Inspector** | Visual DAG of a single Bay's stages (`build`, `verify`, `gate`, `release`, `deploy`), configured harnesses, triggers, budgets, active remote overrides, and quick-run form generated from `bay.inputs`. |
 | **Handoff Ledger & Schema Diff Viewer** | Searchable timeline of every emitted and received `HandoffEnvelope`, expandable JSON payload inspector, SHA-256 + Ed25519 verification badge, consumer mapping preview, side-by-side schema diff on compatibility warnings, and one-click **Replay**. |
@@ -80,4 +83,8 @@ Served over a Unix domain socket (`~/.faktri/faktri.sock`) for the CLI and loopb
 | `/api/v1/approvals` | `GET` | Pending approval queue (`gate` stages and `mode: approve` deliveries). |
 | `/api/v1/approvals/{id}/decision` | `POST` | Submit `{ decision: "approve" \| "reject", note }`. |
 | `/api/v1/remotes` | `GET` / `POST` | List or pair remote Factories. |
+| `/api/v1/chats` | `GET` | List all manager chat threads (local Factory Manager, Bay Managers, paired External Factory Managers). |
+| `/api/v1/chats/{manager_id}/messages` | `GET` / `POST` | Fetch conversation history or send a message / action-card confirmation. |
+| `/api/v1/chats/{manager_id}/stream` | `GET` (WS) | Stream manager replies and inline action cards in real time. |
+| `/api/v1/managers/transcripts` | `GET` | Query audited `faktri.msg/v1` inter-manager message transcripts. |
 | `/api/v1/events` | `GET` (WS) | Unified live event bus pushing run updates, log lines, approvals, handoffs, and heartbeats to the UI/CLI. |

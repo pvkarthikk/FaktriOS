@@ -17,27 +17,45 @@ Modern software delivery spans multiple repositories, services, packages, and ma
 
 ```mermaid
 flowchart LR
+    User["User / Operator"]
+
     subgraph HostFactory["Factory (host: laptop-main)"]
+        FM["Factory Manager"]
+        BMA["Bay Manager (payments-api)"]
+        BMB["Bay Manager (web-app)"]
         BayA["Bay: payments-api (provider)"]
         BayB["Bay: web-app (dependent / parent)"]
         Ledger["SQLite Ledger + Outbox/Inbox"]
+
+        FM <-->|"faktri.msg/v1"| BMA
+        FM <-->|"faktri.msg/v1"| BMB
+        BMA --> BayA
+        BMB --> BayB
         BayA -- "release handoff (faktri.handoff/v1)" --> Ledger
-        Ledger -- "mode: approve" --> BayB
+        Ledger -- "mode: approve" --> BMB
     end
 
     subgraph RemoteFactory["Remote Factory (build-box)"]
+        ExtFM["External Factory Manager"]
+        BMC["Bay Manager (design-tokens)"]
         BayC["Bay: design-tokens (provider)"]
+        ExtFM <-->|"faktri.msg/v1"| BMC
+        BMC --> BayC
     end
 
-    BayC -- "HTTPS/WS signed handoff (mode: auto)" --> Ledger
-    BayB -. "declares deps: payments-api, build-box/design-tokens" .-> BayA
-    BayB -. "cross-factory dep" .-> BayC
+    User <-->|"Chat / CLI / Web UI"| FM
+    User <-->|"Direct bay chat"| BMA
+    User <-->|"Direct bay chat"| BMB
+    FM <-->|"HTTPS/WS federation"| ExtFM
+    BayC -- "signed handoff (mode: auto)" --> Ledger
 ```
 
 | Entity | Responsibility | Lifecycle / Persistence |
 | --- | --- | --- |
 | **Factory** | Local daemon hosting a registry of Bays, credentials, SQLite ledger, HTTP/WS API, and remote peer table. Identified by a unique `factory_id` slug and Ed25519 keypair. | Persistent node config (`~/.faktri/config.toml` or `$FAKTRI_HOME`). |
-| **Bay** | A single repo/project directory containing `faktri.yml`. Owns its `harnesses`, `triggers`, `deps`, `inputs`, `outputs`, `flow`, `notifications`, and `policy`. | Registered in a Factory; version-controlled in Git. |
+| **Factory Manager** | Single manager agent per Factory. Configures Bays and cross-bay handoffs; talks **only** to users, local Bay Managers, and external Factory Managers (never bypasses Bay Managers to run stages directly). | Configured in `~/.faktri/config.toml`; messages stored in SQLite. |
+| **Bay** | A single repo/project directory containing `faktri.yml`. Owns its `manager`, `harnesses`, `triggers`, `deps`, `inputs`, `outputs`, `flow`, `notifications`, and `policy`. | Registered in a Factory; version-controlled in Git. |
+| **Bay Manager** | Dedicated owner agent per Bay. Owns its Bay, knows live status/inputs/outputs/handoff triggers, and talks directly to users and its Factory Manager (never directly to external Factory Managers). | Configured via `manager:` in `faktri.yml` (or inherited default). |
 | **Flow** | A directed acyclic graph (DAG) of **Stages** executed during a Run. | Defined in `faktri.yml`. |
 | **Stage** | One unit of work with a `role` (`build`, `verify`, `gate`, `release`, `deploy`) executed by a **Harness**. | Defined in `faktri.yml`; recorded per Run. |
 | **Harness** | Execution adapter translating a Stage invocation into a deterministic command, container run, agent session, or human gate pause. | Built-in or external JSON-RPC plugin. |

@@ -166,3 +166,12 @@ policy:
   allow_remote_config: true
   max_concurrent_runs: 2
   redact_secrets: true
+
+manager:
+  harness: codex
+  model: o4-mini
+  autonomy: supervised
+  instructions: |
+    You own the web-app bay. Monitor incoming handoffs from payments-api and build-box/design-tokens, summarize impact before approval, and report build/preview status to users and the Factory Manager.
+  chat_channels:
+    - slack:#web-app-deploys
