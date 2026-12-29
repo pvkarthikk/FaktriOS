@@ -16,6 +16,7 @@ FaktriOS decouples **orchestration** (DAGs, typed handoffs, gates, ledger) from 
 | `claude-code` | Agentic coding via Claude Code CLI | Passes static trusted `prompt`, out-of-band structured `data_payload`, `model`, and sandboxed workspace path; parses token/cost telemetry (S2, S3). |
 | `codex` | Agentic coding via Codex CLI | Passes static trusted `prompt`, out-of-band structured `data_payload`, `model`, and sandboxed workspace path; parses usage telemetry (S2, S3). |
 | `openhands` | Agentic coding via OpenHands runner | Drives OpenHands CLI/API inside the mandatory container/OS sandbox (S3). |
+| `acp` | Any agent that speaks the Agent Client Protocol (G13) | FaktriOS is the ACP client; the agent runs as a sandboxed stdio subprocess (see 1.3). |
 | `custom` | User-supplied runner or built-in extension (e.g., `builtin/human-gate`) | Communicates over the stdio JSON-RPC Harness Adapter Protocol below. |
 
 ### 1.2 Custom Harness Adapter Protocol (stdio JSON-RPC 2.0)
@@ -32,6 +33,25 @@ Any executable implementing this newline-delimited JSON-RPC 2.0 protocol can be 
 | Result | Plugin → Daemon (response) | `{ status: "succeeded" \| "failed" \| "canceled", exit_code, summary, usage, artifacts: [] }`. |
 
 Secrets referenced in `stage.secrets` are restricted to **deterministic stages by default** (agentic stages require `allow_agent_secrets: true`, admin factory ceiling, and `faktri policy approve`, **S10**), injected solely into the child process environment map (`env`), never written to disk by the daemon, and automatically scrubbed from logs, prompts, `data_payload`, `repair-feedback.json`, chat history, and outbound notifications (**S11**). Non-`builtin/*` custom plugins MUST match `plugin_sha256`, Docker images MUST be `@sha256:` digest-pinned, and harness `type` values are restricted by `[security.ceilings].allowed_harness_types` (**S14**). Model providers are validated against `policy.allowed_model_providers` (**S11**). External handoff/trigger data is **never** interpolated into `command` or `prompt` — it arrives strictly in `data_payload` and read-only `.faktri/run-context/inputs.json` (`$FAKTRI_INPUT_FILE`, S2).
+
+### 1.3 Any-Agent Harness via the Agent Client Protocol (`type: acp`, G13)
+
+Instead of one adapter per tool, a stage can use **any agent that implements the [Agent Client Protocol](https://agentclientprotocol.com)** (JSON-RPC 2.0 over stdio; created by Zed and JetBrains, Apache-2.0). Protocol facts below were checked against the published v1 spec on 2026-12-29; `acp.protocol_version` is pinned to `1`.
+
+| Step | ACP message | FaktriOS behavior |
+| --- | --- | --- |
+| Spawn | (stdio subprocess) | Start `command` + `args` **inside the stage sandbox** (S3, N1). Binary pinned by `plugin_sha256` or image digest (S14). Newline-delimited JSON only on stdout; stderr goes to scrubbed logs. |
+| Handshake | `initialize` | Send `protocolVersion: 1` and `clientCapabilities` (`fs.readTextFile`/`writeTextFile` per `capabilities.fs`, `terminal` per `capabilities.terminal`). Fail `acp_version_mismatch` if the agent answers with another version. Unsupported agent methods get JSON-RPC `-32601`. |
+| Auth | `authenticate` (if required) | Only for the harness `provider`, using the S10 brokered credential path; no other secrets. |
+| Session | `session/new` | `cwd` = the stage worktree path inside the sandbox; `mcpServers: []` unless `forward_mcp_servers: true` (the FaktriOS MCP server on `7422` is **never** forwarded, N2). |
+| Work | `session/prompt` | Content blocks: (1) static trusted `prompt`; (2) a separate block labeled **untrusted data** with `data_payload` and the path of read-only `inputs.json` (S2). |
+| Stream | `session/update` | Map message chunks to scrubbed logs, `tool_call`/`tool_call_update` to a stage activity timeline, usage updates to `harness.usage` budgets (S19). |
+| Permission | `session/request_permission` | **Answered by policy, never forwarded to a human or chat.** In-policy requests get `allow_once`; everything else gets `reject_once`. `allow_always` is never granted. |
+| File access | `fs/read_text_file`, `fs/write_text_file` | Served by the daemon, confined to the worktree (S15). Writes to `immutable_paths` fail the stage `immutable_path_modified` (S4); `protected_paths` edits queue the usual diff approval (N5). |
+| Shell | `terminal/*` | Off by default. When enabled, runs only in the stage sandbox under that role's `network_by_role` rules. |
+| End | `stopReason` | `end_turn` → succeeded; `cancelled` → canceled; `max_tokens`, `max_turn_requests`, `refusal` → failed with `acp_stop_<reason>`. Cancel sends `session/cancel`, then `SIGTERM` after a grace period. |
+
+`acp.permission_policy`: `deny-all` (read-only inspection is also denied), `allow-workspace-reads`, or `allow-workspace-edits` *(default)*. The harness type `acp` must be listed in `[security.ceilings].allowed_harness_types` (S14); raising the policy, enabling `terminal`, or forwarding MCP servers is a privilege escalation (S5). Conformance is tested against at least two independent ACP agents in M2.
 
 ---
 
@@ -181,9 +201,20 @@ Each trigger configured in `bay.triggers[]` emits a normalized `TriggerEvent` to
 | `webhook` | Generic HMAC-SHA256-signed HTTP POST `/v1/webhooks/<bay>/<trigger>` | Custom JSON payload |
 | `cron` | Built-in daemon scheduler (UTC or configured TZ) | `schedule` |
 | `slack` / `discord` / `telegram` | Bot webhook or Socket Mode/long-poll adapter (no public port required) | `mention`, `command`, `approval_action` |
+| `github-issue` / `jira` / `linear` | Signed tracker webhook or polling fallback (G11, see 7.1.1) | `labeled`, `assigned`, `issue_transitioned`, `status_changed` |
 | `bay-handoff` | Internal ledger dispatch or remote federation endpoint | `release`, `deploy` (wired via `deps[]`) |
 
 If `bay.inputs` is defined, non-handoff trigger payloads are validated against `bay.inputs` before queueing the Run. Trigger payloads are written to read-only `.faktri/run-context/inputs.json` and **never** pasted into `command` or `prompt` (S2).
+
+#### 7.1.1 Tracker Intake & Write-Back (`github-issue`, `jira`, `linear`, G11)
+
+A ticket can start a run, and the result is written back to the ticket.
+
+- **Configuration:** `triggers[].tracker { project, labels[], statuses[], allowed_reporters[], writeback { pr_link, receipt, transition_to } }`. Example: the label `faktri` on `acme/payments-api#512` queues a run.
+- **Intake:** The daemon verifies the webhook signature (or polls under `svc_tracker:<bay>:<trigger>`), checks the reporter against `allowed_reporters` (mapped to Factory principals; others are ignored and audited as `tracker_ignored`), de-duplicates by ticket key + event ID, and emits a `TriggerEvent` with `type: "tracker"`. Runs default to `queue` mode (F21).
+- **Data, not instructions (S2, N10):** Ticket title, body, labels, and comments are **untrusted tainted data** written to `.faktri/run-context/inputs.json` under `ticket { key, url, title, body, labels, reporter }`. They are truncated to `max_tracker_body_bytes` and never interpolated into `command` or `prompt`. `bay.inputs` must allow a `ticket` object or the trigger fails validation.
+- **Write-back:** The daemon posts a short daemon-composed comment with the **PR link** when `land` opens the PR, and the **receipt summary** at the end (`succeeded`/`failed`, release tag, release badge). It can optionally transition the ticket (`transition_to`) when the PR merges. Text is redacted (S11) and never contains payloads, logs, or model output.
+- **Scope:** GitHub Issues ships in `v1-core`; Jira and Linear adapters are `later` (same contract).
 
 ### 7.2 Outbound Notification Routing
 

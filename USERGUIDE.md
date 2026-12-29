@@ -207,6 +207,134 @@ Simulation run sim-20261229-0011 started (no real handoffs, receipts, or PR merg
 Simulation completed cleanly. Use faktri logs sim-20261229-0011 for full output.
 ```
 
+### 10-Minute CI-Only Tryout (No Daemon, No Agents — G1, G2)
+
+Before installing the daemon or enabling agents, validate contracts and preview cascades directly in GitHub Actions or GitLab CI using your existing OpenAPI/protobuf/GraphQL/TypeScript specs:
+
+```bash
+$ faktri check-contracts --ci --manifests "./**/faktri.yml" --format github
+::notice file=examples/payments-api/faktri.yml::payments-api -> web-app contract PASS (adapter: openapi, breaking_changes: true)
+
+$ faktri plan --ci --manifests "./**/faktri.yml" --bay payments-api --event release
+Cascade preview for payments-api (event: release)
+  1. payments-api  [run]      build -> verify -> land -> preflight -> release
+  2. web-app       [approve]  adapter: openapi (migration brief attached)
+                              (note: web-app also watches external npm dep stripe-sdk)
+```
+
+### Run Downstream Pre-Flight & Inspect Migration Brief (G3, G5)
+
+Before publishing a breaking release, verify every dependent against the release candidate and inspect the attached migration brief:
+
+```bash
+$ faktri preflight payments-api --output release
+Running downstream pre-flight for payments-api (release candidate 2.4.0)...
+  [1/1] web-app  (sync-deps -> verify-build)  PASS  38.4s
+Pre-flight scorecard: 1 of 1 dependents pass (attached to release gate).
+
+Migration brief (breaking: true, adapter: openapi):
+  - endpoint_changed: POST /v2/charges
+    Before: header Idempotency-Key optional
+    After : header Idempotency-Key required (400 on missing header)
+```
+
+### Across Repos: Linked Changes, Staged Rollout & PR Impact (G6, G7, G8)
+
+One change that spans two repos, tracked as a **change set**:
+
+```bash
+$ faktri changeset create --title "Require Idempotency-Key" --bays payments-api,web-app
+Change set cs_01JGF8Z4 created (2 bays, merge order: payments-api -> web-app)
+  payments-api  run-20261229-0042  PR #418  verify PASSED   awaiting bundle review
+  web-app       run-20261229-0044  PR #842  verify PASSED   awaiting bundle review
+  pre-flight (set heads together): 1 of 1 dependents pass
+
+$ faktri approve apr_9001 --note "Reviewed both PRs"
+Approved change_set_review apr_9001 (bound to 2 member digests).
+  merged payments-api#418 -> checks green -> merged web-app#842
+  Releases were held until both merged; emitting handoffs in dependency order.
+```
+
+If `web-app#842` had failed after `payments-api#418` merged, no release would be emitted, the remaining PR would be held, and a **revert PR draft** would wait for your approval.
+
+Release to one dependent first and let receipts decide (illustrated for a provider with three dependents):
+
+```bash
+$ faktri rollout payments-api status --release v2.4.0
+Rollout v2.4.0 (staged, auto_withdraw: on, max_failed: 1)
+  wave canary  [web-app]   delivered  receipt: succeeded  soak 30m done
+  wave rest    [mobile-app, admin-ui]  continuing now (2 bays)
+```
+
+If a receipt in a wave fails, the rest is stopped and a `withdraw` event is sent to the bays already notified.
+
+The provider's pull request shows the blast radius before merge:
+
+```markdown
+<!-- faktri-impact -->
+### FaktriOS impact: payments-api#418
+| Dependent | Result | Detail |
+| --- | --- | --- |
+| web-app | breaking | POST /v2/charges now requires header `Idempotency-Key` |
+| admin-ui | ok | no affected symbols |
+Required approvals: 2 · Release badge after merge: pending
+```
+
+### Trust & Standards: Attestation, Trace, Badge (G9, G10, G14)
+
+```bash
+$ faktri attest export 01JGF9A8M3K2Q7W9X5Z1B4C6D8 --format in-toto-slsa-v1 --out release.intoto.jsonl
+Wrote DSSE-signed in-toto Statement v1 (predicateType slsa.dev/provenance/v1, key ed25519:laptop-main:2026-01)
+$ faktri attest verify release.intoto.jsonl
+Signature OK · subjects: 2 · builder: faktri://laptop-main (no SLSA level claimed)
+
+$ faktri trace run-20261229-0042
+cascade 4bf92f35... (3 spans per bay, 1 receipt)
+  payments-api   run-20261229-0042     4m51s  $0.42
+  └ handoff -> web-app approve wait      2m10s
+    web-app      run-20261229-0058     3m08s  $0.19
+    └ receipt: succeeded
+
+$ faktri badge payments-api --release v2.4.0
+payments-api v2.4.0 · 1 of 1 dependents green
+```
+
+### Reach: Tickets, Discovery & Any Agent (G11, G12, G13)
+
+Label a GitHub issue `faktri` and a run starts. The PR link and the result come back as ticket comments:
+
+```text
+acme/payments-api#512  [label added: faktri by karthik]
+  faktri: queued run-20261229-0061 (queue position 1)
+  faktri: PR opened https://github.com/acme/payments-api/pull/431
+  faktri: succeeded · release v2.4.1 · 1 of 1 dependents green
+```
+
+Let FaktriOS propose your dependency wiring:
+
+```bash
+$ faktri discover --all
+Proposals (nothing written):
+  1. web-app  -> payments-api  (alias payments, on: release, mode: notify)  confidence: high
+       evidence: apps/web-app/package.json:23 "@acme/payments-sdk" published by payments-api
+  2. admin-ui -> payments-api  (alias payments, on: release, mode: notify)  confidence: medium
+       evidence: apps/admin-ui/package.json:19 (version match only)
+Review a diff with: faktri discover --bay web-app --apply
+```
+
+Use any agent that speaks the Agent Client Protocol:
+
+```yaml
+harnesses:
+  any-agent:
+    type: acp
+    command: /opt/agents/acp-agent
+    plugin_sha256: 7d3f1a9c5b2e8f4a6c0d9e1b3a5c7f2e4d6b8a0c1e3f5a7b9d2c4e6f8a0b1c3d
+    provider: openai
+    acp:
+      permission_policy: allow-workspace-edits   # answered by policy, never by a chat prompt
+```
+
 ---
 
 ## 4. Run a Bay End-to-End (Repair Loop, Landing PR, Approval & Receipt)
@@ -550,5 +678,5 @@ With `--bay web-app`, the MCP session has least-privilege access only to `web-ap
 ## Next Steps
 
 - [README.md](README.md) — High-level pitch and overview
-- [Specification Index (`docs/spec/README.md`)](docs/spec/README.md) — Full architecture, schemas, security controls (S1–S20), and features (F1–F21)
+- [Specification Index (`docs/spec/README.md`)](docs/spec/README.md) — Full architecture, schemas, security controls (S1–S21), features (F1–F21), and adoption/verification capabilities (G1–G14)
 - [Reference Examples (`examples/`)](examples/) — Complete `faktri.yml` manifests, handoff envelope, receipt, template, and evolution proposal samples

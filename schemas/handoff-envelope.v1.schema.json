@@ -124,6 +124,11 @@
           "minLength": 1,
           "description": "Release tag (e.g. `v2.4.0`) if applicable."
         },
+        "external": {
+          "type": "boolean",
+          "default": false,
+          "description": "True when synthesized by an external watcher for an unmanaged upstream repo/package without `faktri.yml` (G4)."
+        },
         "landing": {
           "type": "object",
           "additionalProperties": false,
@@ -167,6 +172,16 @@
           "type": "string",
           "pattern": "^[0-9a-f]{64}$",
           "description": "Hex-encoded SHA-256 digest of the canonicalized JSON representation of `payload`."
+        },
+        "adapter_kind": {
+          "type": "string",
+          "enum": ["json-schema", "openapi", "protobuf", "graphql", "ts-types"],
+          "description": "Contract format adapter that produced or validated the output contract (G2)."
+        },
+        "spec_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$",
+          "description": "Hex-encoded SHA-256 digest of the source adapter spec file (e.g., `api/openapi.yaml`, G2)."
         }
       }
     },
@@ -174,13 +189,54 @@
       "type": "object",
       "description": "Structured, secret-free JSON payload validated against the producer's declared output schema."
     },
+    "migration_brief": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["breaking", "summary"],
+      "description": "Structured migration note carrying what changed, before/after examples, and schema diff (treated as untrusted data, G5).",
+      "properties": {
+        "breaking": {
+          "type": "boolean"
+        },
+        "summary": {
+          "type": "string",
+          "minLength": 1
+        },
+        "adapter_kind": {
+          "type": "string",
+          "enum": ["json-schema", "openapi", "protobuf", "graphql", "ts-types"]
+        },
+        "schema_diff": {
+          "type": "string"
+        },
+        "changes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["kind", "symbol", "impact"],
+            "properties": {
+              "kind": { "type": "string", "minLength": 1 },
+              "symbol": { "type": "string", "minLength": 1 },
+              "impact": {
+                "type": "string",
+                "enum": ["breaking", "non-breaking", "deprecation"]
+              },
+              "before": { "type": "string" },
+              "after": { "type": "string" },
+              "guidance": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
     "provenance": {
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "trigger_type": {
           "type": "string",
-          "enum": ["cli", "git", "webhook", "cron", "slack", "discord", "telegram", "bay-handoff", "remote"],
+          "enum": ["cli", "git", "webhook", "cron", "slack", "discord", "telegram", "bay-handoff", "remote", "external-watch", "tracker"],
           "description": "What initiated the producing run."
         },
         "stages": {
@@ -208,6 +264,70 @@
                 "description": "Total execution rounds including any verify-to-build repair loops."
               },
               "duration_ms": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        "trace": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["trace_id"],
+          "description": "W3C trace context for the cascade; trace_id is derived from source.root_run_id so every hop joins one OpenTelemetry trace (G10).",
+          "properties": {
+            "trace_id": { "type": "string", "pattern": "^[0-9a-f]{32}$" },
+            "span_id": { "type": "string", "pattern": "^[0-9a-f]{16}$" }
+          }
+        },
+        "change_set": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["id", "position", "total"],
+          "description": "Membership in a linked change set spanning several bays (G6).",
+          "properties": {
+            "id": { "type": "string", "minLength": 1 },
+            "position": { "type": "integer", "minimum": 1 },
+            "total": { "type": "integer", "minimum": 2 },
+            "linked_prs": { "type": "array", "items": { "type": "string", "format": "uri" } }
+          }
+        },
+        "rollout": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["wave", "wave_count"],
+          "description": "Position of this delivery in a staged rollout (G7).",
+          "properties": {
+            "wave": { "type": "string", "minLength": 1 },
+            "wave_index": { "type": "integer", "minimum": 1 },
+            "wave_count": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "preflight": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["total_dependents", "passed", "failed", "skipped", "summary", "results"],
+          "description": "Pre-release downstream pre-flight verification scorecard across dependent bays (G3).",
+          "properties": {
+            "total_dependents": { "type": "integer", "minimum": 0 },
+            "passed": { "type": "integer", "minimum": 0 },
+            "failed": { "type": "integer", "minimum": 0 },
+            "skipped": { "type": "integer", "minimum": 0 },
+            "summary": { "type": "string", "minLength": 1 },
+            "results": {
+              "type": "array",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["bay", "status"],
+                "properties": {
+                  "bay": { "type": "string", "minLength": 1 },
+                  "status": {
+                    "type": "string",
+                    "enum": ["passed", "failed", "skipped", "timed_out"]
+                  },
+                  "duration_ms": { "type": "integer", "minimum": 0 },
+                  "rounds": { "type": "integer", "minimum": 1 },
+                  "error_code": { "type": "string" }
+                }
+              }
             }
           }
         },

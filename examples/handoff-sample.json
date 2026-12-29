@@ -29,13 +29,27 @@
   "contract": {
     "schema_id": "https://faktrios.dev/examples/payments-api/release.schema.json",
     "schema_version": "1.2.0",
-    "payload_sha256": "8d9b2d3b1e4b3c0e2a8d8f7e6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8c7b"
+    "payload_sha256": "8d9b2d3b1e4b3c0e2a8d8f7e6c5b4a3f2e1d0c9b8a7f6e5d4c3b2a1f0e9d8c7b",
+    "adapter_kind": "openapi"
   },
   "payload": {
     "api_version": "2.4.0",
     "openapi_url": "https://releases.acme.dev/payments-api/v2.4.0/openapi.json",
     "sdk_package": "@acme/payments-sdk@2.4.0",
     "breaking_changes": false
+  },
+  "migration_brief": {
+    "breaking": false,
+    "summary": "Additive Idempotency-Key header support on POST /v2/charges; no breaking field removals.",
+    "adapter_kind": "openapi",
+    "changes": [
+      {
+        "kind": "header_added",
+        "symbol": "POST /v2/charges -> header.Idempotency-Key",
+        "impact": "non-breaking",
+        "guidance": "Optionally pass Idempotency-Key header for safe retries."
+      }
+    ]
   },
   "provenance": {
     "trigger_type": "git",
@@ -74,6 +88,39 @@
         "duration_ms": 19300
       }
     ],
+    "trace": {
+      "trace_id": "4bf92f3577b34da6a3ce929d0e0e4736",
+      "span_id": "00f067aa0ba902b7"
+    },
+    "change_set": {
+      "id": "cs_01JGF8Z4",
+      "position": 1,
+      "total": 2,
+      "linked_prs": [
+        "https://github.com/acme/payments-api/pull/418",
+        "https://github.com/acme/web-app/pull/842"
+      ]
+    },
+    "rollout": {
+      "wave": "canary",
+      "wave_index": 1,
+      "wave_count": 1
+    },
+    "preflight": {
+      "total_dependents": 1,
+      "passed": 1,
+      "failed": 0,
+      "skipped": 0,
+      "summary": "1 of 1 dependents pass",
+      "results": [
+        {
+          "bay": "web-app",
+          "status": "passed",
+          "duration_ms": 59200,
+          "rounds": 1
+        }
+      ]
+    },
     "approver": {
       "principal_id": "usr_karthik",
       "display_name": "Karthik",

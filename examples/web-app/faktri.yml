@@ -60,6 +60,21 @@ harnesses:
     provider: openai
     model: o4-mini
     timeout: 20m
+  any-agent:
+    type: acp
+    command: /opt/agents/acp-agent
+    args:
+      - --acp
+    provider: openai
+    plugin_sha256: 7d3f1a9c5b2e8f4a6c0d9e1b3a5c7f2e4d6b8a0c1e3f5a7b9d2c4e6f8a0b1c3d
+    timeout: 20m
+    acp:
+      protocol_version: 1
+      capabilities:
+        fs: true
+        terminal: false
+      permission_policy: allow-workspace-edits
+      forward_mcp_servers: false
   node-shell:
     type: shell
     command: /bin/bash
@@ -159,6 +174,24 @@ deps:
     map:
       design_tokens_version: $.payload.theme_version
       design_tokens_css_url: $.payload.css_bundle_url
+
+  - alias: stripe-sdk
+    external:
+      source: npm
+      ref: stripe
+      version_range: "^17.0.0"
+      poll_interval: 15m
+      adapter:
+        kind: ts-types
+        spec: types/index.d.ts
+    on:
+      - release
+    mode: approve
+    required: false
+    input_schema: faktri://presets/external-release/v1
+    map:
+      stripe_version: $.payload.version
+      stripe_release_notes: $.payload.release_notes_url
 
 outputs:
   deploy:

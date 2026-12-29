@@ -13,7 +13,7 @@ FaktriOS is a decentralized, federated **Software Factory-as-a-Service** framewo
 1. **Decentralized by default.** Each Bay owns its own `faktri.yml`, flow, harness choice, triggers, and local secrets. There is no monolithic central pipeline file.
 2. **Typed contracts between Bays.** Cross-bay handoffs are validated against JSON Schema Draft 2020-12 on both the producer side (before emission) and consumer side (before execution).
 3. **Explicit builder vs. verifier separation.** Probabilistic coding agents belong in `build` stages; `verify` stages must be deterministic, loaded from a trusted base branch, and can never allow failure. No agent approves its own release.
-4. **Defense in depth by default (`S1–S20`).** Every action binds to an authenticated principal/role (S1), external data is never code (S2), agents run sandboxed with minimum capability (S3), privilege escalations require admin approval within ceilings (S5), keys live in the OS keystore with rotation/revocation (S6), tools are pinned (S14), approvals bind to frozen digests (S16), and audit logs are hash-chained (S17).
+4. **Defense in depth by default (`S1–S21`).** Every action binds to an authenticated principal/role (S1), external data is never code (S2), agents run sandboxed with minimum capability (S3), privilege escalations require admin approval within ceilings (S5), keys live in the OS keystore with rotation/revocation (S6), tools are pinned (S14), approvals bind to frozen digests (S16), and audit logs are hash-chained (S17).
 5. **Clear manager chain of command.** Each Factory has a **Factory Manager** (talking only to users, local Bay Managers, and external Factory Managers) and each Bay has a **Bay Manager** (owning its Bay and talking to users and its Factory Manager).
 6. **Configurable autonomy per dependency link.** Each dependent Bay decides whether an upstream release triggers `notify`, `approve` (human gate), or `auto` execution — clamped by factory ceilings.
 7. **CLI-first, Web-ready.** Every workflow — including direct chat with every manager and pause/resume controls — works from the CLI and local daemon first; the local Web UI is an observability and control layer over the exact same authenticated HTTP/WebSocket API.
@@ -54,6 +54,20 @@ FaktriOS is a decentralized, federated **Software Factory-as-a-Service** framewo
 | **Guided Interview** | Adaptive step-by-step Q&A led by the Factory Manager (create & wire a bay) or Bay Manager (configure/evolve a bay) producing a validated `faktri.yml` diff (F19). |
 | **Episodic / Semantic / Procedural Memory** | Scoped 3-tier memory per Bay and per Factory storing concrete run episodes, confidence-weighted facts, and reusable read-only playbooks (F20). |
 | **Evolution Proposal** | Threshold-gated, evidence-backed `faktri.evolve/v1` optimization diff reported upward (`Bay Manager → Factory Manager → User`) and evaluated in a trial window (F20). |
+| **CI-Only Mode** | Stateless single-binary execution (`--ci`) for `validate`, `check-contracts`, and `plan` in GitHub Actions / GitLab CI with zero daemon or agents (G1). |
+| **Contract Adapter** | Offline static parser building output contracts from OpenAPI, Protobuf, GraphQL, or TypeScript `.d.ts` files instead of hand-written JSON Schema (G2). |
+| **Downstream Pre-Flight** | Zero-secret pre-release check (`faktri preflight`) running dependents' build/verify against a release candidate so the gate shows `"3 of 3 dependents pass"` (G3). |
+| **One-Sided Adoption** | Watching unmanaged external repos/packages (`deps[].external`) via tags, releases, or registries and synthesizing tainted handoff envelopes (G4). |
+| **Migration Brief** | Structured `migration_brief` attached to a handoff with what changed, `before`/`after` examples, and schema diff (treated as untrusted data, G5). |
+| **Linked Change Set** | One change across several bays that lands as linked PRs merged in dependency order; no release is emitted unless all merged (G6). |
+| **Staged Rollout** | Release delivered wave by wave, continuing on green receipts and auto-withdrawing past a failure threshold (G7). |
+| **Impact Comment** | Provider PR comment/check listing which dependents would break before merge (G8). |
+| **Attestation Export** | in-toto/SLSA (DSSE) and CloudEvents forms of a sealed handoff envelope (G9). |
+| **Cascade Trace** | One OpenTelemetry trace from first trigger to last receipt, keyed from `root_run_id` (G10). |
+| **Tracker Intake** | Runs started from GitHub Issues, Jira, or Linear tickets with PR-link and receipt write-back (G11). |
+| **Dependency Discovery** | `faktri discover` proposals for `deps[]` from `package.json`, `go.mod`, `Cargo.toml` (G12). |
+| **ACP Harness** | `type: acp` harness driving any Agent Client Protocol agent through a sandboxed stdio session (G13). |
+| **Release Badge** | Daemon-computed line such as `v2.4.0 · 3 of 3 dependents green` (G14). |
 | **Harness** | A pluggable runner adapter executing a stage (e.g., `shell`, `docker`, `git-land`, `claude-code`, `codex`, `openhands`, or `custom` JSON-RPC plugin). |
 | **Trigger / Channel** | An inbound event source that starts a Bay run (`cli`, `git`, `webhook`, `cron`, `slack`, `discord`, `telegram`, or `bay-handoff`) or an outbound notification target. |
 | **Handoff Envelope** | The immutable, JSON-Schema-validated, optionally Ed25519-signed message (`faktri.handoff/v1`) transmitted from a Provider Bay to Dependent Bays. |
@@ -70,13 +84,13 @@ FaktriOS is a decentralized, federated **Software Factory-as-a-Service** framewo
 | --- | --- |
 | [01 — Overview & Domain Model](01-overview-and-domain-model.md) | Vision, problem statement, core entities, dependency graph semantics, run/handoff state machines, v1 non-goals |
 | [02 — `faktri.yml` Manifest Specification](02-faktri-yml-spec.md) | Field-by-field reference matching `faktri/v1`, `bay.assembly_lines`, `bay.review`, `bay.template`, `environments`, `budget`, `memory`, `evolve`, walkthrough |
-| [03 — Typed Handoff Protocol](03-typed-handoff-protocol.md) | Producer emission, consumer ingestion, receipts (F6), withdraw (F7), cascade preview (F8), simulated handoffs (F9), ledger & replay |
+| [03 — Typed Handoff Protocol](03-typed-handoff-protocol.md) | Producer/consumer contracts, CI-only mode (G1), adapters (G2), pre-flight (G3), one-sided adoption (G4), migration briefs (G5), receipts (F6), withdraw (F7), plan (F8), simulate (F9), change sets (G6), staged rollout (G7), impact comment (G8), attestations (G9), tracing (G10), discovery (G12), badge (G14) |
 | [04 — Harnesses & Channels](04-harnesses-and-channels.md) | Harness contract, sandboxing, assembly lines & task queueing (F21), trusted verify, repair loops, landing, stage artifacts (F10), monorepo (F11), environments (F12) |
 | [05 — Federation & Remote Factories](05-federation-and-remote-factories.md) | Enrollment, key lifecycle (S6), version handshake (F16), HTTPS/WS protocol, S7–S9 controls, offline queue, pause states |
 | [06 — CLI & Local Web UI](06-cli-and-web-ui.md) | Phase 1 CLI (auth, keys, trust, audit, data purge, bay create, memory, evolve, plan, doctor, mcp), Phase 4 (M4) Web UI (S18), local API |
-| [07 — Roadmap & Tech Stack ADR](07-roadmap-and-tech-stack.md) | Go + embedded React/TS ADR, repo layout, S1–S20 threat model table, `v1-core` vs. `later` scope tier matrix (R5), milestones M0–M4 |
+| [07 — Roadmap & Tech Stack ADR](07-roadmap-and-tech-stack.md) | Go + embedded React/TS ADR, repo layout, S1–S21 threat model table, `v1-core` vs. `later` scope tier matrix (R5), milestones M0–M4 |
 | [08 — Manager Agents & Chat UI](08-manager-agents-and-chat.md) | Factory Manager & Bay Manager hierarchy, guided interviews, evolution reporting, daily digest, CLI & Web Manager Chat UI |
-| [09 — Security & Governance](09-security-and-governance.md) | Complete **S1–S20** security controls: auth/RBAC, injection, sandboxing, trusted verify, ceilings, keys, ordering, secrets, redaction, supply chain, bound approvals, audit log, UI safety, limits, threat table |
+| [09 — Security & Governance](09-security-and-governance.md) | Complete **S1–S21** security controls: auth/RBAC, injection, sandboxing, trusted verify, ceilings, keys, ordering, secrets, redaction, supply chain, bound approvals, audit log, UI safety, limits, threat table |
 | [10 — Operations, Platform & MCP](10-operations-platform-and-mcp.md) | F13 cost/delivery metrics & daily budgets, F14 reminders/digest, F15 doctor/backup, F16 handshake, F17 Windows, F18 MCP server |
 | [11 — Bay Templates & Guided Onboarding](11-bay-templates-and-onboarding.md) | F19 manual vs. manager-interviewed setup, 3-axis composable templates (`lang × framework × app_type`), built-in & user template precedence |
 | [12 — Memory & Governed Self-Evolution](12-memory-and-evolution.md) | F20 3-tier per-bay & per-factory memory, threshold-gated evolution proposals, trial windows, regression revert |

@@ -49,6 +49,13 @@ Unknown top-level keys are rejected (`additionalProperties: false`) so typos are
 | `workspace.sandbox` | `{ isolation, image?, network, allowed_hosts?, network_by_role?, read_only_paths? }` | No | `container` / `none` | OS/container boundary isolating **ALL** workspace-executing stages (`build`, `verify`, `release`, `deploy`, `rollback`), blocking host FS, daemon sockets/pipes, and loopback ports `7421`/`7422` (S3, N1, N2). `image` (`@sha256:` pinned toolchain image) is **required** for `container`, and `network_by_role` isolates `build` from `release`/`deploy` targets (R2). |
 | `landing` | `{ strategy, wait_for_merge?, merge_timeout?, credential_ref?, branch_prefix?, merge_method?, draft_pr?, commit_signoff?, delete_branch_on_merge? }` | No | `pr-only` / `wait_for_merge: true` / `72h` / `faktri/` / `squash` | How verified build edits become branches, commits, PRs, and merges using an OS-keystore bot account (`credential_ref`, N21); pauses in `awaiting_merge` (freeing the assembly line slot, expiring after `merge_timeout`, R11) before `release`/`deploy` run from `merge_commit` (F1, N4). |
 | `review` | `{ mode, pr_merge_satisfies_review? }` | No | `combined` / `true` | Consolidates `protected_paths` diffs, PR merge, and `release`/`deploy` secret authorization into **one combined human review per run** (`per-gate` restores separate stops, R1). |
+| `preflight` | `{ enabled, dependents?, require_all_pass?, allow_agent_build?, timeout?, max_parallel_dependents? }` | No | `enabled: false` / `all` / `true` / `false` | Runs zero-secret downstream `verify` (and optional `build`) across dependents against the RC before releasing (`"3 of 3 dependents pass"`, G3, N12). |
+| `change_set` | `{ enabled, merge_order?, atomic?, require_preflight?, max_bays?, timeout? }` | No | `enabled: false` / `dependency` / `true` / `true` / `5` / `72h` | Participates in linked change sets: linked PRs merged in dependency order; no release unless all merged (G6). |
+| `rollout` | `{ strategy, waves[], continue_on?, failure_threshold?, auto_withdraw?, wave_timeout? }` | No | `strategy: all` / `green-receipt` / `max_failed: 1` / `true` / `24h` | Staged release to dependents wave by wave with automatic `withdraw` past the threshold (G7). |
+| `impact_comment` | `{ enabled, target?, mode?, include_preflight?, max_dependents_listed?, block_merge_on_break? }` | No | `false` / `github` / `comment` / `false` / `20` / `false` | Posts which dependents would break on the provider's PR before merge (G8). |
+| `badge` | `{ enabled, publish[], visibility? }` | No | `false` / `[]` / `private` | Release status line such as `v2.4.0 · 3 of 3 dependents green` (G14). |
+| `attestations` | `{ formats[], sign?, attach_to_release?, sink_ref? }` | No | off / `true` / `true` | Exports envelopes as `in-toto-slsa-v1` and/or `cloudevents-1.0` (G9). |
+| `telemetry` | `{ enabled, sampling?, exporter_ref?, include_payloads }` | No | `false` / `1` / — / `false` (const) | OpenTelemetry spans for the cascade; payloads never exported (G10). |
 | `assembly_lines.max_lines` | `integer` (`>= 1`) | No | `1` | Max simultaneous Assembly Lines (each in its own isolated `git-worktree` and sandbox), clamped by `[security.ceilings].max_assembly_lines_per_bay` and `[security.limits].max_total_assembly_lines`. `workspace.strategy: "in-place"` forbids `max_lines > 1` (F21). |
 | `assembly_lines.default_mode` | `"queue" \| "parallel"` | No | `"queue"` | Default task mode when none is specified (`queue` runs one-by-one in FIFO order; `parallel` allocates another free line up to `max_lines`). `in-place` forbids `"parallel"` (F21). |
 | `assembly_lines.max_queue_depth` | `integer` (`>= 1`) | No | `50` | Max pending tasks allowed in this Bay's queues before new submissions return HTTP `429 queue_full` (F21). |
@@ -61,7 +68,7 @@ Each entry maps a slug key (e.g. `agent-builder`, `ci-shell`) to an adapter defi
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `type` | `"shell" \| "docker" \| "claude-code" \| "codex" \| "openhands" \| "custom"` | Yes | Built-in or plugin harness kind (restricted by `[security.ceilings].allowed_harness_types`, S14). |
+| `type` | `"shell" \| "docker" \| "claude-code" \| "codex" \| "openhands" \| "acp" \| "custom"` | Yes | Built-in or plugin harness kind (restricted by `[security.ceilings].allowed_harness_types`, S14). |
 | `image` | `string` | No | OCI container image (for `docker`); must be `@sha256:<64-hex>` digest-pinned unless ceiling permits tags (S14). |
 | `command` | `string` | No | Binary/shell executable path. |
 | `args` | `string[]` | No | Default CLI arguments. |
@@ -70,6 +77,7 @@ Each entry maps a slug key (e.g. `agent-builder`, `ci-shell`) to an adapter defi
 | `env` | `map<string, string>` | No | Non-secret environment variables. |
 | `timeout` | `duration` | No | Default stage timeout (e.g. `20m`, `5m30s`). |
 | `plugin` | `string` | No | Built-in plugin ref (e.g. `builtin/human-gate`) or path to JSON-RPC adapter binary. |
+| `acp` | `{ protocol_version?, capabilities?{fs,terminal}, permission_policy?, forward_mcp_servers? }` | `type: acp` | Agent Client Protocol client settings; `command` is required with `type: acp` and must be digest-pinned (G13, see [04](04-harnesses-and-channels.md)). |
 | `plugin_sha256` | `string` | External plugins | Mandatory 64-char hex SHA-256 digest pin verified before executing non-`builtin/*` plugins (S14). |
 
 Stages may also reference built-in shorthand identifiers (`shell`, `docker`, `git-land`, `human-gate`) without declaring an entry in `harnesses`.
@@ -79,13 +87,14 @@ Stages may also reference built-in shorthand identifiers (`shell`, `docker`, `gi
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `id` | `slug` | Yes | Unique trigger ID within the Bay. |
-| `type` | `"cli" \| "git" \| "webhook" \| "cron" \| "slack" \| "discord" \| "telegram"` | Yes | Inbound event source. Cross-bay handoffs are wired in `deps`, not `triggers`. |
+| `type` | `"cli" \| "git" \| "webhook" \| "cron" \| "slack" \| "discord" \| "telegram" \| "github-issue" \| "jira" \| "linear"` | Yes | Inbound event source. Cross-bay handoffs are wired in `deps`, not `triggers`. |
 | `events` | `string[]` | No | Accepted event names (e.g., `["push", "tag"]` or `["mention"]`). |
 | `branch` | `string` | No | Glob filter for `git` triggers. |
 | `paths` / `paths_ignore` | `string[]` | No | Forward-slash glob filters matching changed files for monorepo `git` triggers (F11). |
 | `schedule` | `string` | No | Standard 5-field cron expression (for `cron`). |
 | `channel` | `string` | No | Channel identifier (e.g., `"#payments-releases"`). |
 | `filter` | `string` | No | Optional predicate expression on trigger metadata. |
+| `tracker` | `{ project, labels?, statuses?, allowed_reporters?, writeback?{pr_link,receipt,transition_to} }` | Tracker types | Ticket intake and write-back; ticket text arrives as tainted `ticket` input data (G11). |
 | `allow_fork_prs` | `boolean` | No | Defaults to `false`. When `true`, fork PRs run zero-secret builds using `trusted_branch` manifest only (S13). |
 | `ignore_faktri_commits` | `boolean` | No | Defaults to `true`. Skips `git` pushes authored or merged by FaktriOS (`Faktri-Run:` / `landed_commits`) to prevent loops (N4). |
 | `execution_mode` | `"queue" \| "parallel"` | No | Defaults to `bay.assembly_lines.default_mode` (`"queue"`). Controls whether runs from this trigger serialize one-by-one or allocate a free parallel Assembly Line (F21). |
@@ -93,12 +102,13 @@ Stages may also reference built-in shorthand identifiers (`shell`, `docker`, `gi
 
 ### 2.4 `deps` & `deps_sync` (Cross-Bay Wiring)
 
-Each item in `deps[]` binds this Dependent (Parent) Bay to an upstream Provider Bay:
+Each item in `deps[]` binds this Dependent (Parent) Bay to **either** a managed Provider Bay (`bay`) **or** an unmanaged external repo/package (`external` + `alias`, G4):
 
 | Field | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
-| `bay` | `bayRef` | Yes | — | Local `<bay-id>` or remote `<factory-id>/<bay-id>`. |
-| `alias` | `slug` | No | derived from `bay` | Alias exposing this dependency inside `.faktri/run-context/inputs.json` and `when` predicates. |
+| `bay` | `bayRef` | One of `bay`/`external` | — | Local `<bay-id>` or remote `<factory-id>/<bay-id>`. |
+| `external` | `{ source, ref, version_range?, poll_interval?, adapter? }` | One of `bay`/`external` | — | One-sided adoption watcher (`git-tags`, `github-release`, `gitlab-release`, `npm`, `pypi`, `crates`, `go-proxy`) synthesizing tainted `faktri.handoff/v1` envelopes without upstream `faktri.yml` (G4). |
+| `alias` | `slug` | Required w/ `external` | derived from `bay` | Alias exposing this dependency inside `.faktri/run-context/inputs.json` and `when` predicates. |
 | `on` | `("release" \| "deploy" \| "withdraw")[]` | Yes | — | Non-empty unique list of upstream events that fire this link (F7 adds `withdraw`). |
 | `events` | `{ release?, deploy?, withdraw? }` | Conditional | — | Per-event overrides (`mode`, `when`, `input_schema`, `map`, `notify_channels`, `debounce`, `approve_supersede`, `concurrency`, `execution_mode`) so `withdraw` and `release` use distinct schemas and modes (N11, F21). Required if top-level `mode` is omitted. |
 | `mode` | `"notify" \| "approve" \| "auto"` | Conditional | — | Default reaction policy (clamped by factory `[security.ceilings].max_dep_mode`, S5). Required if `events` is omitted. |
@@ -126,13 +136,15 @@ Each item in `deps[]` binds this Dependent (Parent) Bay to an upstream Provider 
 
 ### 2.5 `outputs`
 
-A Bay can declare typed output contracts under `outputs.release`, `outputs.deploy`, and/or `outputs.withdraw` (F7):
+A Bay can declare typed output contracts under `outputs.release`, `outputs.deploy`, and/or `outputs.withdraw` (F7). At least one of `schema` or `adapter` is required (G2):
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
 | `version` | `semver` | Yes | Semantic version of the output contract (e.g., `1.2.0`). |
 | `source` | `string` | Yes | Relative path in the workspace where the JSON payload is written (e.g., `.faktri/outputs/release.json`). |
-| `schema` | `object \| string` | Yes | Draft 2020-12 JSON Schema (inline object or relative `.schema.json` file path). |
+| `schema` | `object \| string` | One of `schema`/`adapter` | Draft 2020-12 JSON Schema (inline object or relative `.schema.json` file path). |
+| `adapter` | `{ kind, spec, export_symbols?, compat_mode? }` | One of `schema`/`adapter` | Native contract adapter (`openapi`, `protobuf`, `graphql`, `ts-types`, `json-schema`) parsed offline from `spec` (S15, G2). |
+| `migration_brief_file` | `string` | No | Optional workspace-contained JSON file enriching the daemon-generated `migration_brief` with `before`/`after` examples and guidance (S15, G5). |
 
 When a stage with `role: release` (or `deploy`) finishes successfully, FaktriOS reads `outputs_file` (falling back to `outputs.<event>.source`), validates it against `outputs.<event>.schema`, rejects any leaked secret values, seals it into a `HandoffEnvelope`, and dispatches it to all Dependent Bays.
 
@@ -214,8 +226,8 @@ Outside data is **never** pasted into `command` or `prompt`. FaktriOS separates 
 | `deps[].map` values | `$.<path>` against the `HandoffEnvelope` | `$.payload.api_version`, `$.source.release_tag` |
 | `deps[].when` predicate (F4) | Safe boolean expression over envelope (`==`, `!=`, `&&`, `\|\|`, `!`, `in`, literals) | `$.payload.environment == 'production'` |
 | `flow[].when` predicate (F4) | Safe boolean expression over `trigger` (`type`, `event`, `alias`, `ref`, `actor_principal_id`, `origin_human_principal_id`), `run`, and hydrated `deps.<alias>` (C4, R13) | `deps.payments.fresh && deps.payments.payload.breaking_changes == true` |
-| Deterministic stages (S2) | Read-only `$FAKTRI_INPUT_FILE` (`.faktri/run-context/inputs.json`) + `stage.argv` | `jq -r '.inputs.payments_sdk_package' "$FAKTRI_INPUT_FILE"` |
-| Agentic `build` stages (S2) | Static trusted `prompt` + read-only `.faktri/run-context/inputs.json` (plus `repair-feedback.json` on repair rounds) | Out-of-band structured `data_payload` marked untrusted |
+| Deterministic stages (S2, G5) | Read-only `$FAKTRI_INPUT_FILE` (`.faktri/run-context/inputs.json`) + optional `.faktri/run-context/migration-brief.json` (on breaking changes) + `stage.argv` | `jq -r '.inputs.payments_sdk_package' "$FAKTRI_INPUT_FILE"` |
+| Agentic `build` stages (S2, G5) | Static trusted `prompt` + read-only `.faktri/run-context/inputs.json` + `.faktri/run-context/migration-brief.json` (when present, marked untrusted) + `repair-feedback.json` on repair rounds | Out-of-band structured `data_payload` marked untrusted |
 
 ### Hydrated `.faktri/run-context/inputs.json` Shape (F3, C4)
 

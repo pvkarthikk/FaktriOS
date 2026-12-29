@@ -60,6 +60,10 @@ Automated triggers (`cron`, `git`, `mode: auto` handoffs) and autonomous Manager
 | `svc_git:<bay>:<trigger>` | Start webhook-triggered runs for that exact `<bay>`/`<trigger>` (subject to S13 fork PR isolation) | Any other bay, config edits, approvals, `admin` |
 | `svc_handoff:<src>-><dst>` | Enqueue/trigger runs on `<dst>` only from accepted handoffs emitted by `<src>` (S7, N3) | Any other link, unapproved/withdrawn handoffs, approvals |
 | `svc_manager:<factory>[/<bay>]` | Read status/DAG/logs, draft proposals, request permitted operations within manager autonomy & taint lock (N10) | Shell/FS, secret values, `approver`/`admin` roles, policy/trust edits |
+| `svc_watcher:<bay>:<alias>` | Poll allowlisted external hosts (`allowed_external_watcher_hosts`) for unmanaged upstream versions and emit tainted `external-watch` handoffs (G4) | Any other bay/host, loopback/RFC 1918, approvals, config edits |
+| `svc_tracker:<bay>:<trigger>` | Receive verified tracker webhooks (or poll `allowed_tracker_hosts`) and start runs for that exact `<bay>`/`<trigger>`; post write-back comments (G11) | Any other bay/ticket, approvals, config edits |
+| `svc_rollout:<bay>` | Advance staged waves and emit `withdraw` for that bay's release when the daemon-computed threshold is crossed (G7) | Releasing, deploying, approving, any other bay |
+| `svc_changeset:<id>` | Sequence the merges of an already-approved change set in dependency order using each bay's landing credential (G6) | Approving, merging unapproved PRs, adding members |
 
 Service identities are stored in `principals` with `kind = 'service'`, can **never** hold `approver` or `admin` roles, and are logged in `audit_events` under their exact service ID (never disguised as a human principal).
 
@@ -105,7 +109,7 @@ Untrusted external data — handoff payloads (local or remote), webhook bodies, 
 | Consumer Type | Safe Mechanism |
 | --- | --- |
 | **Deterministic `shell` / `docker` stages** | Daemon writes validated JSON to read-only `.faktri/run-context/inputs.json` and sets `$FAKTRI_INPUT_FILE` (plus `$FAKTRI_RUN_ID` metadata). Prefer `stage.argv` arrays (`execve`, no shell parsing) over `stage.command`. |
-| **Agentic `build` stages (`claude-code`, `codex`, `openhands`)** | `stage.prompt` holds **static trusted instructions** only. External data is mounted read-only at `.faktri/run-context/inputs.json` (and `.faktri/run-context/repair-feedback.json` during repair rounds) and passed out-of-band as a structured `data_payload` clearly demarcated as untrusted data. |
+| **Agentic `build` stages (`claude-code`, `codex`, `openhands`)** | `stage.prompt` holds **static trusted instructions** only. External data is mounted read-only at `.faktri/run-context/inputs.json` (plus `.faktri/run-context/migration-brief.json` on breaking changes, G5, and `.faktri/run-context/repair-feedback.json` during repair rounds) and passed out-of-band as untrusted `data_payload` (including external release notes, G4). |
 | **Input schema hardening** | `bay.inputs` and `deps[].input_schema` enforce strict types, `enum`, `pattern`, `format`, and `maxLength` before any stage begins. |
 | **Memory taint propagation & scrubbing (F20, R6)** | Episodes derived from external handoffs/triggers are flagged `tainted = 1`. Taint propagates **`episode → fact → playbook`**; tainted playbooks stay `active = 0` and require human approval (`faktri memory approve-playbook`) before reaching build agents or managers. Active secrets are hard-blocked from all memory tables. |
 
@@ -181,6 +185,10 @@ allowed_harness_types = ["shell", "docker", "git-land", "claude-code", "codex"] 
 allow_unpinned_images = false         # S14
 allowed_model_providers = ["anthropic", "openai"] # S11
 allowed_egress_hosts = ["api.anthropic.com", "api.openai.com", "api.vercel.com", "registry.npmjs.org", "proxy.golang.org", "sum.golang.org", "crates.io", "static.crates.io", "pypi.org", "files.pythonhosted.org"] # N16, R2
+allowed_tracker_hosts = ["api.github.com", "gitlab.com"] # G11 (Jira/Linear hosts added by admin)
+allowed_otel_exporters = []           # G10 named OTLP exporters, empty = telemetry off
+allowed_attestation_sinks = []        # G9 named sinks, empty = local export only
+allowed_external_watcher_hosts = ["api.github.com", "gitlab.com", "registry.npmjs.org", "pypi.org", "crates.io", "proxy.golang.org"] # G4
 max_daily_usd = 100.0                 # F13 daily spend cap ceiling
 max_manager_daily_usd = 20.0          # S19 manager spend cap ceiling
 max_assembly_lines_per_bay = 4        # F21 max parallel git-worktree assembly lines per bay
@@ -205,7 +213,11 @@ For every registered Bay, the Factory stores an immutable **approved privilege s
 - Adding any entry to `bay.workspace.sandbox.allowed_hosts` or `network_by_role.*.allowed_hosts` (N9, N16, R2)
 - Adding any new secret name to `stage.secrets` or `environments[].secrets` (N9)
 - Changing `bay.workspace.sandbox.image`, `stage.sandbox_image`, any `harnesses.<name>.image` (even digest bumps), or adding/modifying `plugin` / `plugin_sha256` (N9, S14, R2)
+- Enabling `bay.change_set`, `bay.rollout` (or disabling `auto_withdraw` / raising `failure_threshold`), `bay.impact_comment.include_preflight`, `bay.attestations`, or `bay.telemetry`, or changing `exporter_ref` / `sink_ref` (G6-G10)
+- Adding a tracker trigger or widening `tracker.allowed_reporters` / `tracker.writeback.transition_to` (G11)
+- Adding a `type: acp` harness, raising `acp.permission_policy`, enabling `acp.capabilities.terminal`, or `acp.forward_mcp_servers` (G13)
 - Switching `[security].profile` (e.g., `team` → `solo`, R1)
+- Enabling `bay.preflight.allow_agent_build: true` (G3) or adding `deps[].external` with `mode: auto` (G4)
 - Adding or enabling any `triggers[]` entry, or widening `branch`, `paths`, or `events` (N9)
 - Removing entries from `policy.immutable_paths` or `policy.protected_paths` (N5)
 - Disabling `bay.landing.wait_for_merge` or `triggers[].ignore_faktri_commits` (N4)
@@ -340,8 +352,8 @@ Floating image tags (`:latest`), unpinned template packs, and unverified local a
 
 Manifest paths like `../../etc/passwd` or remote `$ref: https://evil.example/schema.json` allow host file read, arbitrary writes, or SSRF.
 
-- **Strict workspace path containment:** All relative paths in `faktri.yml` — `bay.workspace.workdir`, `bay.repo.root`, `bay.repo.manifest_path`, `outputs.*.source`, `outputs.*.schema`, `deps[].input_schema`, `flow[].outputs_file`, `flow[].produces.values_file`, `flow[].produces.artifacts[].path`, `flow[].consumes[].mount_as`, and `sandbox.read_only_paths` — are canonicalized and checked against the workspace root (and symlink targets resolved via `filepath.EvalSymlinks` / `openat2` semantics). Any absolute path, `..` traversal, Windows drive letter (`C:\...`), UNC path (`\\server\share`), or symlink escaping the workspace root **hard-fails** validation and runtime.
-- **Offline-only JSON Schema compilation:** The schema validator disables **all** network fetches (`http://` / `https://`) for `$ref` resolution. Only the embedded Draft 2020-12 meta-schema, built-in `faktri://presets/*`, internal JSON pointers (`#/...`), and workspace-contained relative `.schema.json` files are permitted.
+- **Strict workspace path containment:** All relative paths in `faktri.yml` — `bay.workspace.workdir`, `bay.repo.root`, `bay.repo.manifest_path`, `outputs.*.source`, `outputs.*.schema`, `outputs.*.adapter.spec`, `outputs.*.migration_brief_file`, `deps[].input_schema`, `deps[].external.adapter.spec`, `flow[].outputs_file`, `flow[].produces.values_file`, `flow[].produces.artifacts[].path`, `flow[].consumes[].mount_as`, and `sandbox.read_only_paths` — are canonicalized and checked against the workspace root (and symlink targets resolved via `filepath.EvalSymlinks` / `openat2` semantics). Any absolute path, `..` traversal, Windows drive letter (`C:\...`), UNC path (`\\server\share`), or symlink escaping the workspace root **hard-fails** validation and runtime.
+- **Offline-only schema compilation & static adapter parsing (G2):** The schema validator and contract adapters (`openapi`, `protobuf`, `graphql`, `ts-types`) disable **all** network fetches (`http://` / `https://`) for `$ref`/import resolution and use strictly offline static AST parsing (never executing user code). Only the embedded Draft 2020-12 meta-schema, built-in `faktri://presets/*`, internal JSON pointers (`#/...`), and workspace-contained relative files are permitted.
 
 ---
 
@@ -408,9 +420,14 @@ max_webhook_bytes = 1048576     # 1 MiB webhook limit; returns HTTP 413
 max_log_bytes_per_stage = 10485760   # 10 MiB scrubbed log cap (truncate + marker)
 max_artifact_bytes = 104857600  # 100 MiB per stage artifact (F10)
 max_chat_message_bytes = 65536  # 64 KiB per chat message
+max_migration_brief_bytes = 65536 # 64 KiB per migration brief (G5)
+min_external_poll_interval = "5m" # minimum poll cadence for external watchers (G4)
 max_cascade_depth = 8           # max hops via source.cascade_depth
 max_total_assembly_lines = 16   # F21 global factory cap across all bays
 max_queue_depth_per_bay = 50    # F21 max queued tasks per bay before HTTP 429
+max_change_set_bays = 5         # G6 members per change set
+max_tracker_body_bytes = 65536  # G11 ticket text kept as run input
+max_impact_comment_bytes = 32768 # G8 PR comment size
 ```
 
 - **Cascade depth enforcement:** Every derived handoff increments `source.cascade_depth = incoming.source.cascade_depth + 1` and preserves `source.root_run_id`. Any envelope exceeding `max_cascade_depth` is halted (`cascade_limit_exceeded`), preventing infinite ping-pong loops across bays or federated factories.
@@ -428,4 +445,21 @@ max_queue_depth_per_bay = 50    # F21 max queued tasks per bay before HTTP 429
 | **Local program or malicious browser tab** | Unprivileged local process hits socket/port `7421` or MCP `7422`, agent-modified `verify`/`release` code reads host keys, unencrypted backup leaks roles/ledger, or a website uses DNS rebinding / XSS. | **S1** (mandatory auth + RBAC + CSRF + `HttpOnly`/`SameSite=Strict`), **S3** (universal sandbox blocking `7421` & `7422`, **N1**, **N2**), **S6** (OS keystore), **S12** (`0700`/`0600`, Windows user-SID DACL, mandatory encrypted admin-only backups + rollback diff **N20**), **S18** (HTML sanitization, CSP, daemon-only Action Cards, `Host`/`Origin` check, TLS beyond loopback). |
 | **Compromised plugin, template pack, or model provider** | Local plugin binary is swapped, Git template pack is updated maliciously, floating Docker `:latest` turns hostile, or a prompt sends secrets to an unapproved LLM provider. | **S3** (universal sandbox & allowlisted egress, **N1**), **S10** (no agent secrets by default, brokered API keys), **S11** (`allowed_model_providers` & universal pre-send redaction), **S14** (`plugin_sha256`, `@sha256:` image digests, `admin`-pinned Git template packs **N15**, `allowed_harness_types`), **N16** (no blind `allowed_hosts` set union). |
 | **Unauthorized approver / approval swap / self-approval** | AI calls MCP to self-approve, user approves their own run or wrong bay/env, `debounce` swaps payload before click, operator lifts admin pause, or audit logs are altered. | **S1** & **N2** (MCP capped at `operator`, `approve_gate` removed, human CLI/UI/chat required), **N6** (service identities cannot approve), **N7** (bay/env-scoped roles + no self-approval), **N14** (admin pause lock), **S16** (frozen `bound_digest` + `expires_at` + `supersede`/`409`), **S17** (hash-chained `audit_events` + Ed25519 checkpoints), **N3** (approved-only `latest_handoffs`). |
+| **Integration abuse (G6-G14)** | A malicious ticket instructs an agent, an ACP agent edits the checker or asks for broad permissions, a linked PR set half-merges, a flaky dependent triggers false auto-withdraw, an attestation or trace leaks code, or discovery proposes a rogue dependency. | **S21** (ticket text is tainted data, ACP permission policy and sandbox, per-bay bundle approval, receipt-only thresholds, metadata-only exports, proposal-only discovery), **S2**, **S3**, **S4**, **S14**, **N2**, **N7**, **N10**, **N11**. |
 | **Overload / runaway DoS & cost exhaustion** | Flooded webhooks, giant log/payload uploads, self-triggering push-to-main loops, simulation running real deploys, cross-factory cascade ping-pong, or runaway Manager LLM token burn. | **S12** (retention caps & disk cleanup), **S19** (API/federation/webhook rate limits `429`, payload/log/artifact/chat size caps `413`, `max_cascade_depth`, Manager budgets), **N4** (`ignore_faktri_commits` stops self-trigger loops), **N12** (simulations stop before `land`/`release`/`deploy`/`rollback` with zero secrets), **F5/N14** (pause scopes), **F13** (stage/bay daily spend budgets). |
+
+---
+
+## S21 — Integration Boundaries (G6–G14)
+
+The new reach features add inputs (tickets, agents, PRs) and outputs (comments, attestations, traces). Each stays a **data boundary**, never an authority.
+
+- **Tracker intake (G11):** Webhooks are signature-verified; reporters must map to `allowed_reporters` (else ignored and audited). Ticket text is tainted data (S2, N10) and never reaches `command`/`prompt`. Write-back text is daemon-composed and redacted (S11); it can never carry payloads, logs, or model output. Runs as `svc_tracker:<bay>:<trigger>` with no approval rights.
+- **ACP agents (G13):** FaktriOS is the client. The agent is a sandboxed subprocess (S3, N1) whose binary or image is digest-pinned (S14). `fs/*` is served by the daemon inside the worktree (S15) and respects `immutable_paths` (S4). `session/request_permission` is answered **by policy only**; `allow_always` is never granted, and nothing is routed to a human approval path (N2). `terminal/*` and MCP forwarding are off by default, and the FaktriOS MCP port is never forwarded.
+- **Linked change sets (G6):** Merging is never an approval. Each member needs its own scoped, non-self approval (N7) bound into the bundle digest (S16). Release emission is blocked until the whole set merged; partial failure produces revert **drafts** that need normal approval. `svc_changeset:<id>` cannot add members or approve.
+- **Staged rollout (G7):** Thresholds come from signed, peer-bound receipts (S7) computed by the daemon (not by a manager). Auto-withdraw is the only action `svc_rollout:<bay>` has, and it passes the N11 origin check. Missing receipts count as failures after `wave_timeout`, so an attacker cannot stall a rollout by silence.
+- **Impact comment (G8):** Composed only from daemon-computed fields; no raw PR text, no buttons (S18). Fork PRs get static contract diffs only (S13).
+- **Attestations (G9):** Metadata only (hashes, commit, image digest, identities); payload secrets scrubbed (S11). Signed with the factory key (S6) and verifiable across rotation. No SLSA level is asserted without an `admin`-set ceiling.
+- **Telemetry (G10):** Attribute allowlist only; no payloads, prompts, logs, paths, or secrets. Exporters are admin-named (`allowed_otel_exporters`); a bay cannot point spans at an arbitrary host. Trace IDs are hashed from `root_run_id`.
+- **Discovery (G12):** Read-only static parsing of trusted-branch files; output is a diff proposal with `mode: notify`, cycle-checked, never auto-applied.
+- **Badge (G14):** Counts and a validated semver string only; authenticated endpoint; informational, never an authorization signal.

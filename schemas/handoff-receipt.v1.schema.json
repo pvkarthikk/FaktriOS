@@ -76,6 +76,11 @@
       "type": "string",
       "description": "Concise human-readable status summary (secret-scrubbed)."
     },
+    "traceparent": {
+      "type": "string",
+      "pattern": "^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$",
+      "description": "W3C traceparent of the dependent's run so the receipt closes the cascade trace (G10)."
+    },
     "pr_url": {
       "type": "string",
       "format": "uri",

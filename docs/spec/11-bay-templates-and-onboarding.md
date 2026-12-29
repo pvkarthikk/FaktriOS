@@ -98,7 +98,7 @@ Both Factory Managers and Bay Managers support custom user-supplied templates al
 
 ### 4.1 Template Pinning (N15) & Upgrade Path (N19)
 - **Git template pack pinning (N15):** Adding a Git template pack is **`admin`-only**, requires an immutable 40-char `--commit <sha>` and content `--sha256 <hash>` stored in `template_packs` (S14). `faktri template update <name>` fetches the proposed commit, displays a full diff, and requires explicit **`admin`** approval before activating.
-- **Template upgrades (N19):** `bay.template.version` tracks the exact version used to generate a Bay. Run `faktri template diff <bay-id>` to inspect changes in a newer template version, and `faktri template upgrade <bay-id>` to perform a **3-way merge** (`old template → new template` applied onto the current `faktri.yml`). Upgrades never run automatically: they validate S1–S20, route any privilege escalations to `admin` (S5), update `bay.template.version`, and require `faktri trust <bay-id>` (S13).
+- **Template upgrades (N19):** `bay.template.version` tracks the exact version used to generate a Bay. Run `faktri template diff <bay-id>` to inspect changes in a newer template version, and `faktri template upgrade <bay-id>` to perform a **3-way merge** (`old template → new template` applied onto the current `faktri.yml`). Upgrades never run automatically: they validate S1–S21, route any privilege escalations to `admin` (S5), update `bay.template.version`, and require `faktri trust <bay-id>` (S13).
 
 ---
 

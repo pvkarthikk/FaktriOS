@@ -77,10 +77,11 @@ See [examples/handoff-sample.json](../../examples/handoff-sample.json) for a com
 | `event` | Yes | `"release"`, `"deploy"`, or `"withdraw"` (F7). |
 | `target` | Remote | `{ factory_id, bay_id? }` bound under the signature preventing cross-peer misrouting (S7). |
 | `expires_at` | Remote | RFC 3339 UTC expiry timestamp; consumers reject expired envelopes as `expired_rejected` (S7). |
-| `source` | Yes | `factory_id`, `bay_id`, `run_id`, `emitted_at`, restore `epoch` + monotonic `sequence` (S7, R16), `cascade_depth` / `root_run_id` (S19), optional `git_commit`, `git_ref`, `release_tag`, and `landing` (`branch`, `pr_url`, `merge_commit`, F1). |
-| `contract` | Yes | `schema_id`, `schema_version` (semver), `payload_sha256`. |
+| `source` | Yes | `factory_id`, `bay_id`, `run_id`, `emitted_at`, restore `epoch` + monotonic `sequence` (S7, R16), `cascade_depth` / `root_run_id` (S19), `external` (G4), optional `git_commit`, `git_ref`, `release_tag`, and `landing` (`branch`, `pr_url`, `merge_commit`, F1). |
+| `contract` | Yes | `schema_id`, `schema_version` (semver), `payload_sha256`, optional `adapter_kind` and `spec_sha256` (G2). |
 | `payload` | Yes | Validated JSON object emitted by the Provider Bay. |
-| `provenance` | No | `trigger_type`, per-stage summary (`id`, `role`, `harness`, `model`, `status`, `rounds`, `duration_ms`, F2), and structured authenticated `approver` (`principal_id`, `display_name`, `role`, `auth_method`, `approved_at`, `approval_id`, `approved_digest`, `self_approved`, S1, S16). |
+| `migration_brief` | Breaking | Structured change note (`breaking`, `summary`, `adapter_kind`, `schema_diff`, `changes[]` with `before`/`after`/`guidance`; untrusted data, G5). |
+| `provenance` | No | `trigger_type` (incl. `external-watch`, G4), per-stage summary (`id`, `role`, `harness`, `model`, `status`, `rounds`, `duration_ms`, F2), `preflight` scorecard (G3), and structured authenticated `approver` (`principal_id`, `display_name`, `role`, `auth_method`, `approved_at`, `approval_id`, `approved_digest`, `self_approved`, S1, S16). |
 | `signature` | Remote | Detached Ed25519 signature (`algorithm`, `key_id`, `value`); mandatory for cross-factory handoffs (C3). |
 
 ---
@@ -100,17 +101,41 @@ Before releasing a Provider Bay, `faktri check-contracts` compares every Depende
 | Tightening `pattern`, `minLength`, or `minimum` beyond producer guarantees | **Warning** | Reports risk of runtime validation failures. |
 | Semver check: breaking change without major bump | **Breaking** | Advises bumping `outputs.<event>.version` major segment. |
 
+### 5.1 CI-Only Mode (`--ci`, G1)
+
+Teams can adopt FaktriOS in ten minutes as a stateless CI step in **GitHub Actions** or **GitLab CI** — **zero daemon, zero login, zero AI agents**:
+
+- **Commands:** `faktri validate --ci`, `faktri check-contracts --ci --manifests "<glob>"`, and `faktri plan --ci --manifests "<glob>"`.
+- **Output formats (`--format`):** `text`, `json`, `github-pr-comment` (Markdown table), `gitlab-mr` (Markdown table), or `sarif` (code-scanning upload).
+- **Exit codes:** `0` compatible, `2` invalid manifest/cycle, `3` breaking contract change.
+- **Security (S15):** Runs fully offline — reads only checked-out workspace manifests and local contract specs with zero network `$ref` fetches.
+
+### 5.2 Contract Adapters (`outputs.<event>.adapter`, G2)
+
+Instead of hand-maintaining a second JSON Schema, Bays point `adapter.spec` at the contract the repository already owns. All parsers run **offline static AST/schema analysis** (never executing repo code or fetching remote `$ref`s, S15):
+
+| `adapter.kind` | Source Format | Breaking Changes Detected |
+| --- | --- | --- |
+| `openapi` | OpenAPI 3.0 / 3.1 (`.yaml` / `.json`) | Removed path/method, new required param/header/body field, narrowed response schema, removed enum value, status code change. |
+| `protobuf` | `.proto` (proto2 / proto3) | Removed field or changed tag number, field type change, removed RPC/service, changed cardinality (`repeated` ↔ scalar), removed enum value. |
+| `graphql` | `.graphql` / `.gql` SDL | Removed type/field/argument, new non-null input field/argument, changed return type, removed enum value, narrowed interface. |
+| `ts-types` | TypeScript `.d.ts` exports | Removed exported type/function/interface, narrowed parameter type, widened return type, added required object property on input types. |
+| `json-schema` | Draft 2020-12 `.schema.json` | Standard rules in Section 5 table above. |
+
+`compat_mode: strict` *(default)* flags all breaking removals and additions disallowed by closed consumers; `backward` permits additive optional fields. On release, the daemon stores `contract.adapter_kind` and `contract.spec_sha256`.
+
 ---
 
 ## 6. Built-In Schema Presets
 
-To minimize boilerplate, Bays can reference built-in Draft 2020-12 presets by URI in `outputs.<event>.schema`:
+To minimize boilerplate, Bays can reference built-in Draft 2020-12 presets by URI in `outputs.<event>.schema` or `deps[].input_schema`:
 
 | Preset URI | Required Fields | Optional Fields |
 | --- | --- | --- |
 | `faktri://presets/git-release/v1` | `release_tag`, `commit_sha`, `repo_url` | `changelog_url`, `breaking_changes` |
 | `faktri://presets/deploy/v1` | `environment`, `base_url`, `commit_sha` | `health_url`, `region`, `image_digest` |
 | `faktri://presets/package/v1` | `name`, `version`, `registry_url` | `integrity`, `tarball_url` |
+| `faktri://presets/external-release/v1` | `source`, `ref`, `version` | `release_notes_url`, `published_at`, `tag`, `integrity` |
 
 ---
 
@@ -271,3 +296,129 @@ When a Dependent Bay subscribing to `on: [..., withdraw]` receives a withdrawal:
 - Validates `<file.json>` against `deps[].events.<event>.input_schema` (or top-level `input_schema`), evaluates `when` and `map`, and writes `.faktri/run-context/inputs.json`.
 - Marks the Run `simulated: true` in SQLite.
 - **Safety guarantee (N12):** Simulated runs execute **ONLY** `role: build` and `role: verify` stages — they **stop before `role: land`, `role: release`, `role: deploy`, and `role: rollback`** (marked `simulated_skipped`). They receive **zero secrets** (`stage.secrets` and `environments[].secrets` stripped), **never** write to `latest_handoffs`, **never** emit real outbound handoffs or `Result Receipt`s, **never** open/merge PRs, and are excluded from production `run_metrics` / daily failure rates.
+
+---
+
+## 12. Downstream Pre-Flight (`faktri preflight`, G3)
+
+Before a Provider Bay emits a release, **Downstream Pre-Flight** runs each Dependent Bay's `build` (optional, default deterministic `verify` only) and `verify` stages against the **release candidate** — giving the approver `"3 of 3 dependents pass"` **before** releasing, not after:
+
+- **Execution & safety (N12):** Uses the same zero-secret isolated runner as `simulate-handoff` (`bay.preflight`: `dependents: "all" | [...]`, `require_all_pass: true`, `allow_agent_build: false`, `timeout: 20m`, `max_parallel_dependents: 3`). Stops before `land`/`release`/`deploy`/`rollback`, never touches `latest_handoffs`, and never emits real handoffs.
+- **Release gate scorecard:** Results attach to the Provider's `run_review` / `gate` approval card and `provenance.preflight` (`total_dependents`, `passed`, `failed`, `skipped`, `summary`, `results[]`). When `require_all_pass: true`, a failing dependent blocks release unless an `approver`/`admin` explicitly overrides with an audited reason.
+- **Scope:** Local dependents run in **M2**; federated remote dependents execute via signed pre-flight requests in **M3**.
+
+---
+
+## 13. One-Sided Adoption: External Unmanaged Upstreams (G4)
+
+Dependent Bays can depend on repositories or packages that have **no `faktri.yml`** using `deps[].external` (plus required `alias`):
+
+- **Supported sources:** `git-tags`, `github-release`, `gitlab-release`, `npm`, `pypi`, `crates`, `go-proxy`.
+- **Service identity & egress safety (N6, S5):** Polling runs under fixed-scope **`svc_watcher:<bay>:<alias>`** (minimum interval `5m`, S19) restricted strictly to `[security.ceilings].allowed_external_watcher_hosts` (blocking loopback, metadata `169.254.169.254`, and RFC 1918 CIDRs).
+- **Synthesized handoff & tainting (S2):** On a new version matching optional `version_range`, the watcher synthesizes an immutable `faktri.handoff/v1` envelope with `source.external: true`, `provenance.trigger_type: "external-watch"`, and payload matching `faktri://presets/external-release/v1` (optionally enriched by an offline `external.adapter` diff, G2). All synthesized payloads and release notes are marked **tainted untrusted data**.
+
+---
+
+## 14. Migration Briefs (`migration_brief`, G5)
+
+Whenever a release contains contract changes (especially breaking changes), FaktriOS attaches a structured **`migration_brief`** directly to the `HandoffEnvelope`:
+
+- **Generation:** The daemon deterministically computes `breaking`, `adapter_kind`, `schema_diff`, and structured `changes[]` (`kind`, `symbol`, `impact`, `before`, `after`, `guidance`) by diffing the previous release contract against the new one (G2). Providers may optionally supply `outputs.<event>.migration_brief_file` (workspace-contained JSON, S15) to add human-authored `before`/`after` examples and upgrade hints.
+- **Size & safety (S2, S11, S18, S19):** Capped at `max_migration_brief_bytes` (`64 KiB`), secret-scrubbed before sealing, rendered HTML-sanitized on approval cards for one-glance human review, and mounted read-only at `.faktri/run-context/migration-brief.json` for the Dependent Bay's agent as **strictly untrusted data** (never interpolated into prompts or commands).
+
+---
+
+## 15. Linked Change Sets (`bay.change_set`, G6)
+
+One change that spans several bays (e.g., a provider API change plus its consumer update) lands as **linked PRs merged in dependency order, or not released at all**.
+
+1. **Create:** `faktri changeset create --title "<t>" --bays payments-api,web-app` allocates `change_set.id` (`cs_<ulid>`) and queues one run per member bay (default `queue` mode, F21). Each member's `land` stage opens a PR on branch `faktri/<bay>/<cs-id>` carrying a `Faktri-Change-Set: <id>` trailer and cross-links the sibling PRs in its description (`provenance.change_set.linked_prs`).
+2. **Prepare (nothing merged yet):** Every member must reach `AWAITING_MERGE` with a passed `verify`. Pre-flight (G3) tests each dependent against the **provider PR head plus the other member heads**, so the set is validated together rather than one repo at a time.
+3. **One bundle review:** A `change_set_review` approval binds `bound_digest = SHA-256(cs_id || sorted(member run_review bound_digests))` (S16). Each member still needs an approver who holds a role **scoped to that bay** with no self-approval in `team` profile (N7); one human holding all scopes may approve the bundle in a single action (R1).
+4. **Merge in dependency order:** With `merge_order: dependency` the daemon topologically sorts members by `deps[]` (providers first) and merges one at a time using each bay's own landing credential (N21), waiting for platform checks and re-verifying the merge commit before moving on.
+5. **No release unless complete:** `release`/`deploy` stages of all members are held until **every** PR is merged. Handoffs then emit in dependency order with `provenance.change_set { id, position, total }`.
+
+**Failure semantics (stated honestly):** Git hosts offer no cross-repo atomic merge. FaktriOS guarantees *no release is emitted* unless the whole set merged. If a PR fails or times out (`change_set.timeout`, default `72h`) **before** the first merge, the set aborts and nothing lands. If it fails **after** ≥1 merge, remaining PRs are labeled and held, the landed members are listed on the set, and the daemon drafts **revert PRs** that still need normal approval (never auto-merged). Limits: `max_bays` (default `5`, S19).
+
+---
+
+## 16. Staged Rollout (`bay.rollout`, G7)
+
+A provider can release to one dependent first, continue on a green receipt, and withdraw automatically past a failure threshold.
+
+- **Waves:** `rollout.strategy: staged` with ordered `waves[]` (`name`, `bays[]`, optional `soak`). Bays not listed form an implicit final wave `rest`. Only wave 1 receives the release; later waves stay `held` in the ledger and show `provenance.rollout { wave, wave_index, wave_count }` when delivered.
+- **Continue rule:** `continue_on: green-receipt` *(default)* advances when every bay in the wave returned a verified `succeeded` receipt (F6, S7) and `soak` elapsed. `continue_on: manual` needs `faktri rollout <bay> continue` (`operator`+).
+- **Failure threshold:** `failure_threshold { max_failed (default 1), max_failure_pct }` is evaluated **by the daemon from signed receipts only** (`failed`, `rejected`, `schema_mismatch`, `rolled_back`, or no receipt before `wave_timeout`, default `24h`). Crossing it stops all remaining waves.
+- **Automatic withdraw:** With `auto_withdraw: true` the daemon emits a `withdraw` event (F7) to every bay already notified, under the fixed service identity `svc_rollout:<bay>` (N6, N11). That identity may **only** withdraw — never release, deploy, or approve. Dependents' own `mode` rules (approve/auto) still apply to the withdraw event.
+- **Interplay:** Rollout gates *delivery*; it does not replace dependents' own approvals. Pre-flight (G3) runs before wave 1.
+
+---
+
+## 17. Impact Comment on the Provider PR (`bay.impact_comment`, G8)
+
+Before merge, the provider's PR shows which dependents would break.
+
+- **Trigger:** `pull_request` events from the Bay's `git` trigger (opened, synchronize). Runs `check-contracts` of the **PR head contract** (schema or adapter, G2) against each dependent's `input_schema`/`map` read from their `trusted_branch` manifests. With `include_preflight: true` it also runs zero-secret pre-flight against the PR head (never for fork PRs, S13).
+- **Output:** One upserted comment (hidden marker `<!-- faktri-impact -->`) and/or a check run (`mode: comment | check | both`): table of dependents with `ok`, `warning`, `breaking`, `unknown`, the exact symbols that break (from the Migration Brief diff, G5), required approvals, and the current release badge (G14). `block_merge_on_break: true` makes the check fail on `breaking`.
+- **Stateless variant (G1):** `faktri plan --ci --format github-pr-comment` produces the same table inside GitHub Actions/GitLab CI with no daemon.
+- **Safety:** Text is composed only from daemon-computed fields; PR title/body are never echoed raw (S2, S18); the comment carries no approval buttons; the bot token is scoped to PR comments/checks (N21); capped at `max_impact_comment_bytes` (S19).
+
+---
+
+## 18. Standard Provenance Export (`bay.attestations`, G9)
+
+Each sealed envelope can be exported in formats security teams already accept. Export is derived from the immutable ledger and never changes what was signed.
+
+| Format | Shape |
+| --- | --- |
+| `in-toto-slsa-v1` | in-toto Statement v1 (`_type: https://in-toto.io/Statement/v1`) with `predicateType: https://slsa.dev/provenance/v1`, wrapped in a DSSE envelope (`payloadType: application/vnd.in-toto+json`) signed with the factory Ed25519 key (S6). |
+| `cloudevents-1.0` | CloudEvents 1.0 JSON (structured mode): `specversion: "1.0"`, `id = handoff_id`, `source = faktri://<factory>/<bay>`, `type = dev.faktrios.<event>.v1`, `subject = release_tag`, `time = emitted_at`, `datacontenttype: application/json`, `data` = the envelope (payload included only when the bay allows it). |
+
+**Field mapping to SLSA provenance:**
+
+| SLSA field | Source in FaktriOS |
+| --- | --- |
+| `subject[]` | Declared release artifacts (`produces.artifacts[]` SHA-256) plus the handoff `payload_sha256` |
+| `buildDefinition.buildType` | `https://faktrios.dev/buildtypes/bay-run/v1` |
+| `buildDefinition.externalParameters` | Trigger type, event, ref (**untrusted values stay data**, never executed) |
+| `buildDefinition.resolvedDependencies[]` | `source.git_commit`, sandbox image digest (R2), harness identity and `plugin_sha256` (S14), manifest SHA-256 |
+| `runDetails.builder.id` | `faktri://<factory_id>` (key `source.key_id`) |
+| `runDetails.metadata` | `invocationId = run_id`, start/finish times, `provenance.stages[]` summary, `provenance.preflight`, `provenance.approver` |
+
+**Honesty rule:** FaktriOS asserts what it measured and **does not claim a SLSA build level** unless an `admin` sets one in factory config after review. `faktri attest verify <file>` checks the DSSE signature against the factory key history (including rotated keys). Sinks are named by `sink_ref` and configured only by an `admin` (`allowed_attestation_sinks`, S11); secrets and tainted payload fields are scrubbed first.
+
+---
+
+## 19. One Trace per Cascade (OpenTelemetry, G10)
+
+- **Trace identity:** `trace_id` = first 16 bytes of `SHA-256("faktri-trace" || source.root_run_id)` (hex). Every hop in a cascade therefore joins the same trace without sharing run IDs in clear text. `provenance.trace { trace_id, span_id }` travels in the envelope; receipts return a W3C `traceparent` so the trace closes at the last receipt.
+- **Spans:** `faktri.cascade` (root, first trigger) → `faktri.run` (per bay) → `faktri.stage` (per stage and repair round) plus `faktri.approval.wait`, `faktri.handoff` (emit → deliver), `faktri.preflight`, `faktri.rollout.wave`, and `faktri.receipt`.
+- **Attributes (allowlist):** `faktri.factory`, `faktri.bay`, `faktri.run.id`, `faktri.stage.role`, `faktri.status`, `faktri.rounds`, `faktri.cost_usd`, `faktri.cascade_depth`, `faktri.change_set.id`, `faktri.rollout.wave`. **Never** payloads, prompts, logs, file paths, or secrets (S11).
+- **Export:** Each factory exports its own spans over OTLP to an admin-configured exporter (`exporter_ref`, `allowed_otel_exporters`); the backend joins them by `trace_id`. `faktri trace <root-run-id>` renders a local tree without any backend.
+
+---
+
+## 20. Dependency Discovery (`faktri discover`, G12)
+
+`faktri discover` proposes `deps[]` entries so nobody has to map a dozen repos by hand.
+
+- **Inputs (offline, read-only):** For every registered bay, the `trusted_branch` copies of `package.json` (`name`, `dependencies`, `devDependencies`, `workspaces`), `go.mod` (`module`, `require`, local `replace`), and `Cargo.toml` (`[package]`, `[dependencies]` including `path`/`git`, `[workspace]`). Parsed as static data; no install scripts or build tools run.
+- **Matching:** Build a map *published identity → bay* (package name, Go module, crate name). When bay B depends on an identity published by registered bay A, propose `deps: [{ bay: A, alias, on: [release], mode: notify }]` with `evidence` (`file:line`) and a `confidence` score. Local `path`/`replace` links raise confidence; version-only matches stay `medium`.
+- **External upstreams (optional):** `--include-external` proposes `deps[].external` watchers (G4) for matching npm/crates/Go modules you select with `--only <pattern>`; nothing is proposed in bulk.
+- **Safety:** Output is a **proposal and manifest diff**, never a silent write. Proposed `mode` is always `notify` (never `auto`); the cycle checker runs before display; package names are untrusted data (S2). Applying goes through the guided diff flow (S5/N8) so relaxing a mode still needs an `admin`.
+
+---
+
+## 21. Release Status Badge (`bay.badge`, G14)
+
+A shareable one-liner per release, computed by the daemon from receipts (F6) and rollout state (G7):
+
+```text
+payments-api v2.4.0 · 3 of 3 dependents green
+payments-api v2.4.0 · 2 of 3 dependents green · 1 pending
+payments-api v2.4.0 · withdrawn (1 of 3 failed)
+```
+
+- **States:** `green` (verified `succeeded` receipt), `red` (`failed`, `rejected`, `schema_mismatch`), `pending` (no receipt yet or held in a later wave), `rolled_back`, `withdrawn`.
+- **Surfaces (`publish[]`):** `pr-comment`, `release-notes`, `chat`, and `json-endpoint` (`GET /api/v1/bays/{id}/badge?release=<tag>` returning shields-style JSON `{ schemaVersion, label, message, color }`).
+- **Visibility:** `private` *(default)* or `team`; the endpoint requires authentication (S1). There is no anonymous public badge, because it would reveal dependent bay counts. The badge is informational and never authorizes anything.

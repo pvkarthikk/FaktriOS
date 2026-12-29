@@ -48,6 +48,50 @@ bay:
   review:
     mode: combined
     pr_merge_satisfies_review: true
+  preflight:
+    enabled: true
+    dependents: all
+    require_all_pass: true
+    allow_agent_build: false
+    timeout: 20m
+  change_set:
+    enabled: true
+    merge_order: dependency
+    atomic: true
+    max_bays: 3
+  rollout:
+    strategy: staged
+    waves:
+      - name: canary
+        bays:
+          - web-app
+        soak: 30m
+    continue_on: green-receipt
+    failure_threshold:
+      max_failed: 1
+    auto_withdraw: true
+  impact_comment:
+    enabled: true
+    target: github
+    mode: both
+    max_dependents_listed: 20
+  badge:
+    enabled: true
+    publish:
+      - pr-comment
+      - release-notes
+      - chat
+    visibility: team
+  attestations:
+    formats:
+      - in-toto-slsa-v1
+      - cloudevents-1.0
+    sign: true
+    sink_ref: security-evidence
+  telemetry:
+    enabled: true
+    sampling: 1
+    exporter_ref: otel-default
   assembly_lines:
     max_lines: 2
     default_mode: queue
@@ -104,6 +148,20 @@ triggers:
       - "**/*.md"
     ignore_faktri_commits: true
     enabled: true
+  - id: tracker-issues
+    type: github-issue
+    events:
+      - labeled
+    tracker:
+      project: acme/payments-api
+      labels:
+        - faktri
+      allowed_reporters:
+        - karthik
+      writeback:
+        pr_link: true
+        receipt: true
+    enabled: true
   - id: slack-ops
     type: slack
     events:
@@ -115,6 +173,11 @@ outputs:
   release:
     version: 1.2.0
     source: .faktri/outputs/release.json
+    adapter:
+      kind: openapi
+      spec: api/openapi.yaml
+      compat_mode: strict
+    migration_brief_file: .faktri/outputs/migration-brief.json
     schema:
       $schema: https://json-schema.org/draft/2020-12/schema
       $id: https://faktrios.dev/examples/payments-api/release.schema.json

@@ -191,9 +191,298 @@
         "review": {
           "$ref": "#/$defs/reviewConfig"
         },
+        "preflight": {
+          "$ref": "#/$defs/preflightConfig"
+        },
+        "change_set": {
+          "$ref": "#/$defs/changeSetConfig"
+        },
+        "rollout": {
+          "$ref": "#/$defs/rolloutConfig"
+        },
+        "impact_comment": {
+          "$ref": "#/$defs/impactCommentConfig"
+        },
+        "badge": {
+          "$ref": "#/$defs/badgeConfig"
+        },
+        "attestations": {
+          "$ref": "#/$defs/attestationConfig"
+        },
+        "telemetry": {
+          "$ref": "#/$defs/telemetryConfig"
+        },
         "template": {
           "$ref": "#/$defs/bayTemplate"
         }
+      }
+    },
+    "contractAdapter": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "spec"],
+      "description": "Builds and diffs an output contract directly from an existing OpenAPI, Protobuf, GraphQL, or TypeScript declaration file (offline static parsing, S15, G2).",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["openapi", "protobuf", "graphql", "ts-types", "json-schema"]
+        },
+        "spec": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Workspace-contained relative path to the source specification file (no `..` or symlink escape, S15)."
+        },
+        "export_symbols": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true,
+          "description": "Optional allowlist of symbols/operations included in the contract."
+        },
+        "compat_mode": {
+          "type": "string",
+          "enum": ["strict", "backward"],
+          "default": "strict"
+        }
+      }
+    },
+    "preflightConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Pre-release downstream pre-flight verification across dependent bays before emitting a release (G3).",
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false
+        },
+        "dependents": {
+          "oneOf": [
+            { "const": "all" },
+            {
+              "type": "array",
+              "minItems": 1,
+              "uniqueItems": true,
+              "items": { "$ref": "#/$defs/bayRef" }
+            }
+          ]
+        },
+        "require_all_pass": {
+          "type": "boolean",
+          "default": true
+        },
+        "allow_agent_build": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether pre-flight may invoke agentic `build` stages on dependents (enabling requires `admin`, S5)."
+        },
+        "timeout": {
+          "$ref": "#/$defs/duration",
+          "default": "20m"
+        },
+        "max_parallel_dependents": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 3
+        }
+      }
+    },
+    "externalSource": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source", "ref"],
+      "description": "One-sided adoption watcher polling tags, releases, or package registries for an unmanaged upstream repo without `faktri.yml` (G4).",
+      "properties": {
+        "source": {
+          "type": "string",
+          "enum": ["git-tags", "github-release", "gitlab-release", "npm", "pypi", "crates", "go-proxy"]
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Upstream repository slug, package name, or module path."
+        },
+        "version_range": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional semver range filter (e.g., `^17.0.0`)."
+        },
+        "poll_interval": {
+          "$ref": "#/$defs/duration",
+          "default": "15m"
+        },
+        "adapter": {
+          "$ref": "#/$defs/contractAdapter"
+        }
+      }
+    },
+    "changeSetConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Linked change set: one change spanning several bays lands as linked PRs merged in dependency order or not at all (G6).",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "merge_order": {
+          "type": "string",
+          "enum": ["dependency", "manual"],
+          "default": "dependency",
+          "description": "`dependency` merges providers before dependents using the deps[] DAG."
+        },
+        "atomic": {
+          "type": "boolean",
+          "default": true,
+          "description": "All linked PRs must be verified and approved before the first merge; if any later merge fails, remaining PRs are closed/held and landed ones are reported for revert."
+        },
+        "require_preflight": { "type": "boolean", "default": true },
+        "max_bays": { "type": "integer", "minimum": 2, "default": 5 },
+        "timeout": { "$ref": "#/$defs/duration", "default": "72h" }
+      }
+    },
+    "rolloutConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Staged rollout of a release to dependents in waves with automatic withdraw past a failure threshold (G7).",
+      "properties": {
+        "strategy": { "type": "string", "enum": ["all", "staged"], "default": "all" },
+        "waves": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["name", "bays"],
+            "properties": {
+              "name": { "$ref": "#/$defs/slug" },
+              "bays": {
+                "type": "array",
+                "minItems": 1,
+                "uniqueItems": true,
+                "items": { "$ref": "#/$defs/bayRef" }
+              },
+              "soak": { "$ref": "#/$defs/duration" }
+            }
+          }
+        },
+        "continue_on": { "type": "string", "enum": ["green-receipt", "manual"], "default": "green-receipt" },
+        "failure_threshold": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "max_failed": { "type": "integer", "minimum": 1, "default": 1 },
+            "max_failure_pct": { "type": "number", "minimum": 0, "maximum": 100 }
+          }
+        },
+        "auto_withdraw": {
+          "type": "boolean",
+          "default": true,
+          "description": "Daemon emits a `withdraw` event under `svc_rollout:<bay>` when the threshold is crossed (N6, N11)."
+        },
+        "wave_timeout": { "$ref": "#/$defs/duration", "default": "24h" }
+      }
+    },
+    "impactCommentConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Impact comment on the provider's pull request showing which dependents would break before merge (G8).",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "target": { "type": "string", "enum": ["github", "gitlab"], "default": "github" },
+        "mode": { "type": "string", "enum": ["comment", "check", "both"], "default": "comment" },
+        "include_preflight": {
+          "type": "boolean",
+          "default": false,
+          "description": "Also run zero-secret pre-flight against the PR head (never for fork PRs, S13)."
+        },
+        "max_dependents_listed": { "type": "integer", "minimum": 1, "default": 20 },
+        "block_merge_on_break": { "type": "boolean", "default": false }
+      }
+    },
+    "badgeConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Shareable one-line release status badge such as `v2.4.0, 3 of 3 dependents green` computed by the daemon from receipts (G14).",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "publish": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "enum": ["pr-comment", "release-notes", "chat", "json-endpoint"] }
+        },
+        "visibility": { "type": "string", "enum": ["private", "team"], "default": "private" }
+      }
+    },
+    "attestationConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Standards-based export of each sealed envelope as in-toto/SLSA attestation and/or CloudEvents (G9).",
+      "properties": {
+        "formats": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": { "type": "string", "enum": ["in-toto-slsa-v1", "cloudevents-1.0"] }
+        },
+        "sign": { "type": "boolean", "default": true, "description": "Wrap in a DSSE envelope signed with the factory Ed25519 key (S6)." },
+        "attach_to_release": { "type": "boolean", "default": true },
+        "sink_ref": { "type": "string", "minLength": 1, "description": "Name of a factory-admin-configured sink; endpoints never live in faktri.yml (S11)." }
+      }
+    },
+    "telemetryConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "OpenTelemetry export: one trace per cascade keyed by source.root_run_id (G10).",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "sampling": { "type": "number", "minimum": 0, "maximum": 1, "default": 1 },
+        "exporter_ref": { "type": "string", "minLength": 1, "description": "Name of a factory-admin-configured OTLP exporter (S11)." },
+        "include_payloads": { "const": false, "description": "Payloads, prompts and logs are never exported as span attributes." }
+      }
+    },
+    "trackerConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["project"],
+      "description": "Issue-tracker intake and write-back for `github-issue`, `jira`, and `linear` triggers (G11).",
+      "properties": {
+        "project": { "type": "string", "minLength": 1, "description": "Repository slug, Jira project key, or Linear team key." },
+        "labels": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+        "statuses": { "type": "array", "uniqueItems": true, "items": { "type": "string", "minLength": 1 } },
+        "allowed_reporters": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Tracker accounts mapped to Factory principals; tickets from others are ignored (S1, S8)."
+        },
+        "writeback": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "pr_link": { "type": "boolean", "default": true },
+            "receipt": { "type": "boolean", "default": true },
+            "transition_to": { "type": "string", "minLength": 1 }
+          }
+        }
+      }
+    },
+    "acpConfig": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Agent Client Protocol (JSON-RPC 2.0 over stdio) client settings; FaktriOS acts as the ACP client and the agent is a sandboxed subprocess (G13).",
+      "properties": {
+        "protocol_version": { "type": "integer", "const": 1, "default": 1 },
+        "capabilities": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "fs": { "type": "boolean", "default": true, "description": "Serve fs/read_text_file and fs/write_text_file confined to the stage worktree." },
+            "terminal": { "type": "boolean", "default": false, "description": "Serve terminal/* inside the stage sandbox only." }
+          }
+        },
+        "permission_policy": {
+          "type": "string",
+          "enum": ["deny-all", "allow-workspace-reads", "allow-workspace-edits"],
+          "default": "allow-workspace-edits",
+          "description": "Answers session/request_permission automatically by policy; anything outside the policy is rejected (reject_once)."
+        },
+        "forward_mcp_servers": { "type": "boolean", "default": false }
       }
     },
     "reviewConfig": {
@@ -456,10 +745,19 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["type"],
+      "allOf": [
+        {
+          "if": { "properties": { "type": { "const": "acp" } }, "required": ["type"] },
+          "then": { "required": ["command", "acp"] }
+        }
+      ],
       "properties": {
+        "acp": {
+          "$ref": "#/$defs/acpConfig"
+        },
         "type": {
           "type": "string",
-          "enum": ["shell", "docker", "claude-code", "codex", "openhands", "custom"],
+          "enum": ["shell", "docker", "claude-code", "codex", "openhands", "acp", "custom"],
           "description": "Adapter implementation used to execute stages referencing this harness."
         },
         "image": {
@@ -517,7 +815,7 @@
         },
         "type": {
           "type": "string",
-          "enum": ["cli", "git", "webhook", "cron", "slack", "discord", "telegram"],
+          "enum": ["cli", "git", "webhook", "cron", "slack", "discord", "telegram", "github-issue", "jira", "linear"],
           "description": "Inbound channel/trigger type."
         },
         "events": {
@@ -551,6 +849,9 @@
         "channel": {
           "type": "string",
           "description": "Chat channel identifier (used by `slack`, `discord`, `telegram`)."
+        },
+        "tracker": {
+          "$ref": "#/$defs/trackerConfig"
         },
         "filter": {
           "type": "string",
@@ -621,18 +922,31 @@
     "dependency": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["bay", "on"],
-      "anyOf": [
-        { "required": ["mode"] },
-        { "required": ["events"] }
+      "required": ["on"],
+      "allOf": [
+        {
+          "anyOf": [
+            { "required": ["mode"] },
+            { "required": ["events"] }
+          ]
+        },
+        {
+          "oneOf": [
+            { "required": ["bay"] },
+            { "required": ["external", "alias"] }
+          ]
+        }
       ],
       "properties": {
         "bay": {
           "$ref": "#/$defs/bayRef"
         },
+        "external": {
+          "$ref": "#/$defs/externalSource"
+        },
         "alias": {
           "$ref": "#/$defs/slug",
-          "description": "Local alias referencing this upstream dependency inside expressions."
+          "description": "Local alias referencing this upstream dependency inside expressions (required when `external` is set, G4)."
         },
         "on": {
           "type": "array",
@@ -715,7 +1029,11 @@
     "outputContract": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["version", "source", "schema"],
+      "required": ["version", "source"],
+      "anyOf": [
+        { "required": ["schema"] },
+        { "required": ["adapter"] }
+      ],
       "properties": {
         "version": {
           "$ref": "#/$defs/semver",
@@ -732,6 +1050,14 @@
             { "type": "object" },
             { "type": "string", "minLength": 1 }
           ]
+        },
+        "adapter": {
+          "$ref": "#/$defs/contractAdapter"
+        },
+        "migration_brief_file": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Optional workspace-contained JSON file enriching the auto-generated Migration Brief with before/after examples and guidance (S15, G5)."
         }
       }
     },

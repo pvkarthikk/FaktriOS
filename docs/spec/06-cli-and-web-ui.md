@@ -31,9 +31,17 @@ FaktriOS ships **CLI-first (Phase 1)** followed by a **local self-hosted Web UI 
 | `faktri bay create` | `[--guided] [--template <id>] [--lang <l>] [--framework <f>] [--app <a>] [--path <dir>]` | Create a new Bay manually, from a curated v1 template, or via a Factory Manager interview (F19, N18). |
 | `faktri template` | `list \| show <id> \| add <name> <path\|git-url> [--commit <sha> --sha256 <hash>] \| update <name> \| diff <bay> \| upgrade <bay> \| rm <name> \| validate <path>` | Browse built-ins, `admin`-pin/update Git template packs (N15), or 3-way diff/upgrade Bays (F19, N19). |
 | `faktri register` | `[path] [--scan <repo-dir>]` | Register a Bay (or `--scan` a monorepo, F11); exceeding Safe Defaults pauses in `pending_admin_approval` (N8). |
-| `faktri validate` | `[path] [--all] [--strict]` | Validate `faktri.yml` against `faktri.v1.schema.json`, check S2/S3/S4 rules (no injection, sandbox, verify `allow_failure: false`), and detect DAG cycles. |
-| `faktri check-contracts` | `[bay-id] [--strict] [--against <ref>]` | Compare Provider `outputs` schemas against all local/remote Dependent `input_schema` and `map` paths; report breaking changes. |
-| `faktri plan` | `<bay-id> [--event <e>] [--payload <file>]` | Read-only cascade preview listing affected downstream bays, `when` filters, pause states, and required approvals (F8). |
+| `faktri validate` | `[path] [--all] [--strict] [--ci] [--format <fmt>]` | Validate `faktri.yml` against `faktri.v1.schema.json`, check S2/S3/S4 rules, and detect DAG cycles (stateless in `--ci`, G1). |
+| `faktri check-contracts` | `[bay-id] [--strict] [--against <ref>] [--ci] [--manifests <glob>] [--format github-pr-comment\|gitlab-mr\|json\|sarif]` | Compare Provider `outputs` (schema or adapter, G2) against Dependent `input_schema`/`map`; runs daemonless in `--ci` (G1). |
+| `faktri plan` | `<bay-id> [--event <e>] [--payload <file>] [--ci] [--manifests <glob>] [--format <fmt>]` | Read-only cascade preview listing downstream bays, `when` filters, pauses, and approvals (daemonless in `--ci`, F8, G1). |
+| `faktri changeset` | `create --title <t> --bays <a,b> \| status <id> \| list \| abort <id>` | Create and track a linked change set; abort before first merge (`operator`+, G6). Approvals go through `faktri approve`. |
+| `faktri rollout` | `<bay> [status \| continue \| pause \| withdraw] [--release <tag>]` | Inspect or steer a staged rollout (`continue`/`pause`/`withdraw` need `operator`+, G7). |
+| `faktri impact` | `<bay> --pr <number\|url> [--post] [--format github-pr-comment\|json]` | Compute (and optionally post) the dependents-impact report for a provider PR (G8). |
+| `faktri attest` | `export <handoff-id> --format in-toto-slsa-v1\|cloudevents-1.0 [--out <file>] \| verify <file>` | Export a sealed envelope as an in-toto/SLSA DSSE attestation or CloudEvents JSON, or verify one (G9). |
+| `faktri trace` | `<root-run-id> [--format tree\|otlp-json]` | Show the cascade trace from first trigger to last receipt (G10). |
+| `faktri discover` | `[--bay <id> \| --all] [--include-external --only <pattern>] [--apply]` | Propose `deps[]` from `package.json`, `go.mod`, `Cargo.toml` across registered bays; `--apply` opens the guided diff flow, never a silent write (G12). |
+| `faktri badge` | `<bay> [--release <tag>] [--format text\|markdown\|json]` | Print the release status line, e.g. `v2.4.0 · 3 of 3 dependents green` (G14). |
+| `faktri preflight` | `<bay-id> [--ref <git-ref>] [--payload <file>] [--dependents <list>] [--allow-agent-build]` | Run dependent bays' build/verify against the release candidate before releasing (`"3 of 3 dependents pass"`, zero secrets, G3, N12). |
 | `faktri simulate-handoff` | `<bay-id> --from <alias> --payload <file>` | Test a Dependent Bay (`build`/`verify` only; zero secrets; stops before `land`/`release`/`deploy`/`rollback`, F9, N12). |
 | `faktri withdraw` | `<bay-id> <handoff-id> [--reason <text>]` | Emit a `withdraw` handoff pulling a prior release and triggering dependent cancellations/rollbacks (F7, N11). |
 | `faktri promote` | `<bay-id> <run-id\|commit> --to <env>` | Promote a verified build to the next environment with per-environment approval gates (F12). |
@@ -89,7 +97,8 @@ The Web UI is a single-page app compiled to static assets and embedded inside th
 | **Bay Flow Inspector, Assembly Lines & Task Queue** | Visual DAG of a single Bay's stages (`build`, `verify`, `gate`, `land`, `release`, `deploy`, `rollback`), live **Assembly Lines (`line-1..line-N`)** side-by-side (each showing its `git-worktree`, stage, and budget), interactive **Task Queue** (continuous submission in `queue` or `parallel` mode, cancel queued tasks, F21), `repair` loop indicator, `produces`/`consumes` artifacts (F10), and **Environment Promotion Pipeline** (`staging` → `production`, F12). |
 | **Handoff Ledger & Receipt Rollup Viewer** | Searchable timeline of emitted/received `HandoffEnvelope` records, **Receipt Rollup Badges (`2 of 3 dependents green`, F6)**, SHA-256 + Ed25519 badge, structured `approver` provenance, **Withdraw**, and **Replay**. |
 | **Cost & Delivery Dashboard** | Per-bay and per-day spend vs. budgets, lead time, failure rate, first-pass vs. repair recovery rate, and approval wait times (F13). |
-| **Approval & Escalation Inbox** | Unified queue for (a) paused `gate` stages / `mode: approve` handoffs with reminder/escalation timers (F14) and (b) **Admin Privilege Escalation** requests (`pending_admin_approval`, `admin` only, S5). |
+| **Change Sets & Rollouts** | Linked-PR board (merge order, bundle approval, partial-failure revert drafts, G6) and wave timeline with receipt colors, threshold meter, and release badge (G7, G14); cascade trace view (G10). |
+| **Approval & Escalation Inbox** | Unified queue for (a) paused `run_review` / `gate` / `mode: approve` handoffs with **Pre-Flight Scorecard (`"3 of 3 dependents pass"`, G3)**, **sanitized Migration Brief diff (G5)**, and reminder/escalation timers (F14), and (b) **Admin Privilege Escalation** requests (`pending_admin_approval`, `admin` only, S5). |
 | **Remote Factories Manager** | Peer cards showing online/degraded/offline status, negotiated protocol version (F16), paused scopes, heartbeat latency, granted scopes, outbox/DLQ depth, pairing invite generator, and opt-in remote config override editor. |
 | **Live Run Log Streamer** | Real-time WebSocket log viewer split by stage and **repair-loop round timeline** (F2), showing scrubbed stdout/stderr, elapsed duration, exit code, PR link, and cumulative token/USD budget meter. |
 
@@ -123,6 +132,16 @@ Served over a Unix domain socket (`~/.faktri/faktri.sock`, mode `0600`) on Linux
 | `/api/v1/data/purge` | `POST` | Securely delete expired logs, chat, artifacts, or retained worktrees (`admin`, S12). |
 | `/api/v1/bays` | `GET` / `POST` | List or register local Bays (plus cached remote Bays with `?include_remote=true`). |
 | `/api/v1/bays/{id}/plan` | `POST` | Run read-only cascade preview across downstream bays (F8). |
+| `/api/v1/changesets` | `GET` / `POST` | List or create linked change sets (`viewer`+ / `operator`+, G6). |
+| `/api/v1/changesets/{id}` | `GET` / `DELETE` | Set detail with member PRs, merge order, bundle approval; `DELETE` aborts before first merge (G6). |
+| `/api/v1/bays/{id}/rollout` | `GET` / `POST` | Rollout waves and receipts; `POST` actions `continue`, `pause`, `withdraw` (`operator`+, G7). |
+| `/api/v1/bays/{id}/impact` | `POST` | Compute the PR impact report (`operator`+, G8). |
+| `/api/v1/handoffs/{id}/attestation` | `GET` | Download the DSSE/in-toto or CloudEvents export (`viewer`+, `?format=`, G9). |
+| `/api/v1/traces/{root_run_id}` | `GET` | Cascade trace tree (`viewer`+, G10). |
+| `/api/v1/discover` | `POST` | Produce dependency proposals (`operator`+, G12). |
+| `/api/v1/bays/{id}/badge` | `GET` | Shields-style JSON for a release badge (authenticated, G14). |
+| `/v1/trackers/{bay}/{trigger}` | `POST` | Signed tracker webhook intake for `github-issue`/`jira`/`linear` triggers (G11). |
+| `/api/v1/bays/{id}/preflight` | `POST` | Run zero-secret downstream pre-flight verification across dependents (`operator`+, G3). |
 | `/api/v1/bays/{id}/simulate-handoff` | `POST` | Run isolated simulated handoff test (F9). |
 | `/api/v1/bays/{id}/withdraw` | `POST` | Emit a `withdraw` envelope superseding a prior release (`operator`+, F7). |
 | `/api/v1/bays/{id}/promote` | `POST` | Promote a verified build to the next environment (`operator`+, F12). |
