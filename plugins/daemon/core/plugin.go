@@ -16,6 +16,7 @@ import (
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	daemonseam "github.com/pvkarthikk/FaktriOS/internal/seams/daemon"
+	fedseam "github.com/pvkarthikk/FaktriOS/internal/seams/federation"
 	ipcseam "github.com/pvkarthikk/FaktriOS/internal/seams/ipc"
 	schedseam "github.com/pvkarthikk/FaktriOS/internal/seams/scheduler"
 	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
@@ -32,6 +33,7 @@ func (plugin) Inject() []cordis.Dependency {
 		cordis.Require(storeseam.ServiceKey),
 		cordis.Require(ipcseam.ServiceKey),
 		cordis.Optional(schedseam.ServiceKey),
+		cordis.Optional(fedseam.TransportKey),
 	}
 }
 
@@ -177,6 +179,22 @@ func (s *service) ServeForeground() error {
 		<-sigCh
 		_ = s.ipc.Shutdown()
 	}()
+
+	if fed, ok := cordis.Use[fedseam.Transport](s.ctx, fedseam.TransportKey); ok {
+		listenAddr := strings.TrimSpace(os.Getenv("FAKTRI_FEDERATION_LISTEN"))
+		if listenAddr == "" {
+			if db, err := s.store.DB(); err == nil {
+				_ = db.QueryRow(`SELECT value FROM factory_settings WHERE key = 'federation_listen_addr'`).Scan(&listenAddr)
+				listenAddr = strings.TrimSpace(listenAddr)
+			}
+		}
+		if listenAddr != "" {
+			if _, err := fed.StartTLS(listenAddr); err != nil {
+				return fmt.Errorf("start federation TLS listener on %s: %w", listenAddr, err)
+			}
+			defer func() { _ = fed.Stop() }()
+		}
+	}
 
 	if sched, ok := cordis.Use[schedseam.Service](s.ctx, schedseam.ServiceKey); ok {
 		sched.Start(30 * time.Second)

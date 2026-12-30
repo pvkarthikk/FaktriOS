@@ -3,7 +3,9 @@
 package acceptance
 
 import (
+	"archive/tar"
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -21,12 +23,14 @@ import (
 	bkseam "github.com/pvkarthikk/FaktriOS/internal/seams/backup"
 	csseam "github.com/pvkarthikk/FaktriOS/internal/seams/changeset"
 	cliseam "github.com/pvkarthikk/FaktriOS/internal/seams/cli"
+	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
 	evseam "github.com/pvkarthikk/FaktriOS/internal/seams/evolve"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
 	memseam "github.com/pvkarthikk/FaktriOS/internal/seams/memory"
 	policyseam "github.com/pvkarthikk/FaktriOS/internal/seams/policy"
 	tplseam "github.com/pvkarthikk/FaktriOS/internal/seams/template"
 	uiseam "github.com/pvkarthikk/FaktriOS/internal/seams/webui"
+	"github.com/pvkarthikk/FaktriOS/internal/testutil"
 	"github.com/pvkarthikk/FaktriOS/profiles"
 )
 
@@ -257,8 +261,15 @@ max_assembly_lines_per_bay = 4
 	if !strings.Contains(string(upgJSON), "custom/signing.toml") {
 		t.Fatalf("AC-8.4/N19 user customization was lost during upgrade: %s", string(upgJSON))
 	}
-	// Admin-pinned Git pack (non-admin exit 4, wrong SHA-256 fails, valid admin succeeds!)
-	packBytes := []byte("verified-pack-content")
+	// Admin-pinned Git pack (non-admin exit 4, wrong SHA-256 fails, real .tar.gz archive extracted cleanly!)
+	var tarBuf bytes.Buffer
+	gzw := gzip.NewWriter(&tarBuf)
+	tw := tar.NewWriter(gzw)
+	_ = tw.WriteHeader(&tar.Header{Name: "templates/rust-tauri-desktop.template.json", Mode: 0o644, Size: int64(len(rustRaw))})
+	_, _ = tw.Write(rustRaw)
+	_ = tw.Close()
+	_ = gzw.Close()
+	packBytes := tarBuf.Bytes()
 	packSum := sha256.Sum256(packBytes)
 	if _, err := tpl.AddPack(tplseam.AddPackRequest{
 		ID: "team-pack", GitURL: "https://git.local/templates.git", CommitSHA: "1234567890abcdef",
@@ -268,10 +279,9 @@ max_assembly_lines_per_bay = 4
 	}
 	if _, err := tpl.AddPack(tplseam.AddPackRequest{
 		ID: "team-pack", GitURL: "https://git.local/templates.git", CommitSHA: "1234567890abcdef",
-		ExpectedSHA256: hex.EncodeToString(packSum[:]), ArchiveBytes: packBytes,
-		TemplateJSONs: map[string][]byte{"rust-tauri-desktop": rustRaw}, ActorID: admin.ID,
+		ExpectedSHA256: hex.EncodeToString(packSum[:]), ArchiveBytes: packBytes, ActorID: admin.ID,
 	}); err != nil {
-		t.Fatalf("AC-8.4 admin AddPack failed: %v", err)
+		t.Fatalf("AC-8.4 admin AddPack real tar.gz failed: %v", err)
 	}
 
 	// --- AC-8.5 (F20, R6, R7): Memory isolation, taint propagation, playbook approval, pin cap, purge ---
@@ -318,15 +328,54 @@ max_assembly_lines_per_bay = 4
 		t.Fatalf("AC-8.5 expected 0 memory rows after purge, got %d", len(remaining))
 	}
 
-	// --- AC-8.6 & AC-8.9 (F20, R3, R4, R8): Governed evolution, trial overlay, PR+trust adoption, auto-revert ---
-	cleanEp, _ := mem.Record(memseam.RecordRequest{BayID: "payments-api", Tier: "episodic", Key: "ok1", Content: "verified fast build"})
+	// --- AC-8.6 & AC-8.9 (F20, R3, R4, R8, P1.21): Real measured evolution trial overlays, auto-eval, PR+trust adoption, auto-revert ---
+	evBayDir := t.TempDir()
+	evBayYML := `apiVersion: faktri/v1
+bay:
+  id: evolve-demo
+  name: Evolve Demo
+  repo: { url: https://github.com/acme/evolve-demo, trusted_branch: main, root: . }
+  workspace: { sandbox: { isolation: container, image: ghcr.io/faktrios/base@sha256:4b8c2a9f7e1d3c5b6a8e0f2d4c6b8a0e1f3d5c7b9a2e4f6c8d0a1b3e5f7a9c1d, network: none } }
+  review: { mode: none }
+harnesses:
+` + testutil.ShellHarnessYAML() + `flow:
+  - id: build
+    role: build
+    harness: ci-shell
+    command: "` + testutil.CmdTrue() + `"
+  - id: verify
+    role: verify
+    harness: ci-shell
+    needs: [build]
+    command: "` + testutil.CmdTrue() + `"
+`
+	evManifestPath := filepath.Join(evBayDir, "faktri.yml")
+	_ = os.WriteFile(evManifestPath, []byte(evBayYML), 0o644)
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.email", "ci@example.com"},
+		{"config", "user.name", "CI"},
+		{"add", "faktri.yml"},
+		{"commit", "-m", "init"},
+	} {
+		c := exec.Command("git", args...)
+		c.Dir = evBayDir
+		if o, err := c.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, o)
+		}
+	}
+	evLM, _ := ldr.LoadFile(evManifestPath)
+	_, _, _ = pol.RegisterBay(admin.ID, evLM)
+	eng, _ := cordis.MustUse[engseam.Scheduler](ctx, engseam.ServiceKey)
+
+	cleanEp, _ := mem.Record(memseam.RecordRequest{BayID: "evolve-demo", Tier: "episodic", Key: "ok1", Content: "verified fast build"})
 	if err := ev.Enable(true, 3, admin.ID); err != nil {
 		t.Fatalf("Enable evolve: %v", err)
 	}
-	// 1. Improved proposal adopted via git-land PR + faktri trust
+	// 1. Improved proposal measured from a real run with overlay -> adopted via PR + trust!
 	pGood, err := ev.Propose(evseam.ProposeRequest{
-		Scope: "bay", BayID: "payments-api", Title: "Cache Go build modules", Summary: "Speeds up verify stage",
-		TargetKind: "faktri-yml", TargetPath: "faktri.yml", Patch: "+cache: go-mod",
+		Scope: "bay", BayID: "evolve-demo", Title: "Cache Go build modules", Summary: "Speeds up verify stage",
+		TargetKind: "faktri-yml", TargetPath: "faktri.yml", Patch: `{"stage_commands":{"verify":"` + testutil.CmdTrue() + `"}}`,
 		EpisodeIDs: []string{cleanEp.ID}, AIConfidence: 0.99, AIRequiresAdmin: false,
 	})
 	if err != nil {
@@ -335,9 +384,12 @@ max_assembly_lines_per_bay = 4
 	if _, err := ev.StartTrial(pGood.ID, op.ID); err != nil {
 		t.Fatalf("StartTrial pGood: %v", err)
 	}
-	pGood, err = ev.RecordTrialOutcome(pGood.ID, evseam.TrialOutcome{Succeeded: true, CostUSD: 0.1, DurationMS: 500})
-	if err != nil || pGood.Verdict != "improved" {
-		t.Fatalf("AC-8.6 expected improved verdict, got %+v (%v)", pGood, err)
+	if _, err := eng.Enqueue(engseam.EnqueueRequest{BayID: "evolve-demo", TriggerType: "cli", InitiatorID: op.ID}); err != nil {
+		t.Fatalf("real trial run pGood failed: %v", err)
+	}
+	pGoodAfter, err := ev.Get(pGood.ID)
+	if err != nil || pGoodAfter.Verdict != "improved" {
+		t.Fatalf("AC-8.6 expected auto-measured improved verdict, got %+v (%v)", pGoodAfter, err)
 	}
 	// Adoption without PR+trust must fail (R4)!
 	if _, err := ev.Adopt(pGood.ID, admin.ID, false, false); err == nil {
@@ -348,10 +400,10 @@ max_assembly_lines_per_bay = 4
 		t.Fatalf("AC-8.6 Adopt with PR + trust failed: %+v (%v)", adopted, err)
 	}
 
-	// 2. Regressing proposal auto-reverts!
+	// 2. Regressing proposal measured from a real failing trial overlay -> auto-reverts!
 	pBad, err := ev.Propose(evseam.ProposeRequest{
-		Scope: "bay", BayID: "payments-api", Title: "Aggressive verify timeout", Summary: "May flake",
-		TargetKind: "template", TargetPath: "go-http-api", Patch: "-timeout: 15m\n+timeout: 1m",
+		Scope: "bay", BayID: "evolve-demo", Title: "Aggressive verify timeout", Summary: "Regresses",
+		TargetKind: "template", TargetPath: "go-http-api", Patch: `{"stage_commands":{"verify":"` + testutil.CmdFalse() + `"}}`,
 		EpisodeIDs: []string{cleanEp.ID}, AIRequiresAdmin: false,
 	})
 	if err != nil {
@@ -363,8 +415,9 @@ max_assembly_lines_per_bay = 4
 	if _, err := ev.StartTrial(pBad.ID, admin.ID); err != nil {
 		t.Fatalf("StartTrial pBad: %v", err)
 	}
-	reverted, err := ev.RecordTrialOutcome(pBad.ID, evseam.TrialOutcome{Succeeded: false, CostUSD: 0.5, DurationMS: 5000})
+	_, _ = eng.Enqueue(engseam.EnqueueRequest{BayID: "evolve-demo", TriggerType: "cli", InitiatorID: admin.ID})
+	reverted, err := ev.Get(pBad.ID)
 	if err != nil || reverted.Verdict != "regressed" || reverted.Status != "reverted" {
-		t.Fatalf("AC-8.6 regression must auto-revert, got %+v (%v)", reverted, err)
+		t.Fatalf("AC-8.6 regression from real trial run must auto-revert, got %+v (%v)", reverted, err)
 	}
 }

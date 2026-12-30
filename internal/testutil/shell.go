@@ -103,6 +103,14 @@ func CmdTrue() string {
 	return "true"
 }
 
+// CmdFalse exits 1.
+func CmdFalse() string {
+	if runtime.GOOS == "windows" {
+		return "exit 1"
+	}
+	return "false"
+}
+
 func escapePS(s string) string {
 	return strings.ReplaceAll(s, "'", "''")
 }

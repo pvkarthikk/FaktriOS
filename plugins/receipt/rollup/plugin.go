@@ -41,7 +41,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	sch, _ := cordis.MustUse[schemaseam.Registry](ctx, schemaseam.ServiceKey)
 	ks, _ := cordis.MustUse[ksseam.Store](ctx, ksseam.ServiceKey)
 	hb, _ := cordis.MustUse[hoseam.Bus](ctx, hoseam.ServiceKey)
-	l := &ledger{store: st, schemas: sch, ks: ks, handoffs: hb}
+	l := &ledger{ctx: ctx, store: st, schemas: sch, ks: ks, handoffs: hb}
 	if _, err := ctx.Provide(rcseam.ServiceKey, l); err != nil {
 		return err
 	}
@@ -60,6 +60,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 }
 
 type ledger struct {
+	ctx      *cordis.Context
 	store    storeseam.Store
 	schemas  schemaseam.Registry
 	ks       ksseam.Store
@@ -187,6 +188,9 @@ func (l *ledger) Record(r rcseam.Receipt) (rcseam.Receipt, error) {
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.ReceiptID, r.HandoffID, r.DeliveryID, r.Responder.FactoryID, r.Responder.BayID,
 		r.Responder.RunID, r.Outcome, string(raw), r.Responder.CompletedAt)
+	if err == nil && l.ctx != nil {
+		l.ctx.Emit(rcseam.EventReceipt, r)
+	}
 	return r, err
 }
 

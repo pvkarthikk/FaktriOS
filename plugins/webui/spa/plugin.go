@@ -690,17 +690,72 @@ func (h *host) handleActionCard(w http.ResponseWriter, r *http.Request, sess *au
 		http.Error(w, "S18: non-daemon or forged Action Card rejected", http.StatusForbidden)
 		return
 	}
-	if h.approv == nil {
+	ap := h.approv
+	if ap == nil && h.ctx != nil {
+		ap, _ = cordis.Use[appseam.Service](h.ctx, appseam.ServiceKey)
+	}
+	if ap == nil {
 		http.Error(w, "approval service unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	res, err := h.approv.Decide(req.ApprovalID, req.BoundDigest, sess.PrincipalID, req.Approve, req.Note)
+	res, err := ap.Decide(req.ApprovalID, req.BoundDigest, sess.PrincipalID, req.Approve, req.Note)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
+	resp := map[string]any{
+		"id":           res.ID,
+		"run_id":       res.RunID,
+		"bay_id":       res.BayID,
+		"environment":  res.Environment,
+		"kind":         res.Kind,
+		"status":       res.Status,
+		"bound_digest": res.BoundDigest,
+		"decided_by":   res.DecidedBy,
+		"note":         res.Note,
+		"decided_at":   res.DecidedAt,
+	}
+	if res.Kind == "handoff_delivery" {
+		hb := h.handoff
+		if hb == nil && h.ctx != nil {
+			hb, _ = cordis.Use[hoseam.Bus](h.ctx, hoseam.ServiceKey)
+		}
+		if hb != nil {
+			if req.Approve {
+				del, dErr := hb.ApproveDelivery(res.RunID, sess.PrincipalID)
+				if dErr != nil {
+					http.Error(w, dErr.Error(), http.StatusConflict)
+					return
+				}
+				resp["delivery"] = del
+			} else {
+				del, _ := hb.RejectDelivery(res.RunID, sess.PrincipalID, req.Note)
+				resp["delivery"] = del
+			}
+		}
+	} else if res.RunID != "" {
+		eng := h.engine
+		if eng == nil && h.ctx != nil {
+			eng, _ = cordis.Use[engseam.Scheduler](h.ctx, engseam.ServiceKey)
+		}
+		if eng != nil {
+			if req.Approve {
+				run, rErr := eng.ResumeAfterApproval(res.RunID)
+				if rErr != nil {
+					http.Error(w, rErr.Error(), http.StatusConflict)
+					return
+				}
+				resp["run"] = run
+			} else {
+				_ = eng.Cancel(res.RunID, "approval_rejected")
+				if run, _ := eng.RunDetail(res.RunID); run != nil {
+					resp["run"] = run
+				}
+			}
+		}
+	}
 	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(res)
+	_ = json.NewEncoder(w).Encode(resp)
 }
 
 func (h *host) handleRun(w http.ResponseWriter, r *http.Request, sess *authseam.Session) {
@@ -911,9 +966,11 @@ func (h *host) handleEvolveAction(w http.ResponseWriter, r *http.Request, sess *
 		return
 	}
 	var req struct {
-		ID     string `json:"id"`
-		Action string `json:"action"` // "trial", "adopt", "revert"
-		Reason string `json:"reason"`
+		ID          string `json:"id"`
+		Action      string `json:"action"` // "trial", "adopt", "revert"
+		Reason      string `json:"reason"`
+		PRMerged    bool   `json:"pr_merged"`
+		TrustPinned bool   `json:"trust_pinned"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.ID == "" {
 		http.Error(w, "id is required", http.StatusBadRequest)
@@ -927,7 +984,7 @@ func (h *host) handleEvolveAction(w http.ResponseWriter, r *http.Request, sess *
 	case "trial":
 		res, err = h.evolve.StartTrial(req.ID, sess.PrincipalID)
 	case "adopt":
-		res, err = h.evolve.Adopt(req.ID, sess.PrincipalID, true, true)
+		res, err = h.evolve.Adopt(req.ID, sess.PrincipalID, req.PRMerged, req.TrustPinned)
 	case "revert":
 		res, err = h.evolve.Revert(req.ID, sess.PrincipalID, req.Reason)
 	default:

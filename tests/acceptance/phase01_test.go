@@ -202,10 +202,16 @@ func TestPhase01Acceptance(t *testing.T) {
 		if err := json.Unmarshal([]byte(out), &snap); err != nil {
 			t.Fatalf("invalid snapshot json: %v\n%s", err, out)
 		}
-		if snap.Profile != "ci" || len(snap.Plugins) != 19 {
-			t.Fatalf("expected profile=ci with 19 plugins, got profile=%q count=%d", snap.Profile, len(snap.Plugins))
+		if snap.Profile != "ci" || len(snap.Plugins) != 22 {
+			t.Fatalf("expected profile=ci with 22 plugins, got profile=%q count=%d", snap.Profile, len(snap.Plugins))
 		}
 		var foundSealed bool
+		wantAdapters := map[string]bool{
+			"contract/openapi":  false,
+			"contract/protobuf": false,
+			"contract/graphql":  false,
+			"contract/ts-types": false,
+		}
 		for _, p := range snap.Plugins {
 			if p.State != cordis.StateActive {
 				t.Fatalf("plugin %s not active: %s", p.Name, p.State)
@@ -213,9 +219,17 @@ func TestPhase01Acceptance(t *testing.T) {
 			if p.Name == "manifest/rules-security" && p.Sealed {
 				foundSealed = true
 			}
+			if _, ok := wantAdapters[p.Name]; ok {
+				wantAdapters[p.Name] = true
+			}
 		}
 		if !foundSealed {
 			t.Fatalf("expected manifest/rules-security to be marked sealed: true")
+		}
+		for name, found := range wantAdapters {
+			if !found {
+				t.Fatalf("expected contract adapter %s to be active in ci profile", name)
+			}
 		}
 		mermaidOut, errOut, code := runCLI(t, bin, root, "plugins", "list", "--format", "mermaid")
 		if code != 0 || !strings.Contains(mermaidOut, "flowchart LR") || !strings.Contains(mermaidOut, "plg_core_schemas") {

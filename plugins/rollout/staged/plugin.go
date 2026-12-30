@@ -37,7 +37,18 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	hb, _ := cordis.MustUse[hoseam.Bus](ctx, hoseam.ServiceKey)
 	rc, _ := cordis.MustUse[rcseam.Ledger](ctx, rcseam.ServiceKey)
 	wd, _ := cordis.MustUse[wdseam.Service](ctx, wdseam.ServiceKey)
-	_, err := ctx.Provide(rlseam.ServiceKey, &engine{store: st, handoffs: hb, receipts: rc, withdraw: wd})
+	eng := &engine{store: st, handoffs: hb, receipts: rc, withdraw: wd}
+	if _, err := ctx.Provide(rlseam.ServiceKey, eng); err != nil {
+		return err
+	}
+	// P1.16: Automatically advance active rollouts when a receipt arrives for their handoff.
+	_, err := ctx.On(rcseam.EventReceipt, func(_ *cordis.Context, payload any) {
+		rcpt, ok := payload.(rcseam.Receipt)
+		if !ok || rcpt.HandoffID == "" {
+			return
+		}
+		eng.advanceForHandoff(rcpt.HandoffID)
+	})
 	return err
 }
 
@@ -46,6 +57,28 @@ type engine struct {
 	handoffs hoseam.Bus
 	receipts rcseam.Ledger
 	withdraw wdseam.Service
+}
+
+func (e *engine) advanceForHandoff(handoffID string) {
+	db, err := e.store.DB()
+	if err != nil {
+		return
+	}
+	rows, err := db.Query(`SELECT id FROM rollouts WHERE handoff_id = ? AND status = 'active'`, handoffID)
+	if err != nil {
+		return
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	_ = rows.Close()
+	for _, id := range ids {
+		_, _ = e.Advance(id)
+	}
 }
 
 func (e *engine) Start(providerBay, handoffID string, waves []rlseam.Wave, maxFailed int, autoWithdraw bool) (rlseam.Rollout, error) {
@@ -80,6 +113,14 @@ func (e *engine) Start(providerBay, handoffID string, waves []rlseam.Wave, maxFa
 		baysB, _ := json.Marshal(waves[i].Bays)
 		_, _ = db.Exec(`INSERT INTO rollout_waves (rollout_id, wave_index, name, bays_json, status) VALUES (?, ?, ?, ?, ?)`,
 			id, i, waves[i].Name, string(baysB), waves[i].Status)
+	}
+	// P1.16: Deliver wave 0 immediately via handoff.bus.
+	if e.handoffs != nil && len(waves[0].Bays) > 0 {
+		_, _ = e.handoffs.DeliverToBays(handoffID, waves[0].Bays)
+	}
+	updated, err := e.Status(id)
+	if err == nil && updated != nil {
+		return *updated, nil
 	}
 	return rlseam.Rollout{
 		ID:           id,
@@ -143,6 +184,13 @@ func (e *engine) Advance(rolloutID string) (rlseam.Rollout, error) {
 			rl.Waves[rl.CurrentWave].Status = "active"
 			_, _ = db.Exec(`UPDATE rollouts SET current_wave = ? WHERE id = ?`, rl.CurrentWave, rl.ID)
 			_, _ = db.Exec(`UPDATE rollout_waves SET status = 'active' WHERE rollout_id = ? AND wave_index = ?`, rl.ID, rl.CurrentWave)
+			// P1.16: Automatically dispatch the next wave's bays!
+			if e.handoffs != nil && len(rl.Waves[rl.CurrentWave].Bays) > 0 {
+				_, _ = e.handoffs.DeliverToBays(rl.HandoffID, rl.Waves[rl.CurrentWave].Bays)
+			}
+			if refreshed, err := e.Status(rl.ID); err == nil && refreshed != nil {
+				return *refreshed, nil
+			}
 		} else {
 			rl.Status = "completed"
 			_, _ = db.Exec(`UPDATE rollouts SET status = 'completed' WHERE id = ?`, rl.ID)

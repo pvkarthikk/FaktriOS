@@ -20,6 +20,7 @@ import (
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	"github.com/pvkarthikk/FaktriOS/internal/exitcode"
 	"github.com/pvkarthikk/FaktriOS/internal/whenexpr"
+	appseam "github.com/pvkarthikk/FaktriOS/internal/seams/approval"
 	auditseam "github.com/pvkarthikk/FaktriOS/internal/seams/audit"
 	chseam "github.com/pvkarthikk/FaktriOS/internal/seams/channel"
 	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
@@ -348,7 +349,10 @@ func (b *bus) Emit(req hoseam.EmitRequest) (hoseam.Envelope, []hoseam.Delivery, 
 	}
 
 	tainted := req.Tainted || req.External
-	deliveries, err := b.ingest(env, tainted, false)
+	deliveries, err := b.ingest(env, tainted, false, req.DeferDelivery)
+	if err == nil && b.ctx != nil {
+		b.ctx.Emit(hoseam.EventEmitted, env)
+	}
 	return env, deliveries, err
 }
 
@@ -383,10 +387,10 @@ func (b *bus) validateEnvelopeSchema(env hoseam.Envelope) error {
 }
 
 func (b *bus) Ingest(env hoseam.Envelope, tainted bool) ([]hoseam.Delivery, error) {
-	return b.ingest(env, tainted, false)
+	return b.ingest(env, tainted, false, false)
 }
 
-func (b *bus) ingest(env hoseam.Envelope, tainted, allowReplay bool) ([]hoseam.Delivery, error) {
+func (b *bus) ingest(env hoseam.Envelope, tainted, allowReplay, deferDelivery bool) ([]hoseam.Delivery, error) {
 	db, err := b.store.DB()
 	if err != nil {
 		return nil, err
@@ -421,6 +425,34 @@ func (b *bus) ingest(env hoseam.Envelope, tainted, allowReplay bool) ([]hoseam.D
 		return nil, err
 	}
 
+	if deferDelivery {
+		return nil, nil
+	}
+	deliveries, err := b.fanOut(env, tainted, allowReplay, nil)
+	return deliveries, err
+}
+
+// DeliverToBays delivers an existing handoff envelope strictly to the specified target bays (G7 staged rollout waves).
+func (b *bus) DeliverToBays(handoffID string, targetBays []string) ([]hoseam.Delivery, error) {
+	if len(targetBays) == 0 {
+		return nil, nil
+	}
+	env, err := b.Get(handoffID)
+	if err != nil || env == nil {
+		return nil, fmt.Errorf("handoff %q not found", handoffID)
+	}
+	allowSet := make(map[string]bool, len(targetBays))
+	for _, tb := range targetBays {
+		allowSet[tb] = true
+	}
+	return b.fanOut(*env, env.Source.External, false, allowSet)
+}
+
+func (b *bus) fanOut(env hoseam.Envelope, tainted, allowReplay bool, onlyBays map[string]bool) ([]hoseam.Delivery, error) {
+	db, err := b.store.DB()
+	if err != nil {
+		return nil, err
+	}
 	bays, err := b.policy.ListBays()
 	if err != nil {
 		return nil, err
@@ -430,6 +462,9 @@ func (b *bus) ingest(env hoseam.Envelope, tainted, allowReplay bool) ([]hoseam.D
 	anyNonApprove := false
 	for _, bay := range bays {
 		if bay.Status != "active" || bay.ID == env.Source.BayID {
+			continue
+		}
+		if onlyBays != nil && !onlyBays[bay.ID] {
 			continue
 		}
 		lm, err := b.loader.LoadBytes(bay.ManifestPath, []byte(bay.ManifestYAML))
@@ -443,7 +478,6 @@ func (b *bus) ingest(env hoseam.Envelope, tainted, allowReplay bool) ([]hoseam.D
 			if !depSubscribesEvent(dep, env.Event) {
 				continue
 			}
-
 			// P0.5: Guard against duplicate delivery rows for the same (handoff_id, target_bay_id).
 			if !allowReplay {
 				var dupCount int
@@ -453,138 +487,185 @@ func (b *bus) ingest(env hoseam.Envelope, tainted, allowReplay bool) ([]hoseam.D
 				}
 			}
 
-			mode := dep.EffectiveMode(env.Event)
-			del := hoseam.Delivery{
-				ID:          newID("del"),
-				HandoffID:   env.HandoffID,
-				TargetBayID: bay.ID,
-				Mode:        mode,
-				Tainted:     tainted || env.Source.External,
-				CreatedAt:   time.Now().UTC().Format(time.RFC3339),
-			}
-
-			// P0.4 / N11: Validate consumer input_schema BEFORE triggering any execution or approval!
-			if schemaMap, ok := dep.EffectiveInputSchema(env.Event).(map[string]any); ok && len(schemaMap) > 0 {
-				if findings := b.schemas.ValidateSchema(schemaMap, env.Payload); len(findings) > 0 {
-					var msgs []string
-					for _, f := range findings {
-						msgs = append(msgs, fmt.Sprintf("%s: %s", f.Path, f.Message))
-					}
-					reason := strings.Join(msgs, "; ")
-					del.Status = "schema_mismatch"
-					b.insertDelivery(del)
-					deliveries = append(deliveries, del)
-					_, _ = b.audit.Append("svc_handoff", "service", "handoff_schema_mismatch", del.ID, map[string]any{
-						"handoff_id": env.HandoffID,
-						"target_bay": bay.ID,
-						"reason":     reason,
-					})
-					if ch, ok := cordis.Use[chseam.Registry](b.ctx, chseam.ServiceKey); ok {
-						ch.Notify(notifyTargetsForBay(lm.Manifest.Notifications, "on_failure"), chseam.Notification{
-							Event:   "on_failure",
-							BayID:   bay.ID,
-							Summary: fmt.Sprintf("Handoff %s from %s failed consumer schema validation: %s", env.HandoffID, env.Source.BayID, reason),
-						})
-					}
-					if rc, ok := cordis.Use[rcseam.Ledger](b.ctx, rcseam.ServiceKey); ok {
-						_, _ = rc.Record(rcseam.Receipt{
-							HandoffID:  env.HandoffID,
-							DeliveryID: del.ID,
-							Responder:  rcseam.Responder{BayID: bay.ID},
-							Outcome:    "schema_mismatch",
-							Summary:    reason,
-						})
-					}
-					continue
-				}
-			}
-
-			// F4 / P0.6: Evaluate when filter expression with full JSONPath support (fail closed on syntax error).
-			if when := dep.EffectiveWhen(env.Event); when != "" {
-				matched, err := evalWhenExpr(when, env)
-				if err != nil || !matched {
-					del.Status = "filtered_out"
-					b.insertDelivery(del)
-					deliveries = append(deliveries, del)
-					continue
-				}
-			}
-
-			// F5/N14: Check link/bay/factory pause scope.
-			if paused, _ := b.pause.IsLinkPaused(env.Source.BayID, bay.ID); paused != nil {
-				del.Status = "paused_queued"
-				b.insertDelivery(del)
-				deliveries = append(deliveries, del)
-				continue
-			}
-
-			// P0.3: mode == notify records notification ONLY and NEVER triggers a consumer run!
-			if mode == "notify" {
-				del.Status = "notified"
-				b.insertDelivery(del)
-				deliveries = append(deliveries, del)
+			del, nonApprove := b.deliverOne(bay.ID, lm.Manifest, dep, env, tainted)
+			if nonApprove {
 				anyNonApprove = true
-				if ch, ok := cordis.Use[chseam.Registry](b.ctx, chseam.ServiceKey); ok {
-					ch.Notify(notifyTargetsForBay(lm.Manifest.Notifications, "on_release"), chseam.Notification{
-						Event:   "handoff_notify",
-						BayID:   bay.ID,
-						Summary: fmt.Sprintf("Notified %s of %s handoff %s from %s", bay.ID, env.Event, env.HandoffID, env.Source.BayID),
-					})
-				}
-				_, _ = b.audit.Append("svc_handoff", "service", "handoff_notified", del.ID, map[string]any{
-					"handoff_id": env.HandoffID,
-					"target_bay": bay.ID,
-					"source_bay": env.Source.BayID,
-				})
-				continue
 			}
-
-			// N3: mode == approve pauses as pending_approval and NEVER updates latest_handoffs!
-			if mode == "approve" {
-				del.Status = "pending_approval"
-				b.insertDelivery(del)
-				deliveries = append(deliveries, del)
-				continue
-			}
-
-			anyNonApprove = true
-			// F3: deps_sync: all waits until every required upstream bay has a latest handoff.
-			if lm.Manifest.DepsSync != nil && lm.Manifest.DepsSync.Strategy == "all" {
-				b.setLatest(env.Source.BayID, env.HandoffID)
-				if !b.allRequiredDepsPresent(lm.Manifest.Deps) {
-					del.Status = "waiting_sync"
-					b.insertDelivery(del)
-					deliveries = append(deliveries, del)
-					continue
-				}
-			}
-
-			// Dispatch dependent bay run with mapped inputs + migration_brief (G5).
-			// Insert delivery row first so synchronous auto-receipts (P0.7) resolve the real delivery ID!
-			del.Status = "delivering"
-			b.insertDelivery(del)
-			runID, err := b.dispatchDependentRun(bay.ID, dep, env)
-			if err != nil {
-				del.Status = "failed"
-			} else {
-				del.Status = "delivered"
-				del.RunID = runID
-			}
-			_, _ = db.Exec(`UPDATE handoff_deliveries SET status = ?, run_id = ? WHERE id = ?`, del.Status, del.RunID, del.ID)
 			deliveries = append(deliveries, del)
 		}
 	}
 
-	// N3: Update latest_handoffs ONLY if no consumer was gated on mode:approve (or if auto/notify/no gated dependents).
-	if anyNonApprove || len(deliveries) == 0 {
+	// N3: Update global latest_handoffs ONLY if no consumer was exclusively gated on mode:approve.
+	if onlyBays == nil && (anyNonApprove || len(deliveries) == 0) {
 		b.setLatest(env.Source.BayID, env.HandoffID)
 	}
 	_, _ = b.audit.Append("svc_handoff", "service", "handoff_emitted", env.HandoffID, map[string]any{
 		"source_bay": env.Source.BayID,
 		"event":      env.Event,
 		"deliveries": len(deliveries),
+		"wave_only":  onlyBays != nil,
 	})
 	return deliveries, nil
+}
+
+func (b *bus) createDeliveryApproval(del *hoseam.Delivery, env hoseam.Envelope, m mseam.Manifest) {
+	ap, ok := cordis.Use[appseam.Service](b.ctx, appseam.ServiceKey)
+	if !ok {
+		return
+	}
+	unsigned := env
+	unsigned.Signature = nil
+	canon, err := hoseam.CanonicalJSON(unsigned)
+	if err != nil {
+		canon, _ = json.Marshal(env)
+	}
+	sum := sha256.Sum256(canon)
+	digest := "sha256:" + hex.EncodeToString(sum[:])
+	apr, err := ap.CreateCombined(appseam.CreateRequest{
+		RunID:        del.ID,
+		BayID:        del.TargetBayID,
+		Kind:         "handoff_delivery",
+		BoundDigest:  digest,
+		InitiatorIDs: []string{env.Source.BayID},
+	})
+	if err == nil {
+		del.ApprovalID = apr.ID
+		if ch, ok := cordis.Use[chseam.Registry](b.ctx, chseam.ServiceKey); ok {
+			ch.Notify(notifyTargetsForBay(m.Notifications, "on_approval"), chseam.Notification{
+				Event:   "on_approval_needed",
+				BayID:   del.TargetBayID,
+				Summary: fmt.Sprintf("Handoff %s from %s requires approval (%s / %s)", env.HandoffID, env.Source.BayID, del.ID, apr.ID),
+			})
+		}
+	}
+}
+
+func (b *bus) deliverOne(targetBay string, m mseam.Manifest, dep mseam.Dependency, env hoseam.Envelope, tainted bool) (hoseam.Delivery, bool) {
+	db, _ := b.store.DB()
+	mode := dep.EffectiveMode(env.Event)
+	del := hoseam.Delivery{
+		ID:          newID("del"),
+		HandoffID:   env.HandoffID,
+		TargetBayID: targetBay,
+		Mode:        mode,
+		Tainted:     tainted || env.Source.External,
+		CreatedAt:   time.Now().UTC().Format(time.RFC3339),
+	}
+
+	// P0.4 / N11: Validate consumer input_schema BEFORE triggering any execution or approval!
+	if schemaMap, ok := dep.EffectiveInputSchema(env.Event).(map[string]any); ok && len(schemaMap) > 0 {
+		if findings := b.schemas.ValidateSchema(schemaMap, env.Payload); len(findings) > 0 {
+			var msgs []string
+			for _, f := range findings {
+				msgs = append(msgs, fmt.Sprintf("%s: %s", f.Path, f.Message))
+			}
+			reason := strings.Join(msgs, "; ")
+			del.Status = "schema_mismatch"
+			b.insertDelivery(del)
+			_, _ = b.audit.Append("svc_handoff", "service", "handoff_schema_mismatch", del.ID, map[string]any{
+				"handoff_id": env.HandoffID,
+				"target_bay": targetBay,
+				"reason":     reason,
+			})
+			if ch, ok := cordis.Use[chseam.Registry](b.ctx, chseam.ServiceKey); ok {
+				ch.Notify(notifyTargetsForBay(m.Notifications, "on_failure"), chseam.Notification{
+					Event:   "on_failure",
+					BayID:   targetBay,
+					Summary: fmt.Sprintf("Handoff %s from %s failed consumer schema validation: %s", env.HandoffID, env.Source.BayID, reason),
+				})
+			}
+			if rc, ok := cordis.Use[rcseam.Ledger](b.ctx, rcseam.ServiceKey); ok {
+				_, _ = rc.Record(rcseam.Receipt{
+					HandoffID:  env.HandoffID,
+					DeliveryID: del.ID,
+					Responder:  rcseam.Responder{BayID: targetBay},
+					Outcome:    "schema_mismatch",
+					Summary:    reason,
+				})
+			}
+			return del, false
+		}
+	}
+
+	// F4 / P0.6: Evaluate when filter expression with full JSONPath support (fail closed on syntax error).
+	if when := dep.EffectiveWhen(env.Event); when != "" {
+		matched, err := evalWhenExpr(when, env)
+		if err != nil || !matched {
+			del.Status = "filtered_out"
+			b.insertDelivery(del)
+			return del, false
+		}
+	}
+
+	// F5/N14: Check link/bay/factory pause scope.
+	if paused, _ := b.pause.IsLinkPaused(env.Source.BayID, targetBay); paused != nil {
+		del.Status = "paused_queued"
+		b.insertDelivery(del)
+		return del, false
+	}
+
+	// P0.3: mode == notify records notification ONLY and NEVER triggers a consumer run!
+	if mode == "notify" {
+		del.Status = "notified"
+		b.setConsumerLatest(targetBay, env.Source.BayID, env.HandoffID)
+		b.insertDelivery(del)
+		if ch, ok := cordis.Use[chseam.Registry](b.ctx, chseam.ServiceKey); ok {
+			ch.Notify(notifyTargetsForBay(m.Notifications, "on_release"), chseam.Notification{
+				Event:   "handoff_notify",
+				BayID:   targetBay,
+				Summary: fmt.Sprintf("Notified %s of %s handoff %s from %s", targetBay, env.Event, env.HandoffID, env.Source.BayID),
+			})
+		}
+		_, _ = b.audit.Append("svc_handoff", "service", "handoff_notified", del.ID, map[string]any{
+			"handoff_id": env.HandoffID,
+			"target_bay": targetBay,
+			"source_bay": env.Source.BayID,
+		})
+		return del, true
+	}
+
+	// N3 / P1.14: mode == approve creates a real approval record, pauses as pending_approval, and NEVER updates latest_handoffs!
+	if mode == "approve" {
+		del.Status = "pending_approval"
+		b.createDeliveryApproval(&del, env, m)
+		b.insertDelivery(del)
+		return del, false
+	}
+
+	// P1.16: Update per-consumer latest handoff for accepted auto delivery.
+	b.setConsumerLatest(targetBay, env.Source.BayID, env.HandoffID)
+
+	// F3 / P1.16: deps_sync: all waits until every required/wait_for upstream bay has a fresh handoff for this consumer.
+	var siblings map[string]*hoseam.Envelope
+	if m.DepsSync != nil && m.DepsSync.Strategy == "all" {
+		ready, sibs := b.checkConsumerSync(targetBay, m, env)
+		if !ready {
+			del.Status = "waiting_sync"
+			b.insertDelivery(del)
+			return del, true
+		}
+		siblings = sibs
+	}
+
+	// Dispatch dependent bay run with mapped inputs + hydrated siblings + migration_brief (G5).
+	// Insert delivery row first so synchronous auto-receipts (P0.7) resolve the real delivery ID!
+	del.Status = "delivering"
+	b.insertDelivery(del)
+	runID, err := b.dispatchDependentRun(targetBay, m, dep, env, siblings)
+	if err != nil {
+		del.Status = "failed"
+	} else {
+		del.Status = "delivered"
+		del.RunID = runID
+	}
+	if db != nil {
+		_, _ = db.Exec(`UPDATE handoff_deliveries SET status = ?, run_id = ? WHERE id = ?`, del.Status, del.RunID, del.ID)
+	}
+	// If this arrival completed a deps_sync: all barrier, release any earlier waiting_sync deliveries for this consumer.
+	if m.DepsSync != nil && m.DepsSync.Strategy == "all" && del.Status == "delivered" {
+		b.markWaitingSyncReleased(targetBay, runID)
+	}
+	return del, true
 }
 
 func notifyTargetsForBay(n *mseam.Notifications, kind string) []string {
@@ -598,17 +679,50 @@ func notifyTargetsForBay(n *mseam.Notifications, kind string) []string {
 			if len(n.OnRelease) > 0 {
 				return n.OnRelease
 			}
+		case "on_approval":
+			if len(n.OnApprovalNeeded) > 0 {
+				return n.OnApprovalNeeded
+			}
 		}
 	}
 	return []string{"cli:stdout"}
 }
 
-func (b *bus) dispatchDependentRun(targetBay string, dep mseam.Dependency, env hoseam.Envelope) (string, error) {
+func (b *bus) dispatchDependentRun(targetBay string, m mseam.Manifest, dep mseam.Dependency, env hoseam.Envelope, siblings map[string]*hoseam.Envelope) (string, error) {
 	inputs := map[string]any{
 		"handoff_id": env.HandoffID,
 		"source_bay": env.Source.BayID,
 		"event":      env.Event,
 		"payload":    env.Payload,
+	}
+	// P1.16: Hydrate sibling payloads & mapped inputs for multi-bay sync.
+	if len(siblings) == 0 && len(m.Deps) > 1 {
+		siblings = b.collectFreshSiblings(targetBay, m, env)
+	}
+	if len(siblings) > 0 {
+		sibMap := make(map[string]any, len(siblings))
+		for _, sd := range m.Deps {
+			sibEnv, ok := siblings[sd.Bay]
+			if !ok || sibEnv == nil {
+				continue
+			}
+			alias := sd.Alias
+			if alias == "" {
+				alias = sd.Bay
+			}
+			sibMap[alias] = map[string]any{
+				"handoff_id": sibEnv.HandoffID,
+				"bay_id":     sibEnv.Source.BayID,
+				"event":      sibEnv.Event,
+				"payload":    sibEnv.Payload,
+			}
+			for k, path := range sd.EffectiveMap(sibEnv.Event) {
+				if val, found := resolvePayloadPath(path, sibEnv.Payload); found {
+					inputs[k] = val
+				}
+			}
+		}
+		inputs["siblings"] = sibMap
 	}
 	for k, path := range dep.EffectiveMap(env.Event) {
 		val, _ := resolvePayloadPath(path, env.Payload)
@@ -629,6 +743,20 @@ func (b *bus) dispatchDependentRun(targetBay string, dep mseam.Dependency, env h
 	return run.ID, err
 }
 
+func (b *bus) findDepConfig(targetBay, sourceBay, event string) (mseam.Manifest, mseam.Dependency, bool) {
+	if bay, err := b.policy.GetBay(targetBay); err == nil && bay != nil {
+		if lm, err := b.loader.LoadBytes(bay.ManifestPath, []byte(bay.ManifestYAML)); err == nil {
+			for _, d := range lm.Manifest.Deps {
+				if depMatchesProvider(d, sourceBay) && depSubscribesEvent(d, event) {
+					return lm.Manifest, d, true
+				}
+			}
+			return lm.Manifest, mseam.Dependency{Mode: "approve"}, false
+		}
+	}
+	return mseam.Manifest{}, mseam.Dependency{Mode: "approve"}, false
+}
+
 func (b *bus) ApproveDelivery(deliveryID, actorID string) (hoseam.Delivery, error) {
 	db, err := b.store.DB()
 	if err != nil {
@@ -636,38 +764,85 @@ func (b *bus) ApproveDelivery(deliveryID, actorID string) (hoseam.Delivery, erro
 	}
 	var del hoseam.Delivery
 	var taintI int
-	err = db.QueryRow(`SELECT id, handoff_id, target_bay_id, mode, status, run_id, tainted, created_at FROM handoff_deliveries WHERE id = ?`, deliveryID).
-		Scan(&del.ID, &del.HandoffID, &del.TargetBayID, &del.Mode, &del.Status, &del.RunID, &taintI, &del.CreatedAt)
+	err = db.QueryRow(`SELECT id, handoff_id, target_bay_id, mode, status, run_id, approval_id, tainted, created_at
+		FROM handoff_deliveries WHERE id = ? OR (approval_id != '' AND approval_id = ?) LIMIT 1`, deliveryID, deliveryID).
+		Scan(&del.ID, &del.HandoffID, &del.TargetBayID, &del.Mode, &del.Status, &del.RunID, &del.ApprovalID, &taintI, &del.CreatedAt)
 	if err != nil {
 		return hoseam.Delivery{}, err
 	}
 	del.Tainted = taintI == 1
-	env, err := b.Get(del.HandoffID)
-	if err != nil || env == nil {
-		return hoseam.Delivery{}, fmt.Errorf("handoff %q not found", del.HandoffID)
+	if del.Status != "pending_approval" {
+		return del, fmt.Errorf("handoff delivery %s is %s, not pending_approval", del.ID, del.Status)
 	}
-	// Resolve matching consumer dependency config so mappings & mode are preserved.
-	depCfg := mseam.Dependency{Mode: "auto"}
-	if bay, err := b.policy.GetBay(del.TargetBayID); err == nil && bay != nil {
-		if lm, err := b.loader.LoadBytes(bay.ManifestPath, []byte(bay.ManifestYAML)); err == nil {
-			for _, d := range lm.Manifest.Deps {
-				if depMatchesProvider(d, env.Source.BayID) && depSubscribesEvent(d, env.Event) {
-					depCfg = d
-					break
+	if del.ApprovalID != "" {
+		if ap, ok := cordis.Use[appseam.Service](b.ctx, appseam.ServiceKey); ok {
+			if existing, err := ap.Get(del.ApprovalID); err == nil && existing != nil && existing.Status == "pending" {
+				if _, err := ap.Decide(del.ApprovalID, existing.BoundDigest, actorID, true, "approved via handoff delivery"); err != nil {
+					return del, err
 				}
 			}
 		}
 	}
-	// Now that approved, update latest_handoffs (N3) and dispatch dependent run!
+	env, err := b.Get(del.HandoffID)
+	if err != nil || env == nil {
+		return hoseam.Delivery{}, fmt.Errorf("handoff %q not found", del.HandoffID)
+	}
+	m, depCfg, _ := b.findDepConfig(del.TargetBayID, env.Source.BayID, env.Event)
+	// P1.14 / N3: Now that approved, update per-consumer and global latest_handoffs and dispatch preserving dep map!
+	b.setConsumerLatest(del.TargetBayID, env.Source.BayID, env.HandoffID)
 	b.setLatest(env.Source.BayID, env.HandoffID)
-	runID, err := b.dispatchDependentRun(del.TargetBayID, depCfg, *env)
+	runID, err := b.dispatchDependentRun(del.TargetBayID, m, depCfg, *env, nil)
 	if err != nil {
 		return del, err
 	}
 	del.Status = "delivered"
 	del.RunID = runID
 	_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'delivered', run_id = ? WHERE id = ?`, runID, del.ID)
-	_, _ = b.audit.Append(actorID, "approver", "handoff_delivery_approved", del.ID, map[string]any{"handoff_id": del.HandoffID, "run_id": runID})
+	_, _ = b.audit.Append(actorID, "approver", "handoff_delivery_approved", del.ID, map[string]any{"handoff_id": del.HandoffID, "run_id": runID, "approval_id": del.ApprovalID})
+	return del, nil
+}
+
+func (b *bus) RejectDelivery(deliveryID, actorID, reason string) (hoseam.Delivery, error) {
+	db, err := b.store.DB()
+	if err != nil {
+		return hoseam.Delivery{}, err
+	}
+	var del hoseam.Delivery
+	var taintI int
+	err = db.QueryRow(`SELECT id, handoff_id, target_bay_id, mode, status, run_id, approval_id, tainted, created_at
+		FROM handoff_deliveries WHERE id = ? OR (approval_id != '' AND approval_id = ?) LIMIT 1`, deliveryID, deliveryID).
+		Scan(&del.ID, &del.HandoffID, &del.TargetBayID, &del.Mode, &del.Status, &del.RunID, &del.ApprovalID, &taintI, &del.CreatedAt)
+	if err != nil {
+		return hoseam.Delivery{}, err
+	}
+	del.Tainted = taintI == 1
+	if del.Status != "pending_approval" {
+		return del, fmt.Errorf("handoff delivery %s is %s, not pending_approval", del.ID, del.Status)
+	}
+	if reason == "" {
+		reason = "handoff delivery rejected"
+	}
+	if del.ApprovalID != "" {
+		if ap, ok := cordis.Use[appseam.Service](b.ctx, appseam.ServiceKey); ok {
+			if existing, err := ap.Get(del.ApprovalID); err == nil && existing != nil && existing.Status == "pending" {
+				if _, err := ap.Decide(del.ApprovalID, "", actorID, false, reason); err != nil {
+					return del, err
+				}
+			}
+		}
+	}
+	del.Status = "rejected"
+	_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'rejected' WHERE id = ?`, del.ID)
+	if rc, ok := cordis.Use[rcseam.Ledger](b.ctx, rcseam.ServiceKey); ok {
+		_, _ = rc.Record(rcseam.Receipt{
+			HandoffID:  del.HandoffID,
+			DeliveryID: del.ID,
+			Responder:  rcseam.Responder{BayID: del.TargetBayID},
+			Outcome:    "rejected",
+			Summary:    reason,
+		})
+	}
+	_, _ = b.audit.Append(actorID, "approver", "handoff_delivery_rejected", del.ID, map[string]any{"handoff_id": del.HandoffID, "reason": reason})
 	return del, nil
 }
 
@@ -699,21 +874,46 @@ func (b *bus) DrainPausedLink(providerBayID, consumerBayID string) (int, error) 
 		if err != nil || env == nil {
 			continue
 		}
-		depCfg := mseam.Dependency{Mode: "auto"}
-		if bay, err := b.policy.GetBay(it.target); err == nil && bay != nil {
-			if lm, err := b.loader.LoadBytes(bay.ManifestPath, []byte(bay.ManifestYAML)); err == nil {
-				for _, d := range lm.Manifest.Deps {
-					if depMatchesProvider(d, env.Source.BayID) && depSubscribesEvent(d, env.Event) {
-						depCfg = d
-						break
-					}
-				}
+		m, depCfg, _ := b.findDepConfig(it.target, env.Source.BayID, env.Event)
+		mode := depCfg.EffectiveMode(env.Event)
+		// P1.14: Preserve dependency mode & mappings across pause/resume!
+		switch mode {
+		case "notify":
+			b.setConsumerLatest(it.target, env.Source.BayID, env.HandoffID)
+			_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'notified', mode = 'notify' WHERE id = ?`, it.id)
+			if ch, ok := cordis.Use[chseam.Registry](b.ctx, chseam.ServiceKey); ok {
+				ch.Notify(notifyTargetsForBay(m.Notifications, "on_release"), chseam.Notification{
+					Event:   "handoff_notify",
+					BayID:   it.target,
+					Summary: fmt.Sprintf("Notified %s of resumed %s handoff %s from %s", it.target, env.Event, env.HandoffID, env.Source.BayID),
+				})
 			}
-		}
-		runID, err := b.dispatchDependentRun(it.target, depCfg, *env)
-		if err == nil {
-			_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'delivered', run_id = ? WHERE id = ?`, runID, it.id)
 			drained++
+		case "approve":
+			del := hoseam.Delivery{ID: it.id, HandoffID: env.HandoffID, TargetBayID: it.target, Mode: "approve", Status: "pending_approval"}
+			b.createDeliveryApproval(&del, *env, m)
+			_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'pending_approval', mode = 'approve', approval_id = ? WHERE id = ?`, del.ApprovalID, it.id)
+			drained++
+		default:
+			b.setConsumerLatest(it.target, env.Source.BayID, env.HandoffID)
+			if m.DepsSync != nil && m.DepsSync.Strategy == "all" {
+				ready, sibs := b.checkConsumerSync(it.target, m, *env)
+				if !ready {
+					_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'waiting_sync', mode = 'auto' WHERE id = ?`, it.id)
+					continue
+				}
+				runID, err := b.dispatchDependentRun(it.target, m, depCfg, *env, sibs)
+				if err == nil {
+					_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'delivered', mode = 'auto', run_id = ? WHERE id = ?`, runID, it.id)
+					drained++
+				}
+				continue
+			}
+			runID, err := b.dispatchDependentRun(it.target, m, depCfg, *env, nil)
+			if err == nil {
+				_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'delivered', mode = 'auto', run_id = ? WHERE id = ?`, runID, it.id)
+				drained++
+			}
 		}
 	}
 	return drained, nil
@@ -724,7 +924,7 @@ func (b *bus) Replay(handoffID string) ([]hoseam.Delivery, error) {
 	if err != nil || env == nil {
 		return nil, fmt.Errorf("handoff %q not found", handoffID)
 	}
-	return b.ingest(*env, env.Source.External, true)
+	return b.ingest(*env, env.Source.External, true, false)
 }
 
 func (b *bus) Get(handoffID string) (*hoseam.Envelope, error) {
@@ -786,7 +986,7 @@ func (b *bus) Deliveries(handoffID string) ([]hoseam.Delivery, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.Query(`SELECT id, handoff_id, target_bay_id, mode, status, run_id, tainted, created_at FROM handoff_deliveries WHERE handoff_id = ? ORDER BY rowid ASC`, handoffID)
+	rows, err := db.Query(`SELECT id, handoff_id, target_bay_id, mode, status, run_id, approval_id, tainted, created_at FROM handoff_deliveries WHERE handoff_id = ? ORDER BY rowid ASC`, handoffID)
 	if err != nil {
 		return nil, err
 	}
@@ -795,7 +995,7 @@ func (b *bus) Deliveries(handoffID string) ([]hoseam.Delivery, error) {
 	for rows.Next() {
 		var d hoseam.Delivery
 		var ti int
-		if rows.Scan(&d.ID, &d.HandoffID, &d.TargetBayID, &d.Mode, &d.Status, &d.RunID, &ti, &d.CreatedAt) == nil {
+		if rows.Scan(&d.ID, &d.HandoffID, &d.TargetBayID, &d.Mode, &d.Status, &d.RunID, &d.ApprovalID, &ti, &d.CreatedAt) == nil {
 			d.Tainted = ti == 1
 			out = append(out, d)
 		}
@@ -810,6 +1010,23 @@ func (b *bus) Latest(providerBayID string) (*hoseam.Envelope, error) {
 	}
 	var hid string
 	err = db.QueryRow(`SELECT handoff_id FROM latest_handoffs WHERE provider_bay_id = ?`, providerBayID).Scan(&hid)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return b.Get(hid)
+}
+
+// LatestForConsumer returns the latest handoff accepted specifically by consumerBayID from providerBayID (P1.16).
+func (b *bus) LatestForConsumer(consumerBayID, providerBayID string) (*hoseam.Envelope, error) {
+	db, err := b.store.DB()
+	if err != nil {
+		return nil, err
+	}
+	var hid string
+	err = db.QueryRow(`SELECT handoff_id FROM consumer_latest_handoffs WHERE consumer_bay_id = ? AND provider_bay_id = ?`, consumerBayID, providerBayID).Scan(&hid)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -852,28 +1069,102 @@ func (b *bus) setLatest(providerBayID, handoffID string) {
 	}
 }
 
+func (b *bus) setConsumerLatest(consumerBayID, providerBayID, handoffID string) {
+	if db, err := b.store.DB(); err == nil {
+		_, _ = db.Exec(`INSERT INTO consumer_latest_handoffs (consumer_bay_id, provider_bay_id, handoff_id, updated_at) VALUES (?, ?, ?, ?)
+			ON CONFLICT(consumer_bay_id, provider_bay_id) DO UPDATE SET handoff_id=excluded.handoff_id, updated_at=excluded.updated_at`,
+			consumerBayID, providerBayID, handoffID, time.Now().UTC().Format(time.RFC3339))
+	}
+}
+
 func (b *bus) insertDelivery(d hoseam.Delivery) {
 	if db, err := b.store.DB(); err == nil {
 		ti := 0
 		if d.Tainted {
 			ti = 1
 		}
-		_, _ = db.Exec(`INSERT INTO handoff_deliveries (id, handoff_id, target_bay_id, mode, status, run_id, tainted, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-			d.ID, d.HandoffID, d.TargetBayID, d.Mode, d.Status, d.RunID, ti, d.CreatedAt)
+		_, _ = db.Exec(`INSERT INTO handoff_deliveries (id, handoff_id, target_bay_id, mode, status, run_id, approval_id, tainted, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			d.ID, d.HandoffID, d.TargetBayID, d.Mode, d.Status, d.RunID, d.ApprovalID, ti, d.CreatedAt)
 	}
 }
 
-func (b *bus) allRequiredDepsPresent(deps []mseam.Dependency) bool {
-	for _, d := range deps {
+func (b *bus) markWaitingSyncReleased(consumerBayID, runID string) {
+	if db, err := b.store.DB(); err == nil {
+		_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'delivered', run_id = ? WHERE target_bay_id = ? AND status = 'waiting_sync'`,
+			runID, consumerBayID)
+	}
+}
+
+func (b *bus) checkConsumerSync(consumerBayID string, m mseam.Manifest, triggerEnv hoseam.Envelope) (bool, map[string]*hoseam.Envelope) {
+	waitSet := map[string]bool{}
+	if m.DepsSync != nil {
+		for _, a := range m.DepsSync.WaitFor {
+			waitSet[a] = true
+		}
+	}
+	var maxAge time.Duration
+	if m.DepsSync != nil && strings.TrimSpace(m.DepsSync.Window) != "" {
+		if d, err := time.ParseDuration(strings.TrimSpace(m.DepsSync.Window)); err == nil && d > 0 {
+			maxAge = d
+		}
+	}
+	refTime := time.Now().UTC()
+	if ts, err := time.Parse(time.RFC3339, triggerEnv.Source.EmittedAt); err == nil {
+		refTime = ts
+	}
+
+	sibs := make(map[string]*hoseam.Envelope, len(m.Deps))
+	for _, d := range m.Deps {
 		if d.Bay == "" {
 			continue
 		}
-		if env, _ := b.Latest(d.Bay); env == nil {
-			return false
+		isRequired := d.Required == nil || *d.Required
+		if len(waitSet) > 0 {
+			isRequired = waitSet[d.Alias] || waitSet[d.Bay]
+		}
+		var env *hoseam.Envelope
+		if d.Bay == triggerEnv.Source.BayID {
+			cp := triggerEnv
+			env = &cp
+		} else {
+			env, _ = b.LatestForConsumer(consumerBayID, d.Bay)
+		}
+		if env == nil || b.IsWithdrawn(env.HandoffID) {
+			if isRequired {
+				return false, nil
+			}
+			continue
+		}
+		if maxAge > 0 {
+			if ts, err := time.Parse(time.RFC3339, env.Source.EmittedAt); err == nil && refTime.Sub(ts) > maxAge {
+				if isRequired {
+					return false, nil
+				}
+				continue
+			}
+		}
+		sibs[d.Bay] = env
+	}
+	return true, sibs
+}
+
+func (b *bus) collectFreshSiblings(consumerBayID string, m mseam.Manifest, triggerEnv hoseam.Envelope) map[string]*hoseam.Envelope {
+	sibs := make(map[string]*hoseam.Envelope, len(m.Deps))
+	for _, d := range m.Deps {
+		if d.Bay == "" {
+			continue
+		}
+		if d.Bay == triggerEnv.Source.BayID {
+			cp := triggerEnv
+			sibs[d.Bay] = &cp
+			continue
+		}
+		if env, _ := b.LatestForConsumer(consumerBayID, d.Bay); env != nil && !b.IsWithdrawn(env.HandoffID) {
+			sibs[d.Bay] = env
 		}
 	}
-	return true
+	return sibs
 }
 
 func depMatchesProvider(dep mseam.Dependency, sourceBay string) bool {

@@ -6,12 +6,16 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	auditseam "github.com/pvkarthikk/FaktriOS/internal/seams/audit"
 	authseam "github.com/pvkarthikk/FaktriOS/internal/seams/auth"
+	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
+	hoseam "github.com/pvkarthikk/FaktriOS/internal/seams/handoff"
 	ipcseam "github.com/pvkarthikk/FaktriOS/internal/seams/ipc"
 	ksseam "github.com/pvkarthikk/FaktriOS/internal/seams/keystore"
 	mgrseam "github.com/pvkarthikk/FaktriOS/internal/seams/manager"
@@ -137,8 +141,34 @@ func (b *bus) SendChat(req mgrseam.ChatRequest) (mgrseam.ChatResponse, error) {
 	managerID := "svc_manager:factory"
 	reply := ""
 
-	// B4/B5: Hierarchical User <-> FM <-> BM delegation via manager/msg (ModeSerial) with audited faktri.msg/v1 transcript!
-	if req.BayID != "" {
+	// P1.20: Handle explicit /assign <bay-id> <task> directive through ExecuteTool (enforcing R9 taint lock & S3).
+	if strings.HasPrefix(strings.TrimSpace(req.Message), "/assign ") {
+		parts := strings.SplitN(strings.TrimSpace(req.Message), " ", 3)
+		if len(parts) < 2 || strings.TrimSpace(parts[1]) == "" {
+			return mgrseam.ChatResponse{}, fmt.Errorf("usage: /assign <bay-id> [task description]")
+		}
+		targetBay := strings.TrimSpace(parts[1])
+		taskDesc := ""
+		if len(parts) == 3 {
+			taskDesc = strings.TrimSpace(parts[2])
+		}
+		tc := &mgrseam.ToolCallPayload{
+			ThreadID: threadID,
+			ActorID:  req.UserID,
+			Autonomy: req.Autonomy,
+			ToolName: "assign_task",
+			Mutating: true,
+			Args: map[string]any{
+				"bay_id": targetBay,
+				"task":   taskDesc,
+			},
+		}
+		if err := b.ExecuteTool(tc); err != nil {
+			return mgrseam.ChatResponse{}, err
+		}
+		reply = fmt.Sprintf("Assigned task on %s: %v", targetBay, tc.Result)
+		managerID = "svc_manager:" + targetBay
+	} else if req.BayID != "" {
 		managerID = "svc_manager:" + req.BayID
 		m := &mgrseam.ManagerMsg{
 			MsgVersion: "faktri.msg/v1",
@@ -216,10 +246,82 @@ func (b *bus) ExecuteTool(tc *mgrseam.ToolCallPayload) error {
 	}
 	_, err := b.ctx.DispatchWaterfall(mgrseam.EventToolCall, tc, func(p any) (any, error) {
 		cur := p.(*mgrseam.ToolCallPayload)
-		if cur.Result == nil {
-			cur.Result = map[string]any{"ok": true, "tool": cur.ToolName}
+		switch cur.ToolName {
+		case "assign_task", "trigger_run", "run_bay":
+			eng, ok := cordis.Use[engseam.Scheduler](b.ctx, engseam.ServiceKey)
+			if !ok {
+				return nil, fmt.Errorf("engine.scheduler unavailable for %s", cur.ToolName)
+			}
+			bayID, _ := cur.Args["bay_id"].(string)
+			if strings.TrimSpace(bayID) == "" {
+				return nil, fmt.Errorf("%s requires args.bay_id", cur.ToolName)
+			}
+			mode, _ := cur.Args["mode"].(string)
+			if mode == "" {
+				mode = "queue"
+			}
+			inputs := map[string]any{"source": "manager", "tool": cur.ToolName}
+			if task, ok := cur.Args["task"].(string); ok && task != "" {
+				inputs["task"] = task
+			}
+			run, err := eng.Enqueue(engseam.EnqueueRequest{
+				BayID:       bayID,
+				Mode:        mode,
+				TriggerType: "manager",
+				InitiatorID: cur.ActorID,
+				Inputs:      inputs,
+			})
+			if err != nil {
+				return nil, err
+			}
+			cur.Result = map[string]any{"run_id": run.ID, "bay_id": run.BayID, "status": run.Status}
+			_, _ = b.audit.Append(cur.ActorID, "service", "manager_task_assigned", run.ID, map[string]any{"bay_id": bayID, "tool": cur.ToolName})
+			return cur, nil
+		case "list_bays":
+			bays, err := b.policy.ListBays()
+			if err != nil {
+				return nil, err
+			}
+			cur.Result = map[string]any{"bays": bays}
+			return cur, nil
+		case "bay_status":
+			eng, ok := cordis.Use[engseam.Scheduler](b.ctx, engseam.ServiceKey)
+			if !ok {
+				return nil, fmt.Errorf("engine.scheduler unavailable for bay_status")
+			}
+			bayID, _ := cur.Args["bay_id"].(string)
+			runs, err := eng.ListRuns(bayID, 5)
+			if err != nil {
+				return nil, err
+			}
+			cur.Result = map[string]any{"runs": runs}
+			return cur, nil
+		case "read_logs":
+			runID, _ := cur.Args["run_id"].(string)
+			stageID, _ := cur.Args["stage_id"].(string)
+			logs := ""
+			if eng, ok := cordis.Use[engseam.Scheduler](b.ctx, engseam.ServiceKey); ok && runID != "" {
+				logs, _ = eng.Logs(runID, stageID)
+			}
+			cur.Result = map[string]any{"run_id": runID, "stage_id": stageID, "logs": logs}
+			return cur, nil
+		case "read_handoff":
+			hid, _ := cur.Args["handoff_id"].(string)
+			var env any
+			if hb, ok := cordis.Use[hoseam.Bus](b.ctx, hoseam.ServiceKey); ok && hid != "" {
+				env, _ = hb.Get(hid)
+			}
+			cur.Result = map[string]any{"handoff_id": hid, "envelope": env}
+			return cur, nil
+		case "read_pr", "read_issue", "read_remote_msg":
+			cur.Result = map[string]any{"tool": cur.ToolName, "args": cur.Args}
+			return cur, nil
+		default:
+			if cur.Result == nil {
+				return nil, fmt.Errorf("unknown manager tool %q", cur.ToolName)
+			}
+			return cur, nil
 		}
-		return cur, nil
 	})
 	return err
 }

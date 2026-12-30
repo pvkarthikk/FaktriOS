@@ -19,10 +19,12 @@ import (
 	"github.com/pvkarthikk/FaktriOS/internal/exitcode"
 	auditseam "github.com/pvkarthikk/FaktriOS/internal/seams/audit"
 	authseam "github.com/pvkarthikk/FaktriOS/internal/seams/auth"
+	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
 	evseam "github.com/pvkarthikk/FaktriOS/internal/seams/evolve"
 	metricsseam "github.com/pvkarthikk/FaktriOS/internal/seams/metrics"
 	schemaseam "github.com/pvkarthikk/FaktriOS/internal/seams/schema"
 	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
+	trustseam "github.com/pvkarthikk/FaktriOS/internal/seams/trust"
 )
 
 // Plugin provides evolve.engine (F20, R3, R4, R8).
@@ -48,17 +50,44 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	au, _ := cordis.MustUse[authseam.Service](ctx, authseam.ServiceKey)
 	aud, _ := cordis.MustUse[auditseam.Service](ctx, auditseam.ServiceKey)
 
-	_, err := ctx.Provide(evseam.ServiceKey, &service{
+	svc := &service{
+		ctx:     ctx,
 		store:   st,
 		metrics: mc,
 		schemas: sc,
 		auth:    au,
 		audit:   aud,
+	}
+	if _, err := ctx.Provide(evseam.ServiceKey, svc); err != nil {
+		return err
+	}
+	// P1.21: Automatically record measured trial outcomes when a bay run finishes during an active trial.
+	_, err := ctx.On(engseam.EventRun, func(_ *cordis.Context, payload any) {
+		rp, ok := payload.(engseam.RunEventPayload)
+		if !ok || rp.BayID == "" || (rp.Kind != "run_completed" && rp.Kind != "run_failed") {
+			return
+		}
+		svc.recordOutcomeForActiveTrial(rp)
 	})
 	return err
 }
 
+func (s *service) recordOutcomeForActiveTrial(rp engseam.RunEventPayload) {
+	db, err := s.store.DB()
+	if err != nil {
+		return
+	}
+	var propID string
+	if err := db.QueryRow(`SELECT id FROM evolution_proposals WHERE bay_id = ? AND status = 'trial' ORDER BY updated_at DESC LIMIT 1`, rp.BayID).Scan(&propID); err != nil || propID == "" {
+		return
+	}
+	_, _ = s.RecordTrialOutcome(propID, evseam.TrialOutcome{
+		Succeeded: rp.Status == "completed",
+	})
+}
+
 type service struct {
+	ctx     *cordis.Context
 	store   storeseam.Store
 	metrics metricsseam.Collector
 	schemas schemaseam.Registry
@@ -402,7 +431,7 @@ func (s *service) RecordTrialOutcome(proposalID string, outcome evseam.TrialOutc
 	return *out, nil
 }
 
-// Adopt enforces R3 (admin check when requires_admin) and R4 (must land via git-land PR + faktri trust).
+// Adopt enforces R3 (admin check when requires_admin, measured trial runs) and R4 (must land via git-land PR + faktri trust).
 func (s *service) Adopt(proposalID, actorID string, prMerged, trustPinned bool) (evseam.Proposal, error) {
 	p, err := s.Get(proposalID)
 	if err != nil {
@@ -420,20 +449,42 @@ func (s *service) Adopt(proposalID, actorID string, prMerged, trustPinned bool) 
 	if !prMerged || !trustPinned {
 		return evseam.Proposal{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R4: adoption requires both a merged git-land PR (pr_merged=%v) and `faktri trust` pinning (trust_pinned=%v)", prMerged, trustPinned))
 	}
-	if p.TrialOverlayPath != "" {
-		_ = os.Remove(p.TrialOverlayPath)
-	}
-	prURL := fmt.Sprintf("https://git.local/%s/pull/evolve-%s", p.BayID, strings.ToLower(p.ID))
 	db, err := s.store.DB()
 	if err != nil {
 		return evseam.Proposal{}, err
 	}
+	var trialRuns int
+	_ = db.QueryRow(`SELECT trial_runs FROM evolution_proposals WHERE id = ?`, proposalID).Scan(&trialRuns)
+	if p.Status == "trial" && trialRuns == 0 {
+		return evseam.Proposal{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R3: cannot adopt trial proposal %s before at least one measured trial run completes", proposalID))
+	}
+	// P1.21: Verify real trust pin and record verified SHA-256 when trust.service is mounted.
+	prRef := fmt.Sprintf("trusted://%s/evolve-%s", p.BayID, strings.ToLower(p.ID))
+	if p.BayID != "" && s.ctx != nil {
+		if tr, ok := cordis.Use[trustseam.Service](s.ctx, trustseam.ServiceKey); ok {
+			if st, err := tr.Status(p.BayID); err == nil {
+				if st.State == "drifted" {
+					return evseam.Proposal{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R4: trust verification failed for bay %s: manifest state is %s", p.BayID, st.State))
+				}
+				if st.State == "trusted" && st.PinnedSHA256 != "" {
+					sha := st.PinnedSHA256
+					if len(sha) > 12 {
+						sha = sha[:12]
+					}
+					prRef = fmt.Sprintf("git-trusted://%s@%s", p.BayID, sha)
+				}
+			}
+		}
+	}
+	if p.TrialOverlayPath != "" {
+		_ = os.Remove(p.TrialOverlayPath)
+	}
 	now := time.Now().UTC().Format(time.RFC3339)
-	_, err = db.Exec(`UPDATE evolution_proposals SET status = 'adopted', pr_url = ?, updated_at = ? WHERE id = ?`, prURL, now, proposalID)
+	_, err = db.Exec(`UPDATE evolution_proposals SET status = 'adopted', pr_url = ?, updated_at = ? WHERE id = ?`, prRef, now, proposalID)
 	if err != nil {
 		return evseam.Proposal{}, err
 	}
-	_, _ = s.audit.Append(actorID, "admin", "evolve_adopted", proposalID, map[string]any{"pr_url": prURL})
+	_, _ = s.audit.Append(actorID, "admin", "evolve_adopted", proposalID, map[string]any{"pr_url": prRef, "trial_runs": trialRuns})
 	out, err := s.Get(proposalID)
 	if err != nil {
 		return evseam.Proposal{}, err

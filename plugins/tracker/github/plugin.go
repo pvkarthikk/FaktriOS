@@ -25,6 +25,7 @@ import (
 	auditseam "github.com/pvkarthikk/FaktriOS/internal/seams/audit"
 	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
 	ksseam "github.com/pvkarthikk/FaktriOS/internal/seams/keystore"
+	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
 	policyseam "github.com/pvkarthikk/FaktriOS/internal/seams/policy"
 	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
 	trseam "github.com/pvkarthikk/FaktriOS/internal/seams/tracker"
@@ -43,6 +44,7 @@ func (plugin) Inject() []cordis.Dependency {
 		cordis.Require(auditseam.ServiceKey),
 		cordis.Optional(ksseam.ServiceKey),
 		cordis.Optional(policyseam.ServiceKey),
+		cordis.Optional(mseam.LoaderKey),
 	}
 }
 
@@ -54,6 +56,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	pol, _ := cordis.Use[policyseam.Service](ctx, policyseam.ServiceKey)
 
 	reg := &registry{
+		ctx:      ctx,
 		store:    st,
 		engine:   eng,
 		audit:    aud,
@@ -62,16 +65,64 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	if _, err := ctx.Provide(trseam.ServiceKey, reg); err != nil {
 		return err
 	}
-	ctx.Effect(reg.Register(&githubAdapter{ks: ks, policy: pol}))
-	return nil
+	ctx.Effect(reg.Register(&githubAdapter{ctx: ctx, ks: ks, policy: pol}))
+	// P1.20: Automatic tracker write-back when a linked run reaches a terminal state.
+	_, err := ctx.On(engseam.EventRun, func(_ *cordis.Context, payload any) {
+		rp, ok := payload.(engseam.RunEventPayload)
+		if !ok {
+			return
+		}
+		if rp.Kind != "run_completed" && rp.Kind != "run_failed" && rp.Kind != "run_canceled" {
+			return
+		}
+		reg.autoWriteBackForRun(rp)
+	})
+	return err
 }
 
 type registry struct {
+	ctx      *cordis.Context
 	store    storeseam.Store
 	engine   engseam.Scheduler
 	audit    auditseam.Service
 	mu       sync.RWMutex
 	adapters map[string]trseam.Adapter
+}
+
+func (r *registry) autoWriteBackForRun(rp engseam.RunEventPayload) {
+	db, err := r.store.DB()
+	if err != nil {
+		return
+	}
+	rows, err := db.Query(`SELECT id, comments_json FROM tracker_links WHERE run_id = ?`, rp.RunID)
+	if err != nil {
+		return
+	}
+	type linkRow struct{ id, comments string }
+	var pending []linkRow
+	for rows.Next() {
+		var lr linkRow
+		if rows.Scan(&lr.id, &lr.comments) == nil {
+			pending = append(pending, lr)
+		}
+	}
+	_ = rows.Close()
+	if len(pending) == 0 {
+		return
+	}
+	prURL := ""
+	if run, err := r.engine.RunDetail(rp.RunID); err == nil && run != nil {
+		prURL = run.PRURL
+	}
+	summary := fmt.Sprintf("status=%s", rp.Status)
+	for _, lr := range pending {
+		var existing []string
+		_ = json.Unmarshal([]byte(lr.comments), &existing)
+		if len(existing) > 0 {
+			continue
+		}
+		_, _ = r.WriteBack(lr.id, prURL, summary)
+	}
 }
 
 func (r *registry) Register(a trseam.Adapter) cordis.Disposer {
@@ -100,6 +151,57 @@ func (r *registry) Providers() []string {
 	return out
 }
 
+func (r *registry) resolveBayForWebhook(body []byte) string {
+	var ev struct {
+		Repository struct {
+			FullName string `json:"full_name"`
+			HTMLURL  string `json:"html_url"`
+		} `json:"repository"`
+		Issue struct {
+			Labels []struct {
+				Name string `json:"name"`
+			} `json:"labels"`
+		} `json:"issue"`
+	}
+	if json.Unmarshal(body, &ev) != nil || ev.Repository.FullName == "" {
+		return ""
+	}
+	pol, hasPol := cordis.Use[policyseam.Service](r.ctx, policyseam.ServiceKey)
+	ldr, hasLdr := cordis.Use[mseam.Loader](r.ctx, mseam.LoaderKey)
+	if !hasPol || !hasLdr {
+		return ""
+	}
+	bays, err := pol.ListBays()
+	if err != nil {
+		return ""
+	}
+	repoLower := strings.ToLower(ev.Repository.FullName)
+	for _, b := range bays {
+		if b.Status != "active" {
+			continue
+		}
+		lm, err := ldr.LoadBytes(b.ManifestPath, []byte(b.ManifestYAML))
+		if err != nil {
+			continue
+		}
+		repoMatches := strings.Contains(strings.ToLower(lm.Manifest.Bay.Repo.URL), repoLower)
+		for _, trig := range lm.Manifest.Triggers {
+			if trig.Enabled != nil && !*trig.Enabled {
+				continue
+			}
+			if trig.Type == "github-issue" || trig.Type == "tracker" || trig.Type == "github_issue" {
+				if repoMatches {
+					return b.ID
+				}
+			}
+		}
+		if repoMatches && len(lm.Manifest.Triggers) == 0 {
+			return b.ID
+		}
+	}
+	return ""
+}
+
 func (r *registry) HandleWebhook(provider, secret string, headers map[string]string, body []byte) (trseam.Link, error) {
 	r.mu.RLock()
 	a, ok := r.adapters[provider]
@@ -113,6 +215,57 @@ func (r *registry) HandleWebhook(provider, secret string, headers map[string]str
 		return trseam.Link{}, exitcode.Wrap(exitcode.Auth, err)
 	}
 	ticket, err := a.ParseWebhook(body)
+	if err != nil {
+		// P1.20: Fall back to manifest-driven routing for standard GitHub webhooks without synthetic bay_id.
+		if provider == "github" && strings.Contains(err.Error(), "bay_id missing") {
+			routedBay := r.resolveBayForWebhook(body)
+			if routedBay == "" {
+				return trseam.Link{}, fmt.Errorf("no active bay matches GitHub issue webhook repository")
+			}
+			var ghEv struct {
+				Issue struct {
+					Number  int    `json:"number"`
+					Title   string `json:"title"`
+					Body    string `json:"body"`
+					HTMLURL string `json:"html_url"`
+					User    struct {
+						Login string `json:"login"`
+					} `json:"user"`
+				} `json:"issue"`
+			}
+			if jErr := json.Unmarshal(body, &ghEv); jErr != nil {
+				return trseam.Link{}, jErr
+			}
+			ticket = trseam.Ticket{
+				Provider: "github",
+				IssueID:  fmt.Sprintf("#%d", ghEv.Issue.Number),
+				BayID:    routedBay,
+				Title:    ghEv.Issue.Title,
+				Body:     ghEv.Issue.Body,
+				Author:   ghEv.Issue.User.Login,
+				URL:      ghEv.Issue.HTMLURL,
+			}
+		} else {
+			return trseam.Link{}, err
+		}
+	}
+	// Persist tracker_link BEFORE enqueuing so synchronous EventRun auto write-back finds the link row!
+	db, err := r.store.DB()
+	if err != nil {
+		return trseam.Link{}, err
+	}
+	var idb [6]byte
+	_, _ = rand.Read(idb[:])
+	link := trseam.Link{
+		ID:        "trk_" + hex.EncodeToString(idb[:]),
+		Provider:  provider,
+		IssueID:   ticket.IssueID,
+		BayID:     ticket.BayID,
+		IssueURL:  ticket.URL,
+		CreatedAt: time.Now().UTC().Format(time.RFC3339),
+	}
+	_, err = db.Exec(`INSERT INTO tracker_links (id, provider, issue_id, bay_id, run_id, issue_url, comments_json, created_at) VALUES (?, ?, ?, ?, '', ?, '[]', ?)`,
+		link.ID, link.Provider, link.IssueID, link.BayID, link.IssueURL, link.CreatedAt)
 	if err != nil {
 		return trseam.Link{}, err
 	}
@@ -131,26 +284,13 @@ func (r *registry) HandleWebhook(provider, secret string, headers map[string]str
 			"untrusted":        true,
 		},
 	})
-	if err != nil {
-		return trseam.Link{}, err
+	link.RunID = run.ID
+	if run.ID != "" {
+		_, _ = db.Exec(`UPDATE tracker_links SET run_id = ? WHERE id = ?`, run.ID, link.ID)
+		if run.Status == "completed" || run.Status == "failed" || run.Status == "canceled" {
+			r.autoWriteBackForRun(engseam.RunEventPayload{RunID: run.ID, BayID: run.BayID, Status: run.Status, Kind: "run_" + run.Status})
+		}
 	}
-	db, err := r.store.DB()
-	if err != nil {
-		return trseam.Link{}, err
-	}
-	var idb [6]byte
-	_, _ = rand.Read(idb[:])
-	link := trseam.Link{
-		ID:        "trk_" + hex.EncodeToString(idb[:]),
-		Provider:  provider,
-		IssueID:   ticket.IssueID,
-		BayID:     ticket.BayID,
-		RunID:     run.ID,
-		IssueURL:  ticket.URL,
-		CreatedAt: time.Now().UTC().Format(time.RFC3339),
-	}
-	_, err = db.Exec(`INSERT INTO tracker_links (id, provider, issue_id, bay_id, run_id, issue_url, comments_json, created_at) VALUES (?, ?, ?, ?, ?, ?, '[]', ?)`,
-		link.ID, link.Provider, link.IssueID, link.BayID, link.RunID, link.IssueURL, link.CreatedAt)
 	return link, err
 }
 
@@ -204,6 +344,7 @@ func (r *registry) GetLink(linkID string) (*trseam.Link, error) {
 }
 
 type githubAdapter struct {
+	ctx    *cordis.Context
 	ks     ksseam.Store
 	policy policyseam.Service
 }

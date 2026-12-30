@@ -24,12 +24,14 @@ import (
 	hseam "github.com/pvkarthikk/FaktriOS/internal/seams/harness"
 	ksseam "github.com/pvkarthikk/FaktriOS/internal/seams/keystore"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
+	pfseam "github.com/pvkarthikk/FaktriOS/internal/seams/preflight"
 	redactseam "github.com/pvkarthikk/FaktriOS/internal/seams/redact"
 	sbseam "github.com/pvkarthikk/FaktriOS/internal/seams/sandbox"
 	schemaseam "github.com/pvkarthikk/FaktriOS/internal/seams/schema"
 	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
 	wtseam "github.com/pvkarthikk/FaktriOS/internal/seams/worktree"
 	enginerepair "github.com/pvkarthikk/FaktriOS/plugins/engine/repair"
+	"gopkg.in/yaml.v3"
 )
 
 // ServiceKey names the single-run executor inside a Cordis Context.
@@ -137,6 +139,16 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 		}
 	}
 
+	// P1.21 / R4: Apply active evolution trial overlay in memory (never touches repo faktri.yml, S13).
+	if !opts.Simulate && !opts.Preflight {
+		if propID := r.applyTrialOverlay(run, m); propID != "" {
+			_, _ = r.audit.Append("svc_evolve", "service", "evolve_trial_overlay_applied", run.ID, map[string]any{
+				"bay_id":      m.Bay.ID,
+				"proposal_id": propID,
+			})
+		}
+	}
+
 	// Build stage index by ID for repair loop target lookup and S4 verify presence check.
 	stageByID := map[string]mseam.Stage{}
 	hasVerifyStage := false
@@ -218,6 +230,28 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 				run.Status = "failed"
 				run.CancelReason = "s4_missing_verify"
 				return exitcode.Wrap(exitcode.Auth, fmt.Errorf("%s", msg))
+			}
+		}
+
+		// P1.15 / G3: Enforce bay.preflight.require_all_pass before executing any release stage.
+		if !opts.Simulate && !opts.Preflight && stage.Role == "release" && m.Bay.Preflight != nil && m.Bay.Preflight.RequireAllPass {
+			if pf, ok := cordis.Use[pfseam.Runner](r.ctx, pfseam.ServiceKey); ok {
+				rep, pfErr := pf.Run(m.Bay.ID, run.BranchName, nil, nil)
+				if pfErr != nil || !rep.AllPassed {
+					msg := fmt.Sprintf("G3 preflight require_all_pass failed: %s", rep.Summary)
+					if pfErr != nil {
+						msg = fmt.Sprintf("G3 preflight require_all_pass error: %v", pfErr)
+					}
+					_, _ = r.audit.Append("svc_preflight", "service", "preflight_gate_blocked", run.ID, map[string]any{
+						"bay_id":  m.Bay.ID,
+						"stage":   stage.ID,
+						"summary": rep.Summary,
+					})
+					r.recordStage(run, stage, 1, "failed", exitcode.Runtime, 0, msg)
+					run.Status = "failed"
+					run.CancelReason = "preflight_failed"
+					return exitcode.Wrap(exitcode.Runtime, fmt.Errorf("%s", msg))
+				}
 			}
 		}
 
@@ -950,4 +984,49 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// applyTrialOverlay applies an active evolution trial overlay (JSON or YAML) to a shallow copy
+// of m.Flow strictly in memory without touching the repository's faktri.yml (R4, S13, P1.21).
+func (r *Runner) applyTrialOverlay(run *engseam.Run, m *mseam.Manifest) string {
+	db, err := r.store.DB()
+	if err != nil {
+		return ""
+	}
+	var propID, overlayPath string
+	if err := db.QueryRow(`SELECT id, trial_overlay_path FROM evolution_proposals WHERE bay_id = ? AND status = 'trial' ORDER BY updated_at DESC LIMIT 1`, run.BayID).
+		Scan(&propID, &overlayPath); err != nil || propID == "" || overlayPath == "" {
+		return ""
+	}
+	raw, err := os.ReadFile(overlayPath)
+	if err != nil || len(strings.TrimSpace(string(raw))) == 0 {
+		return ""
+	}
+	var ov struct {
+		StageCommands map[string]string `json:"stage_commands" yaml:"stage_commands"`
+		StageTimeouts map[string]string `json:"stage_timeouts" yaml:"stage_timeouts"`
+		Flow          []mseam.Stage     `json:"flow" yaml:"flow"`
+	}
+	if jErr := json.Unmarshal(raw, &ov); jErr != nil {
+		_ = yaml.Unmarshal(raw, &ov)
+	}
+	if len(ov.Flow) > 0 {
+		m.Flow = append([]mseam.Stage(nil), ov.Flow...)
+		return propID
+	}
+	if len(ov.StageCommands) == 0 && len(ov.StageTimeouts) == 0 {
+		return ""
+	}
+	flowCopy := make([]mseam.Stage, len(m.Flow))
+	copy(flowCopy, m.Flow)
+	for i := range flowCopy {
+		if cmd, ok := ov.StageCommands[flowCopy[i].ID]; ok {
+			flowCopy[i].Command = cmd
+		}
+		if to, ok := ov.StageTimeouts[flowCopy[i].ID]; ok {
+			flowCopy[i].Timeout = to
+		}
+	}
+	m.Flow = flowCopy
+	return propID
 }

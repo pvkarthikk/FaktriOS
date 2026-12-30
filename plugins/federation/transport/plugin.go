@@ -80,6 +80,26 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	if _, err := ctx.Provide(fedseam.TransportKey, tr); err != nil {
 		return err
 	}
+	// P1.18: Automatically deliver locally emitted handoffs to paired non-revoked peers with handoff scope.
+	_, _ = ctx.On(hoseam.EventEmitted, func(_ *cordis.Context, payload any) {
+		env, ok := payload.(hoseam.Envelope)
+		if !ok {
+			return
+		}
+		if env.Source.FactoryID != "" && env.Source.FactoryID != tr.FactoryID() {
+			return
+		}
+		peers, err := tr.ListPeers()
+		if err != nil {
+			return
+		}
+		for _, p := range peers {
+			if p.Status == "revoked" || p.PeerID == env.Source.FactoryID || !hasScope(p.Scopes, "handoff") || p.Endpoint == "" {
+				continue
+			}
+			_, _, _ = tr.SendHandoff(p.PeerID, env)
+		}
+	})
 	ctx.Effect(func() {
 		_ = tr.Stop()
 	})
@@ -272,7 +292,7 @@ func (t *transport) ApprovePeer(peerID string, scopes []string) (fedseam.Peer, e
 	if err != nil || p == nil {
 		return fedseam.Peer{}, fmt.Errorf("peer %q not found", peerID)
 	}
-	// Open a cancelable background heartbeat context cleaned up on RevokePeer/Stop (AC-7.13).
+	// P1.18: Real health-probe reconnect & offline outbox drain loop cleaned up on RevokePeer/Stop (AC-7.13).
 	streamCtx, cancel := context.WithCancel(context.Background())
 	t.mu.Lock()
 	if prev, ok := t.streams[peerID]; ok {
@@ -283,11 +303,54 @@ func (t *transport) ApprovePeer(peerID string, scopes []string) (fedseam.Peer, e
 	t.wg.Add(1)
 	go func() {
 		defer t.wg.Done()
-		<-streamCtx.Done()
+		t.reconnectLoop(streamCtx, peerID)
 	}()
 	p.StreamActive = true
 	_, _ = t.audit.Append("usr_admin", "admin", "federation_peer_approved", peerID, map[string]any{"scopes": p.Scopes})
 	return *p, nil
+}
+
+func (t *transport) reconnectLoop(streamCtx context.Context, peerID string) {
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-streamCtx.Done():
+			return
+		case <-ticker.C:
+			p, err := t.getPeer(peerID)
+			if err != nil || p == nil || p.Status == "revoked" || p.Endpoint == "" {
+				return
+			}
+			req, reqErr := http.NewRequestWithContext(streamCtx, http.MethodGet, p.Endpoint+"/v1/federation/health", nil)
+			if reqErr != nil {
+				continue
+			}
+			req.Header.Set("X-Faktri-Protocol", ProtocolVersion)
+			resp, err := tlsClient().Do(req)
+			if err != nil {
+				if p.Status == "online" {
+					if db, dErr := t.store.DB(); dErr == nil {
+						_, _ = db.Exec(`UPDATE remote_peers SET status = 'offline' WHERE peer_id = ? AND status != 'revoked'`, peerID)
+					}
+				}
+				continue
+			}
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK {
+				if db, dErr := t.store.DB(); dErr == nil {
+					if p.Status != "online" {
+						_, _ = db.Exec(`UPDATE remote_peers SET status = 'online' WHERE peer_id = ? AND status != 'revoked'`, peerID)
+					}
+					var pending int
+					_ = db.QueryRow(`SELECT COUNT(1) FROM federation_outbox WHERE peer_id = ? AND status = 'pending'`, peerID).Scan(&pending)
+					if pending > 0 {
+						_, _, _ = t.FlushOutbox(peerID)
+					}
+				}
+			}
+		}
+	}
 }
 
 // Handshake negotiates F16 protocol major version (returns error / 426 Upgrade Required on incompatible major).
@@ -542,7 +605,26 @@ func (t *transport) DeliverInboundHandoff(peerID string, env hoseam.Envelope) (s
 	_, _ = db.Exec(`INSERT OR REPLACE INTO federation_inbox (handoff_id, peer_id, epoch, sequence, status, received_at) VALUES (?, ?, ?, ?, 'accepted', ?)`,
 		env.HandoffID, peerID, epoch, seq, now)
 
-	_, _ = t.handoffs.Ingest(env, true)
+	dels, ingErr := t.handoffs.Ingest(env, true)
+	outcome := "succeeded"
+	summary := fmt.Sprintf("accepted (%s epoch=%d seq=%d)", env.Event, epoch, seq)
+	if ingErr != nil {
+		outcome = "failed"
+		summary = ingErr.Error()
+	} else {
+		for _, d := range dels {
+			if d.Status == "schema_mismatch" {
+				outcome = "schema_mismatch"
+				summary = fmt.Sprintf("schema_mismatch on %s", d.TargetBayID)
+				break
+			}
+			if d.Status == "failed" {
+				outcome = "failed"
+				summary = fmt.Sprintf("delivery failed on %s", d.TargetBayID)
+				break
+			}
+		}
+	}
 	rcpt, err := t.receipts.Record(rcseam.Receipt{
 		HandoffID:  env.HandoffID,
 		DeliveryID: "fed_" + peerID,
@@ -550,8 +632,8 @@ func (t *transport) DeliverInboundHandoff(peerID string, env hoseam.Envelope) (s
 			FactoryID: t.FactoryID(),
 			BayID:     env.Source.BayID,
 		},
-		Outcome: "succeeded",
-		Summary: fmt.Sprintf("accepted (%s epoch=%d seq=%d)", env.Event, epoch, seq),
+		Outcome: outcome,
+		Summary: summary,
 	})
 	if err != nil {
 		return "accepted", nil, err

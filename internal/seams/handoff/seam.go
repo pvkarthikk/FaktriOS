@@ -25,6 +25,12 @@ var EventIngest = cordis.EventSpec{
 	Mode: cordis.ModeWaterfall,
 }
 
+// EventEmitted fires after a local envelope is signed and persisted.
+var EventEmitted = cordis.EventSpec{
+	Name: "handoff/emitted",
+	Mode: cordis.ModeEmit,
+}
+
 // Envelope matches schemas/handoff-envelope.v1.schema.json strictly.
 type Envelope struct {
 	EnvelopeVersion     string          `json:"envelope_version"`
@@ -121,6 +127,7 @@ type EmitRequest struct {
 	Payload             map[string]any
 	MigrationBrief      *MigrationBrief
 	TriggerType         string
+	DeferDelivery       bool
 }
 
 // Delivery records one dependent bay's processing of an envelope.
@@ -129,8 +136,9 @@ type Delivery struct {
 	HandoffID     string `json:"handoff_id"`
 	TargetBayID   string `json:"target_bay_id"`
 	Mode          string `json:"mode"`
-	Status        string `json:"status"` // delivered, pending_approval, paused_queued, waiting_sync, filtered_out, schema_mismatch, withdrawn, stale_ignored
+	Status        string `json:"status"` // delivered, pending_approval, paused_queued, waiting_sync, filtered_out, schema_mismatch, withdrawn, stale_ignored, notified, rejected
 	RunID         string `json:"run_id,omitempty"`
+	ApprovalID    string `json:"approval_id,omitempty"`
 	Tainted       bool   `json:"tainted"`
 	CreatedAt     string `json:"created_at"`
 }
@@ -139,12 +147,15 @@ type Delivery struct {
 type Bus interface {
 	Emit(req EmitRequest) (Envelope, []Delivery, error)
 	Ingest(env Envelope, tainted bool) ([]Delivery, error)
+	DeliverToBays(handoffID string, targetBays []string) ([]Delivery, error)
 	Replay(handoffID string) ([]Delivery, error)
 	Get(handoffID string) (*Envelope, error)
 	Ledger(bayID string, limit int) ([]Envelope, error)
 	Deliveries(handoffID string) ([]Delivery, error)
 	Latest(providerBayID string) (*Envelope, error)
+	LatestForConsumer(consumerBayID, providerBayID string) (*Envelope, error)
 	ApproveDelivery(deliveryID, actorID string) (Delivery, error)
+	RejectDelivery(deliveryID, actorID, reason string) (Delivery, error)
 	MarkWithdrawn(handoffID string) error
 	IsWithdrawn(handoffID string) bool
 	DrainPausedLink(providerBayID, consumerBayID string) (int, error)

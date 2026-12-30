@@ -6,6 +6,12 @@ import "github.com/pvkarthikk/FaktriOS/internal/cordis"
 // ServiceKey names the receipt ledger and badge generator inside a Cordis Context.
 const ServiceKey cordis.ServiceKey = "receipt.ledger"
 
+// EventReceipt fires whenever a receipt is validated, signed, and stored.
+var EventReceipt = cordis.EventSpec{
+	Name: "receipt/recorded",
+	Mode: cordis.ModeEmit,
+}
+
 // Receipt matches schemas/handoff-receipt.v1.schema.json strictly.
 type Receipt struct {
 	ReceiptVersion string     `json:"receipt_version"`

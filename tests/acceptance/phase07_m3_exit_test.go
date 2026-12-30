@@ -12,17 +12,20 @@ import (
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	authseam "github.com/pvkarthikk/FaktriOS/internal/seams/auth"
 	cliseam "github.com/pvkarthikk/FaktriOS/internal/seams/cli"
+	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
 	fedseam "github.com/pvkarthikk/FaktriOS/internal/seams/federation"
 	hoseam "github.com/pvkarthikk/FaktriOS/internal/seams/handoff"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
 	policyseam "github.com/pvkarthikk/FaktriOS/internal/seams/policy"
 	trustseam "github.com/pvkarthikk/FaktriOS/internal/seams/trust"
+	"github.com/pvkarthikk/FaktriOS/internal/testutil"
 	"github.com/pvkarthikk/FaktriOS/profiles"
 )
 
-// TestPhase07_M3Exit_TwoPairedDaemons executes the official M3 Exit Test (AC-7.1..AC-7.13):
-// factory-a and factory-b pair over live TLS 1.3, simulate outage + ordered outbox drain with receipts,
-// run remote zero-secret pre-flight, and verify instant revocation -> 401.
+// TestPhase07_M3Exit_TwoPairedDaemons executes the official M3 Exit Test (AC-7.1..AC-7.13, P1.18):
+// factory-a and factory-b pair over live TLS 1.3, auto-deliver emitted handoffs over TLS,
+// auto-queue during outage + ordered outbox drain with receipts, run remote zero-secret pre-flight,
+// verify instant revocation -> 401, and smoke-test CLI `remote init/add/approve/flush`.
 func TestPhase07_M3Exit_TwoPairedDaemons(t *testing.T) {
 	mountNode := func(id string) (*cordis.Context, fedseam.Transport, hoseam.Bus) {
 		t.Helper()
@@ -42,11 +45,10 @@ func TestPhase07_M3Exit_TwoPairedDaemons(t *testing.T) {
 		return ctx, tr, hb
 	}
 
-	ctxA, trA, hbA := mountNode("factory-a")
-	ctxB, trB, _ := mountNode("factory-b")
-	_ = ctxA
+	_, trA, hbA := mountNode("factory-a")
+	ctxB, trB, hbB := mountNode("factory-b")
 
-	// Register a dependent bay on factory-b so remote preflight (G3) actually executes zero-secret build+verify!
+	// Register a dependent bay on factory-b so remote preflight (G3) & auto-handoff actually run!
 	repoB := t.TempDir()
 	runGit := func(args ...string) {
 		c := exec.Command("git", args...)
@@ -68,10 +70,10 @@ bay:
       isolation: container
       image: ghcr.io/faktrios/base@sha256:4b8c2a9f7e1d3c5b6a8e0f2d4c6b8a0e1f3d5c7b9a2e4f6c8d0a1b3e5f7a9c1d
       network: none
+  review:
+    mode: none
 harnesses:
-  ci-shell:
-    type: shell
-deps:
+` + testutil.ShellHarnessYAML() + `deps:
   - bay: core-api
     alias: api
     on: [release]
@@ -80,12 +82,12 @@ flow:
   - id: build
     role: build
     harness: ci-shell
-    command: 'echo remote_preflight_ok'
+    command: "` + testutil.CmdNoop("remote_preflight_ok") + `"
   - id: verify
     role: verify
     harness: ci-shell
     needs: [build]
-    command: 'echo ok'
+    command: "` + testutil.CmdTrue() + `"
 `
 	_ = os.WriteFile(filepath.Join(repoB, "faktri.yml"), []byte(depYML), 0o644)
 	runGit("add", "-A")
@@ -93,6 +95,7 @@ flow:
 	ldrB, _ := cordis.MustUse[mseam.Loader](ctxB, mseam.LoaderKey)
 	polB, _ := cordis.MustUse[policyseam.Service](ctxB, policyseam.ServiceKey)
 	trPinB, _ := cordis.MustUse[trustseam.Service](ctxB, trustseam.ServiceKey)
+	engB, _ := cordis.MustUse[engseam.Scheduler](ctxB, engseam.ServiceKey)
 	lmB, _ := ldrB.LoadFile(filepath.Join(repoB, "faktri.yml"))
 	recB, pendB, _ := polB.RegisterBay("usr_admin", lmB)
 	if pendB != nil {
@@ -126,23 +129,28 @@ flow:
 		t.Fatalf("AC-7.3 remote preflight failed: %+v (%v)", pfRep, err)
 	}
 
-	// AC-7.2: Simulate factory-b outage -> factory-a emits release + withdraw into store-and-forward outbox -> restart factory-b -> flush in order with receipts!
+	// P1.18: Live auto-delivery! Local hbA.Emit automatically forwards over TLS 1.3 to factory-b without manual SendHandoff!
+	liveEnv, _, err := hbA.Emit(hoseam.EmitRequest{FactoryID: "factory-a", BayID: "core-api", Event: "release", Payload: map[string]any{"version": "1.9.0"}})
+	if err != nil {
+		t.Fatalf("Emit live release: %v", err)
+	}
+	if got, _ := hbB.Get(liveEnv.HandoffID); got == nil {
+		t.Fatalf("P1.18 expected automatic TLS delivery of %s to factory-b", liveEnv.HandoffID)
+	}
+	if runs, _ := engB.ListRuns("remote-web", 5); len(runs) == 0 || runs[0].Status != "completed" {
+		t.Fatalf("P1.18 expected remote-web auto-run completed on factory-b, got %+v", runs)
+	}
+
+	// AC-7.2 (P1.18): Simulate factory-b outage -> hbA.Emit auto-queues release + withdraw into outbox -> restart -> flush in order with receipts!
 	_ = trB.Stop()
 	relEnv, _, err := hbA.Emit(hoseam.EmitRequest{FactoryID: "factory-a", BayID: "core-api", Event: "release", Payload: map[string]any{"version": "2.0.0"}})
 	if err != nil {
-		t.Fatalf("Emit release: %v", err)
+		t.Fatalf("Emit release during outage: %v", err)
 	}
-	wdEnv, _, err := hbA.Emit(hoseam.EmitRequest{FactoryID: "factory-a", BayID: "core-api", Event: "withdraw", SupersedesHandoffID: relEnv.HandoffID, Payload: map[string]any{"reason": "outage-test"}})
-	if err != nil {
-		t.Fatalf("Emit withdraw: %v", err)
-	}
-	q1, _, err := trA.SendHandoff("factory-b", relEnv)
-	q2, _, err2 := trA.SendHandoff("factory-b", wdEnv)
-	if err != nil || err2 != nil || !q1 || !q2 {
-		t.Fatalf("AC-7.2 expected both handoffs queued during outage, got q1=%v q2=%v err=%v/%v", q1, q2, err, err2)
+	if _, _, err := hbA.Emit(hoseam.EmitRequest{FactoryID: "factory-a", BayID: "core-api", Event: "withdraw", SupersedesHandoffID: relEnv.HandoffID, Payload: map[string]any{"reason": "outage-test"}}); err != nil {
+		t.Fatalf("Emit withdraw during outage: %v", err)
 	}
 
-	// Restart factory-b on the same address (or update endpoint) and flush outbox!
 	newEpB, err := trB.StartTLS("127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("restart factory-b: %v", err)
@@ -152,7 +160,7 @@ flow:
 	_, _ = trA.ApprovePeer("factory-b", nil)
 	delivered, receipts, err := trA.FlushOutbox("factory-b")
 	if err != nil || delivered != 2 || len(receipts) != 2 {
-		t.Fatalf("AC-7.2 FlushOutbox expected 2 delivered + 2 receipts, got %d/%d (%v)", delivered, len(receipts), err)
+		t.Fatalf("AC-7.2 FlushOutbox expected 2 auto-queued delivered + 2 receipts, got %d/%d (%v)", delivered, len(receipts), err)
 	}
 
 	// AC-7.6: Revoking factory-a on factory-b immediately drops stream & returns 401 on subsequent send!
@@ -163,7 +171,7 @@ flow:
 		t.Fatalf("AC-7.6 revoked peer must not accept handoff (401), got queued=%v rcpt=%+v", queued3, rcpt3)
 	}
 
-	// CLI smoke for Phase 7 commands (keys, remote, audit-anchor).
+	// CLI smoke for Phase 7 commands (keys, remote init/add/approve/flush, audit-anchor).
 	bin, root := buildTestBinary(t)
 	cliHome := t.TempDir()
 	run := func(args ...string) (string, int) {
@@ -177,6 +185,21 @@ flow:
 	_, _ = run("login", "--user", "usr_admin")
 	if out, code := run("keys", "list"); code != 0 || !strings.Contains(out, `"status": "active"`) {
 		t.Fatalf("keys list failed (%d): %s", code, out)
+	}
+	invFile := filepath.Join(t.TempDir(), "inv.json")
+	invOut, code := run("remote", "init")
+	if code != 0 || !strings.Contains(invOut, "faktri.fed/1") {
+		t.Fatalf("remote init failed (%d): %s", code, invOut)
+	}
+	_ = os.WriteFile(invFile, []byte(invOut), 0o644)
+	if out, code := run("remote", "add", "--file", invFile, "--peer-id", "peer-cli", "--endpoint", "https://127.0.0.1:19999"); code != 0 {
+		t.Fatalf("remote add failed (%d): %s", code, out)
+	}
+	if out, code := run("remote", "approve", "peer-cli"); code != 0 {
+		t.Fatalf("remote approve failed (%d): %s", code, out)
+	}
+	if out, code := run("remote", "flush", "peer-cli"); code != 0 {
+		t.Fatalf("remote flush failed (%d): %s", code, out)
 	}
 	ancFile := filepath.Join(t.TempDir(), "anc.json")
 	if out, code := run("audit-anchor", "export", ancFile); code != 0 {

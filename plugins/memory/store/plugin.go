@@ -15,6 +15,7 @@ import (
 	auditseam "github.com/pvkarthikk/FaktriOS/internal/seams/audit"
 	authseam "github.com/pvkarthikk/FaktriOS/internal/seams/auth"
 	bkseam "github.com/pvkarthikk/FaktriOS/internal/seams/backup"
+	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
 	memseam "github.com/pvkarthikk/FaktriOS/internal/seams/memory"
 	redactseam "github.com/pvkarthikk/FaktriOS/internal/seams/redact"
 	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
@@ -43,14 +44,53 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	aud, _ := cordis.MustUse[auditseam.Service](ctx, auditseam.ServiceKey)
 	bk, _ := cordis.Use[bkseam.Service](ctx, bkseam.ServiceKey)
 
-	_, err := ctx.Provide(memseam.ServiceKey, &service{
+	svc := &service{
 		store:  st,
 		redact: red,
 		auth:   au,
 		audit:  aud,
 		backup: bk,
+	}
+	if _, err := ctx.Provide(memseam.ServiceKey, svc); err != nil {
+		return err
+	}
+	// P1.21: Automatically capture episodic run memory with taint propagation on run completion/failure.
+	_, err := ctx.On(engseam.EventRun, func(_ *cordis.Context, payload any) {
+		rp, ok := payload.(engseam.RunEventPayload)
+		if !ok || rp.BayID == "" || (rp.Kind != "run_completed" && rp.Kind != "run_failed") {
+			return
+		}
+		svc.captureRunEpisode(rp)
 	})
 	return err
+}
+
+func (s *service) captureRunEpisode(rp engseam.RunEventPayload) {
+	db, err := s.store.DB()
+	if err != nil {
+		return
+	}
+	var triggerType, handoffID, inputsJSON, cancelReason string
+	_ = db.QueryRow(`SELECT trigger_type, handoff_id, inputs_json, cancel_reason FROM runs WHERE id = ?`, rp.RunID).
+		Scan(&triggerType, &handoffID, &inputsJSON, &cancelReason)
+	tainted := triggerType == "tracker" || strings.Contains(inputsJSON, `"untrusted":true`) || strings.Contains(inputsJSON, `"untrusted": true`)
+	if !tainted && handoffID != "" {
+		var ht int
+		if db.QueryRow(`SELECT tainted FROM handoff_envelopes WHERE handoff_id = ?`, handoffID).Scan(&ht) == nil && ht != 0 {
+			tainted = true
+		}
+	}
+	summary := fmt.Sprintf("Run %s (%s) ended with status=%s", rp.RunID, triggerType, rp.Status)
+	if cancelReason != "" {
+		summary += " reason=" + cancelReason
+	}
+	_, _ = s.Record(memseam.RecordRequest{
+		BayID:   rp.BayID,
+		Tier:    "episodic",
+		Key:     "run:" + rp.RunID,
+		Content: summary,
+		Tainted: tainted,
+	})
 }
 
 type service struct {

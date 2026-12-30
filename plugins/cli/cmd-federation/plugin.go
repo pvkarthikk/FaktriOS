@@ -125,8 +125,97 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 		},
 	}
 	initInvCmd.Flags().StringSliceVar(&invScopes, "scopes", nil, "Allowed scopes (readonly,handoff,receipt,chat,configure)")
+	var addFile, addPeerID, addEndpoint, addPubKey, addKeyID, addProto string
+	var addScopes []string
+	addPeerCmd := &cobra.Command{
+		Use:   "add",
+		Short: "Register a remote federated factory peer from an invite JSON file or flags",
+		RunE: func(c *cobra.Command, _ []string) error {
+			var inv fedseam.Invite
+			if addFile != "" {
+				b, err := os.ReadFile(addFile)
+				if err != nil {
+					return err
+				}
+				if err := json.Unmarshal(b, &inv); err != nil {
+					return err
+				}
+			}
+			if addPeerID != "" {
+				inv.FactoryID = addPeerID
+			}
+			if addEndpoint != "" {
+				inv.Endpoint = addEndpoint
+			}
+			if addPubKey != "" {
+				inv.PubKeyHex = addPubKey
+			}
+			if addKeyID != "" {
+				inv.KeyID = addKeyID
+			}
+			if len(addScopes) > 0 {
+				inv.Scopes = addScopes
+			}
+			if addProto != "" {
+				inv.Protocol = addProto
+			} else if inv.Protocol == "" {
+				inv.Protocol = "faktri.fed/1"
+			}
+			p, err := tr.AddPeer(inv)
+			if err != nil {
+				return err
+			}
+			b, _ := json.MarshalIndent(p, "", "  ")
+			fmt.Fprintln(c.OutOrStdout(), string(b))
+			return nil
+		},
+	}
+	addPeerCmd.Flags().StringVar(&addFile, "file", "", "Path to invite JSON file")
+	addPeerCmd.Flags().StringVar(&addPeerID, "peer-id", "", "Remote factory peer ID")
+	addPeerCmd.Flags().StringVar(&addEndpoint, "endpoint", "", "Remote factory TLS endpoint URL")
+	addPeerCmd.Flags().StringVar(&addPubKey, "pubkey", "", "Remote Ed25519 public key hex")
+	addPeerCmd.Flags().StringVar(&addKeyID, "key-id", "", "Remote key ID")
+	addPeerCmd.Flags().StringSliceVar(&addScopes, "scopes", nil, "Allowed scopes")
+	addPeerCmd.Flags().StringVar(&addProto, "protocol", "faktri.fed/1", "Protocol version")
+
+	flushCmd := &cobra.Command{
+		Use:   "flush [peer-id]",
+		Short: "Flush pending offline federation outbox envelopes to one or all peers",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(c *cobra.Command, args []string) error {
+			var peerIDs []string
+			if len(args) == 1 {
+				peerIDs = []string{args[0]}
+			} else {
+				peers, err := tr.ListPeers()
+				if err != nil {
+					return err
+				}
+				for _, p := range peers {
+					if p.Status != "revoked" {
+						peerIDs = append(peerIDs, p.PeerID)
+					}
+				}
+			}
+			total := 0
+			for _, pid := range peerIDs {
+				n, _, err := tr.FlushOutbox(pid)
+				if err != nil {
+					fmt.Fprintf(c.OutOrStdout(), "peer %s: flush error: %v\n", pid, err)
+					continue
+				}
+				total += n
+				fmt.Fprintf(c.OutOrStdout(), "peer %s: flushed %d envelope(s)\n", pid, n)
+			}
+			fmt.Fprintf(c.OutOrStdout(), "Total flushed: %d\n", total)
+			return nil
+		},
+	}
+
 	remoteCmd.AddCommand(
 		initInvCmd,
+		addPeerCmd,
+		flushCmd,
 		&cobra.Command{
 			Use:   "list",
 			Short: "List paired remote factories",

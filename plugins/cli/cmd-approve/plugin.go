@@ -11,6 +11,7 @@ import (
 	authseam "github.com/pvkarthikk/FaktriOS/internal/seams/auth"
 	cliseam "github.com/pvkarthikk/FaktriOS/internal/seams/cli"
 	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
+	hoseam "github.com/pvkarthikk/FaktriOS/internal/seams/handoff"
 	ksseam "github.com/pvkarthikk/FaktriOS/internal/seams/keystore"
 	"github.com/spf13/cobra"
 )
@@ -29,6 +30,7 @@ func (plugin) Inject() []cordis.Dependency {
 		cordis.Require(ksseam.ServiceKey),
 		cordis.Require(appseam.ServiceKey),
 		cordis.Require(engseam.ServiceKey),
+		cordis.Optional(hoseam.ServiceKey),
 	}
 }
 
@@ -50,7 +52,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	var digest, note string
 	approveCmd := &cobra.Command{
 		Use:   "approve <approval-or-run-id>",
-		Short: "Approve a combined run_review gate bound to its content digest and resume execution (R1, S16)",
+		Short: "Approve a combined run_review or handoff_delivery gate bound to its content digest (R1, S16, P1.14)",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			sess, err := currentSession()
@@ -59,6 +61,20 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 			}
 			apr, err := approv.Decide(args[0], digest, sess.PrincipalID, true, note)
 			if err != nil {
+				return err
+			}
+			if apr.Kind == "handoff_delivery" {
+				hb, ok := cordis.Use[hoseam.Bus](ctx, hoseam.ServiceKey)
+				if !ok {
+					return fmt.Errorf("handoff.bus unavailable to dispatch approved delivery %s", apr.RunID)
+				}
+				del, err := hb.ApproveDelivery(apr.RunID, sess.PrincipalID)
+				if reg.Flags().JSONOut {
+					b, _ := json.MarshalIndent(map[string]any{"approval": apr, "delivery": del}, "", "  ")
+					fmt.Fprintln(c.OutOrStdout(), string(b))
+				} else {
+					fmt.Fprintf(c.OutOrStdout(), "Approved handoff delivery %s -> status=%s run=%s\n", del.ID, del.Status, del.RunID)
+				}
 				return err
 			}
 			var runRes *engseam.Run
@@ -86,7 +102,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	var rejNote string
 	rejectCmd := &cobra.Command{
 		Use:   "reject <approval-or-run-id>",
-		Short: "Reject a pending approval gate and cancel the associated run",
+		Short: "Reject a pending approval gate and cancel the associated run or handoff delivery",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			sess, err := currentSession()
@@ -96,6 +112,13 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 			apr, err := approv.Decide(args[0], "", sess.PrincipalID, false, rejNote)
 			if err != nil {
 				return err
+			}
+			if apr.Kind == "handoff_delivery" {
+				if hb, ok := cordis.Use[hoseam.Bus](ctx, hoseam.ServiceKey); ok {
+					_, _ = hb.RejectDelivery(apr.RunID, sess.PrincipalID, rejNote)
+				}
+				fmt.Fprintf(c.OutOrStdout(), "Rejected handoff delivery %s\n", apr.RunID)
+				return nil
 			}
 			if apr.RunID != "" {
 				_ = eng.Cancel(apr.RunID, "approval_rejected")

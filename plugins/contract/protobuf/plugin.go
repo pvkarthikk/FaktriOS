@@ -37,13 +37,14 @@ func (adapter) Kind() string { return "protobuf" }
 
 var (
 	msgRe   = regexp.MustCompile(`^\s*message\s+([A-Za-z0-9_]+)\s*\{`)
-	fieldRe = regexp.MustCompile(`^\s*(?:optional|repeated|required)?\s*([A-Za-z0-9_.]+)\s+([A-Za-z0-9_]+)\s*=\s*(\d+)\s*;`)
+	fieldRe = regexp.MustCompile(`^\s*(optional|repeated|required)?\s*([A-Za-z0-9_.]+)\s+([A-Za-z0-9_]+)\s*=\s*(\d+)\s*;`)
 )
 
 type protoField struct {
-	Type string
-	Name string
-	Num  string
+	Cardinality string
+	Type        string
+	Name        string
+	Num         string
 }
 
 func parseProto(data []byte) (map[string]map[string]protoField, error) {
@@ -66,8 +67,12 @@ func parseProto(data []byte) (map[string]map[string]protoField, error) {
 				}
 				continue
 			}
-			if f := fieldRe.FindStringSubmatch(line); len(f) == 4 {
-				msgs[cur][f[2]] = protoField{Type: f[1], Name: f[2], Num: f[3]}
+			if f := fieldRe.FindStringSubmatch(line); len(f) == 5 {
+				card := strings.TrimSpace(f[1])
+				if card == "" {
+					card = "singular"
+				}
+				msgs[cur][f[3]] = protoField{Cardinality: card, Type: f[2], Name: f[3], Num: f[4]}
 			}
 		}
 	}
@@ -115,6 +120,13 @@ func diffProtoBytes(baseB, candB []byte) (cseam.DiffReport, error) {
 					Message: fmt.Sprintf("field %s.%s (#%s) removed", msg, fname, bf.Num),
 				})
 				continue
+			}
+			if cf.Cardinality != bf.Cardinality {
+				rep.Compatible = false
+				rep.Breaking = append(rep.Breaking, cseam.Change{
+					Kind: "field_cardinality_changed", Severity: "breaking", Location: msg + "." + fname,
+					Message: fmt.Sprintf("field %s.%s changed cardinality from %s to %s", msg, fname, bf.Cardinality, cf.Cardinality),
+				})
 			}
 			if cf.Num != bf.Num || cf.Type != bf.Type {
 				rep.Compatible = false

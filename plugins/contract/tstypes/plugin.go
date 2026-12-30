@@ -1,4 +1,4 @@
-// Package tstypes implements the offline TypeScript exported types contract adapter plugging into contract.registry (G2, AC-4.16).
+// Package tstypes implements the offline TypeScript exported types/functions contract adapter (G2, P1.19).
 package tstypes
 
 import (
@@ -38,6 +38,8 @@ func (adapter) Kind() string { return "ts-types" }
 var (
 	tsIfaceRe = regexp.MustCompile(`^\s*export\s+(?:interface|type)\s+([A-Za-z0-9_]+)[^{]*\{`)
 	tsPropRe  = regexp.MustCompile(`^\s*([A-Za-z0-9_]+)(\?)?\s*:\s*([^;]+);?`)
+	tsFuncRe  = regexp.MustCompile(`^\s*export\s+(?:declare\s+)?(?:async\s+)?function\s+([A-Za-z0-9_]+)\s*\(([^)]*)\)(?:\s*:\s*([^;{]+))?`)
+	tsConstRe = regexp.MustCompile(`^\s*export\s+(?:declare\s+)?const\s+([A-Za-z0-9_]+)\s*:\s*([^;=]+)`)
 )
 
 type tsProp struct {
@@ -45,30 +47,60 @@ type tsProp struct {
 	Type     string
 }
 
-func parseTS(data []byte) (map[string]map[string]tsProp, error) {
-	exports := map[string]map[string]tsProp{}
+type tsFunc struct {
+	Params string
+	Return string
+}
+
+type tsModule struct {
+	Types  map[string]map[string]tsProp
+	Funcs  map[string]tsFunc
+	Consts map[string]string
+}
+
+func parseTS(data []byte) (tsModule, error) {
+	mod := tsModule{
+		Types:  map[string]map[string]tsProp{},
+		Funcs:  map[string]tsFunc{},
+		Consts: map[string]string{},
+	}
 	cur := ""
 	for _, raw := range strings.Split(string(data), "\n") {
 		line := strings.SplitN(raw, "//", 2)[0]
-		if m := tsIfaceRe.FindStringSubmatch(line); len(m) == 2 {
-			cur = m[1]
-			exports[cur] = map[string]tsProp{}
-			continue
-		}
 		if cur != "" {
 			if strings.Contains(line, "}") {
 				cur = ""
 				continue
 			}
 			if p := tsPropRe.FindStringSubmatch(line); len(p) == 4 {
-				exports[cur][p[1]] = tsProp{Optional: p[2] == "?", Type: strings.TrimSpace(p[3])}
+				mod.Types[cur][p[1]] = tsProp{Optional: p[2] == "?", Type: strings.TrimSpace(p[3])}
 			}
+			continue
+		}
+		if m := tsIfaceRe.FindStringSubmatch(line); len(m) == 2 {
+			cur = m[1]
+			mod.Types[cur] = map[string]tsProp{}
+			continue
+		}
+		if fn := tsFuncRe.FindStringSubmatch(line); len(fn) >= 3 {
+			ret := ""
+			if len(fn) >= 4 {
+				ret = strings.TrimSpace(fn[3])
+			}
+			mod.Funcs[fn[1]] = tsFunc{
+				Params: strings.Join(strings.Fields(fn[2]), " "),
+				Return: ret,
+			}
+			continue
+		}
+		if c := tsConstRe.FindStringSubmatch(line); len(c) == 3 {
+			mod.Consts[c[1]] = strings.TrimSpace(c[2])
 		}
 	}
-	if len(exports) == 0 {
-		return nil, fmt.Errorf("no exported TypeScript interfaces or object types found")
+	if len(mod.Types) == 0 && len(mod.Funcs) == 0 && len(mod.Consts) == 0 {
+		return mod, fmt.Errorf("no exported TypeScript interfaces, types, functions, or constants found")
 	}
-	return exports, nil
+	return mod, nil
 }
 
 func (adapter) ValidateFile(path string) error {
@@ -90,8 +122,8 @@ func diffTSBytes(b1, b2 []byte) (cseam.DiffReport, error) {
 		return cseam.DiffReport{}, err
 	}
 	rep := cseam.DiffReport{Compatible: true}
-	for name, bProps := range base {
-		cProps, ok := cand[name]
+	for name, bProps := range base.Types {
+		cProps, ok := cand.Types[name]
 		if !ok {
 			rep.Compatible = false
 			rep.Breaking = append(rep.Breaking, cseam.Change{
@@ -135,11 +167,56 @@ func diffTSBytes(b1, b2 []byte) (cseam.DiffReport, error) {
 			}
 		}
 	}
-	for name := range cand {
-		if _, existed := base[name]; !existed {
+	for name := range cand.Types {
+		if _, existed := base.Types[name]; !existed {
 			rep.Additive = append(rep.Additive, cseam.Change{
 				Kind: "export_added", Severity: "additive", Location: name,
 				Message: fmt.Sprintf("exported TypeScript type %s added", name),
+			})
+		}
+	}
+	// P1.19: Detect exported function removals and signature changes.
+	for name, bf := range base.Funcs {
+		cf, ok := cand.Funcs[name]
+		if !ok {
+			rep.Compatible = false
+			rep.Breaking = append(rep.Breaking, cseam.Change{
+				Kind: "export_function_removed", Severity: "breaking", Location: name,
+				Message: fmt.Sprintf("exported TypeScript function %s removed", name),
+			})
+			continue
+		}
+		if cf.Params != bf.Params || cf.Return != bf.Return {
+			rep.Compatible = false
+			rep.Breaking = append(rep.Breaking, cseam.Change{
+				Kind: "export_function_changed", Severity: "breaking", Location: name,
+				Message: fmt.Sprintf("exported TypeScript function %s changed signature (%s): %s -> (%s): %s", name, bf.Params, bf.Return, cf.Params, cf.Return),
+			})
+		}
+	}
+	for name := range cand.Funcs {
+		if _, existed := base.Funcs[name]; !existed {
+			rep.Additive = append(rep.Additive, cseam.Change{
+				Kind: "export_function_added", Severity: "additive", Location: name,
+				Message: fmt.Sprintf("exported TypeScript function %s added", name),
+			})
+		}
+	}
+	for name, bt := range base.Consts {
+		ct, ok := cand.Consts[name]
+		if !ok {
+			rep.Compatible = false
+			rep.Breaking = append(rep.Breaking, cseam.Change{
+				Kind: "export_removed", Severity: "breaking", Location: name,
+				Message: fmt.Sprintf("exported TypeScript const %s removed", name),
+			})
+			continue
+		}
+		if ct != bt {
+			rep.Compatible = false
+			rep.Breaking = append(rep.Breaking, cseam.Change{
+				Kind: "property_changed", Severity: "breaking", Location: name,
+				Message: fmt.Sprintf("exported TypeScript const %s changed type %s -> %s", name, bt, ct),
 			})
 		}
 	}

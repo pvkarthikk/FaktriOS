@@ -50,10 +50,12 @@ var (
 	}
 	// Mutating tools blocked whenever a thread is tainted (even in autonomous mode, R9).
 	mutatingTools = map[string]bool{
-		"trigger_run":   true,
-		"emit_handoff":  true,
-		"edit_manifest": true,
-		"pause_bay":     true,
+		"assign_task":    true,
+		"run_bay":        true,
+		"trigger_run":    true,
+		"emit_handoff":   true,
+		"edit_manifest":  true,
+		"pause_bay":      true,
 		"propose_evolve": true,
 	}
 )

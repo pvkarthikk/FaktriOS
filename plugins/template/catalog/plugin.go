@@ -4,11 +4,17 @@
 package templatecatalog
 
 import (
+	"archive/tar"
+	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -461,6 +467,98 @@ func (s *service) requireAdmin(actorID string) error {
 	return nil
 }
 
+func isSafeArchivePath(name string) bool {
+	if name == "" || strings.HasPrefix(name, "/") || strings.HasPrefix(name, `\`) {
+		return false
+	}
+	clean := filepath.ToSlash(filepath.Clean(name))
+	if clean == "." || strings.HasPrefix(clean, "../") || strings.Contains(clean, "/../") || clean == ".." {
+		return false
+	}
+	return true
+}
+
+func templateKeyFromJSON(fallbackName string, raw []byte) string {
+	var parsed struct {
+		Template struct {
+			ID string `json:"id"`
+		} `json:"template"`
+	}
+	if json.Unmarshal(raw, &parsed) == nil && parsed.Template.ID != "" {
+		return parsed.Template.ID
+	}
+	base := filepath.Base(fallbackName)
+	return strings.TrimSuffix(strings.TrimSuffix(base, ".json"), ".template")
+}
+
+func extractTemplateArchive(archiveBytes []byte) (map[string][]byte, error) {
+	const maxFileBytes = 1 << 20 // 1 MiB per template file
+	out := map[string][]byte{}
+	if len(archiveBytes) >= 2 && archiveBytes[0] == 0x1f && archiveBytes[1] == 0x8b {
+		gzr, err := gzip.NewReader(bytes.NewReader(archiveBytes))
+		if err != nil {
+			return nil, fmt.Errorf("N15: invalid gzip template archive: %w", err)
+		}
+		defer gzr.Close()
+		tr := tar.NewReader(gzr)
+		for {
+			hdr, err := tr.Next()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return nil, fmt.Errorf("N15: corrupt tar template archive: %w", err)
+			}
+			if !isSafeArchivePath(hdr.Name) {
+				return nil, exitcode.Wrap(exitcode.Auth, fmt.Errorf("N15: unsafe path %q in template pack archive", hdr.Name))
+			}
+			if hdr.Typeflag == tar.TypeSymlink || hdr.Typeflag == tar.TypeLink {
+				return nil, exitcode.Wrap(exitcode.Auth, fmt.Errorf("N15: symlink/hardlink %q forbidden in template pack archive", hdr.Name))
+			}
+			if hdr.Typeflag != tar.TypeReg || !strings.HasSuffix(strings.ToLower(hdr.Name), ".json") {
+				continue
+			}
+			data, err := io.ReadAll(io.LimitReader(tr, maxFileBytes+1))
+			if err != nil || len(data) > maxFileBytes {
+				return nil, fmt.Errorf("N15: failed reading template entry %q", hdr.Name)
+			}
+			out[templateKeyFromJSON(hdr.Name, data)] = data
+		}
+	} else if len(archiveBytes) >= 4 && bytes.Equal(archiveBytes[:4], []byte("PK\x03\x04")) {
+		zr, err := zip.NewReader(bytes.NewReader(archiveBytes), int64(len(archiveBytes)))
+		if err != nil {
+			return nil, fmt.Errorf("N15: invalid zip template archive: %w", err)
+		}
+		for _, f := range zr.File {
+			if !isSafeArchivePath(f.Name) {
+				return nil, exitcode.Wrap(exitcode.Auth, fmt.Errorf("N15: unsafe path %q in template pack archive", f.Name))
+			}
+			if f.Mode()&os.ModeSymlink != 0 {
+				return nil, exitcode.Wrap(exitcode.Auth, fmt.Errorf("N15: symlink %q forbidden in template pack archive", f.Name))
+			}
+			if f.FileInfo().IsDir() || !strings.HasSuffix(strings.ToLower(f.Name), ".json") {
+				continue
+			}
+			rc, err := f.Open()
+			if err != nil {
+				return nil, err
+			}
+			data, rErr := io.ReadAll(io.LimitReader(rc, maxFileBytes+1))
+			_ = rc.Close()
+			if rErr != nil || len(data) > maxFileBytes {
+				return nil, fmt.Errorf("N15: failed reading zip entry %q", f.Name)
+			}
+			out[templateKeyFromJSON(f.Name, data)] = data
+		}
+	} else {
+		return nil, fmt.Errorf("N15: template pack archive must be a valid .tar.gz or .zip containing .json templates")
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("N15: template pack archive contains no .json template files")
+	}
+	return out, nil
+}
+
 func (s *service) AddPack(req tplseam.AddPackRequest) (tplseam.Pack, error) {
 	if err := s.requireAdmin(req.ActorID); err != nil {
 		return tplseam.Pack{}, err
@@ -481,8 +579,16 @@ func (s *service) AddPack(req tplseam.AddPackRequest) (tplseam.Pack, error) {
 		return tplseam.Pack{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("N15: template pack SHA-256 mismatch before extract (expected %s, got %s)", req.ExpectedSHA256, actual))
 	}
 
+	tpls := req.TemplateJSONs
+	if len(tpls) == 0 {
+		var err error
+		tpls, err = extractTemplateArchive(req.ArchiveBytes)
+		if err != nil {
+			return tplseam.Pack{}, err
+		}
+	}
 	serialized := map[string]string{}
-	for tid, raw := range req.TemplateJSONs {
+	for tid, raw := range tpls {
 		if err := s.ValidateTemplateJSON(raw); err != nil {
 			return tplseam.Pack{}, fmt.Errorf("pack template %s invalid: %w", tid, err)
 		}
@@ -505,6 +611,7 @@ func (s *service) AddPack(req tplseam.AddPackRequest) (tplseam.Pack, error) {
 		"git_url":    req.GitURL,
 		"commit_sha": req.CommitSHA,
 		"sha256":     actual,
+		"templates":  len(serialized),
 	})
 	return tplseam.Pack{
 		ID:        req.ID,
@@ -535,8 +642,15 @@ func (s *service) UpdatePack(req tplseam.AddPackRequest) (tplseam.Pack, string, 
 	if !strings.EqualFold(actual, strings.TrimSpace(req.ExpectedSHA256)) {
 		return tplseam.Pack{}, "", exitcode.Wrap(exitcode.Auth, fmt.Errorf("N15: template pack SHA-256 mismatch before extract"))
 	}
+	tpls := req.TemplateJSONs
+	if len(tpls) == 0 {
+		tpls, err = extractTemplateArchive(req.ArchiveBytes)
+		if err != nil {
+			return tplseam.Pack{}, "", err
+		}
+	}
 	serialized := map[string]string{}
-	for tid, raw := range req.TemplateJSONs {
+	for tid, raw := range tpls {
 		if err := s.ValidateTemplateJSON(raw); err != nil {
 			return tplseam.Pack{}, "", err
 		}

@@ -261,7 +261,9 @@ type Trigger struct {
 }
 
 type DepsSync struct {
-	Strategy string `json:"strategy,omitempty"`
+	Strategy string   `json:"strategy,omitempty"`
+	WaitFor  []string `json:"wait_for,omitempty"`
+	Window   string   `json:"window,omitempty"`
 }
 
 type Dependency struct {

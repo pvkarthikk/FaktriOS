@@ -14,6 +14,7 @@ import (
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	chseam "github.com/pvkarthikk/FaktriOS/internal/seams/channel"
 	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
+	fedseam "github.com/pvkarthikk/FaktriOS/internal/seams/federation"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
 	pauseseam "github.com/pvkarthikk/FaktriOS/internal/seams/pause"
 	policyseam "github.com/pvkarthikk/FaktriOS/internal/seams/policy"
@@ -37,6 +38,7 @@ func (plugin) Inject() []cordis.Dependency {
 		cordis.Optional(chseam.ServiceKey),
 		cordis.Optional(wseam.ServiceKey),
 		cordis.Optional(pauseseam.ServiceKey),
+		cordis.Optional(fedseam.TransportKey),
 	}
 }
 
@@ -50,6 +52,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	ps, _ := cordis.Use[pauseseam.Controller](ctx, pauseseam.ServiceKey)
 
 	svc := &cronService{
+		ctx:              ctx,
 		policy:           pol,
 		loader:           ldr,
 		engine:           eng,
@@ -69,6 +72,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 }
 
 type cronService struct {
+	ctx      *cordis.Context
 	policy   policyseam.Service
 	loader   mseam.Loader
 	engine   engseam.Scheduler
@@ -253,6 +257,20 @@ func (s *cronService) TickNow(now time.Time) schedseam.TickSummary {
 					Summary: digest,
 				})
 				sum.DigestSent = true
+			}
+		}
+	}
+
+	// 5. P1.18: Drain offline federation outbox for non-revoked peers.
+	if s.ctx != nil {
+		if fed, ok := cordis.Use[fedseam.Transport](s.ctx, fedseam.TransportKey); ok {
+			if peers, err := fed.ListPeers(); err == nil {
+				for _, p := range peers {
+					if p.Status == "revoked" || p.Endpoint == "" {
+						continue
+					}
+					_, _, _ = fed.FlushOutbox(p.PeerID)
+				}
 			}
 		}
 	}
