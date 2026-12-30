@@ -186,7 +186,7 @@ When a `role: verify` stage fails and declares `repair: { target_stage, max_roun
 
 - **Wall-clock timeout:** Enforced per stage (`stage.timeout` overrides `harness.timeout`, default `30m` for execution stages and `24h` for `gate` stages).
 - **Token & USD budgets:** For agentic harnesses reporting `harness.usage`, the daemon cancels the stage immediately if cumulative `total_tokens > budget.max_tokens` or `cost_usd > budget.max_usd` (across all repair rounds), marking the stage `failed` with reason `budget_exceeded`.
-- **Retries:** Applied only to transient stage failures (`retries: N`) with short backoff (`5s * 2^attempt`, capped at `60s`). `budget_exceeded`, `immutable_path_modified`, and `gate` rejections are never retried automatically.
+- **Retries:** `retries: N` means N additional attempts (default `0`, so N+1 attempts total). Retryable outcomes are exit code `75` or an explicit transient harness error; ordinary exit 1 is not retried. Backoff is bounded: 5s, 10s, 20s, 40s, then 60s maximum, and waits respect cancellation, cumulative budget and timeout. Side-effecting stages are replayed only if the adapter explicitly supports idempotent retry. Retries are tracked separately from `repair` rounds. `budget_exceeded`, `immutable_path_modified`, and `gate` rejections are never retried automatically.
 
 ---
 

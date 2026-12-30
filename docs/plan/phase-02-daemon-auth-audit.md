@@ -92,7 +92,7 @@ Extend the `ci` profile into **`local-daemon`** by mounting the persistent SQLit
 
 ### Cross-Platform, Build & Cordis Plugin Architecture
 
-- [ ] **AC-2.15:** `go test -race ./...` passes with pure-Go SQLite (`CGO_ENABLED=0`).
+- [ ] **AC-2.15:** Production binaries are static (`CGO_ENABLED=0`, pure-Go SQLite); `CGO_ENABLED=1 go test -race ./...` passes separately on supported Ubuntu (the race detector requires cgo), and CI requires both jobs.
 - [ ] **AC-2.16:** `windows-latest` CI runs `faktri-windows-amd64.exe` daemon init/start/status/audit-verify/stop over Named Pipe.
 - [ ] **AC-2.17 (Cordis Seam Swap & Sealed Hooks):** Swapping `keystore.store` in an `Isolate` realm (e.g., in-memory test keystore) requires zero changes to `audit/chain` or `auth/rbac`; attempting to disable `Sealed` plugins `auth/rbac`, `redact/default`, or `policy/ceilings` via profile override is rejected; `api/http` unregisters every plugin-contributed route cleanly on `Dispose()`.
 

@@ -187,7 +187,7 @@
     "eval_window_runs": {
       "type": "integer",
       "minimum": 1,
-      "description": "Number of post-adoption trial runs evaluated against `baseline_metrics`."
+      "description": "Number of local trial runs evaluated against `baseline_metrics` BEFORE the verdict and adoption."
     },
     "status": {
       "type": "string",

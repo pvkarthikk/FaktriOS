@@ -89,9 +89,9 @@ jobs:
         if: steps.go_present.outputs.exists == 'true'
         run: go vet ./...
 
-      - name: Run Go unit tests with race detector
+      - name: Run Go unit tests (static, CGO_ENABLED=0)
         if: steps.go_present.outputs.exists == 'true'
-        run: CGO_ENABLED=1 go test -race -count=1 ./...
+        run: CGO_ENABLED=0 go test -count=1 ./...
 
       - name: Run acceptance tests (Linux)
         if: steps.go_present.outputs.exists == 'true'
@@ -108,6 +108,22 @@ jobs:
           CGO_ENABLED=0 GOOS=linux   GOARCH=amd64 go build -trimpath -o /tmp/faktri-linux-amd64 ./cmd/faktri
           CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath -o /tmp/faktri-windows-amd64.exe ./cmd/faktri
           file /tmp/faktri-windows-amd64.exe | grep -q "PE32+"
+
+  go-race:
+    name: Go Race Detector (Ubuntu, CGO_ENABLED=1)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run go test -race
+        run: CGO_ENABLED=1 go test -race -count=1 ./...
 
   windows-test:
     name: Test, Acceptance & Smoke (Windows)
@@ -194,3 +210,13 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           .\dist\faktri-windows-amd64.exe validate examples/core-only/web-client/faktri.yml --tier v1-core --ci
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+  required:
+    name: Required checks
+    if: always()
+    needs: [validate-spec, go-test-and-crossbuild, go-race, windows-test]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all jobs (unit+acceptance on both OSes, race, cross-build, .exe smoke)
+        run: |
+          echo '${{ toJSON(needs) }}' | jq -e 'all(.[]; .result == "success")'

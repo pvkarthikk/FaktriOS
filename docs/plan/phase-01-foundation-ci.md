@@ -116,7 +116,7 @@ Build the domain-free **Go Cordis plugin kernel (`internal/cordis`)** modeled on
 ### Cross-Platform & Build
 
 - [ ] **AC-1.15:** `CGO_ENABLED=0` builds clean binaries for `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, `windows/amd64` (`.exe`), and `windows/arm64` (`.exe`).
-- [ ] **AC-1.16 (P3):** `.github/workflows/ci.yml` runs unit tests, acceptance tests, and native `faktri-windows-amd64.exe` smoke tests on both `ubuntu-latest` and `windows-latest` on every push/PR.
+- [ ] **AC-1.16 (P3):** `.github/workflows/ci.yml` runs unit and acceptance suites on both `ubuntu-latest` and `windows-latest`, cross-builds the Windows `.exe` on Ubuntu, and smoke-tests the natively built `faktri-windows-amd64.exe` on `windows-latest` on every push/PR; a `required` gate job needs all of them.
 
 ### Cordis Plugin Architecture Criteria
 
