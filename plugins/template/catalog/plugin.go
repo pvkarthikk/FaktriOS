@@ -68,90 +68,110 @@ type service struct {
 }
 
 type comboSpec struct {
-	id, name, desc, lang, fw, appType, image, verifyCmd string
-	protectedPaths                                      []string
-	verifyHosts                                         []string
+	id, name, desc, lang, fw, appType, image, verifyCmd, outputContract string
+	protectedPaths                                                      []string
+	verifyHosts                                                         []string
 }
 
-// buildCuratedCombos ships the curated 8 v1 combos (N18), all valid against template.v1.schema.json.
+// buildCuratedCombos ships the exact curated 8 v1 combos from spec 11 §2 (N18, Item 19),
+// all valid against template.v1.schema.json.
 func buildCuratedCombos() map[string]tplseam.Info {
 	specs := []comboSpec{
 		{
-			id: "go-http-api", name: "Go HTTP API Service",
-			desc: "Go HTTP microservice with container sandbox and strict OpenAPI verification.",
-			lang: "go", fw: "stdlib-http", appType: "api",
+			id: "go-cobra-cli", name: "Go + Cobra CLI",
+			desc: "Single-binary Go CLI tool with Cobra, tests, vet, and build verification.",
+			lang: "go", fw: "cobra", appType: "cli",
 			image:          "ghcr.io/faktrios/toolchain-go@sha256:1111111111111111111111111111111111111111111111111111111111111111",
-			verifyCmd:      "go vet ./... && go test -race ./...",
+			verifyCmd:      "go test ./... && go vet ./... && go build ./...",
+			outputContract: "git-release/v1",
 			protectedPaths: []string{"go.mod", "go.sum"},
-			verifyHosts:    []string{"proxy.golang.org"},
+			verifyHosts:    []string{"proxy.golang.org", "sum.golang.org"},
 		},
 		{
-			id: "ts-nextjs-webapp", name: "TypeScript + Next.js Web App",
-			desc: "TypeScript Next.js application with deterministic build and type-check verification.",
-			lang: "typescript", fw: "nextjs", appType: "web-app",
-			image:          "ghcr.io/faktrios/toolchain-node@sha256:2222222222222222222222222222222222222222222222222222222222222222",
-			verifyCmd:      "npm ci && npm run build && npm test",
-			protectedPaths: []string{"package.json", "package-lock.json", "next.config.mjs"},
-			verifyHosts:    []string{"registry.npmjs.org"},
+			id: "go-bubbletea-tui", name: "Go + BubbleTea TUI",
+			desc: "Terminal UI application built with Go and BubbleTea.",
+			lang: "go", fw: "bubbletea", appType: "tui",
+			image:          "ghcr.io/faktrios/toolchain-go@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+			verifyCmd:      "go test ./... && go vet ./... && go build ./...",
+			outputContract: "git-release/v1",
+			protectedPaths: []string{"go.mod", "go.sum"},
+			verifyHosts:    []string{"proxy.golang.org", "sum.golang.org"},
 		},
 		{
-			id: "ts-node-sdk", name: "TypeScript Node SDK Library",
-			desc: "Published TypeScript SDK with exported-type contract verification.",
-			lang: "typescript", fw: "node", appType: "library",
-			image:          "ghcr.io/faktrios/toolchain-node@sha256:2222222222222222222222222222222222222222222222222222222222222222",
-			verifyCmd:      "npm ci && npm run typecheck && npm test",
-			protectedPaths: []string{"package.json", "package-lock.json"},
-			verifyHosts:    []string{"registry.npmjs.org"},
-		},
-		{
-			id: "python-fastapi-service", name: "Python + FastAPI Service",
-			desc: "Python FastAPI backend service with pytest and OpenAPI schema checks.",
-			lang: "python", fw: "fastapi", appType: "api",
-			image:          "ghcr.io/faktrios/toolchain-python@sha256:3333333333333333333333333333333333333333333333333333333333333333",
-			verifyCmd:      "pytest -q",
-			protectedPaths: []string{"pyproject.toml", "poetry.lock"},
-			verifyHosts:    []string{"pypi.org"},
-		},
-		{
-			id: "rust-axum-service", name: "Rust + Axum API Service",
+			id: "rust-axum-api", name: "Rust + Axum API",
 			desc: "Rust Axum web service with cargo test and clippy verification.",
 			lang: "rust", fw: "axum", appType: "api",
 			image:          "ghcr.io/faktrios/toolchain-rust@sha256:4444444444444444444444444444444444444444444444444444444444444444",
 			verifyCmd:      "cargo test && cargo clippy -- -D warnings",
+			outputContract: "deploy/v1",
 			protectedPaths: []string{"Cargo.toml", "Cargo.lock"},
-			verifyHosts:    []string{"crates.io"},
+			verifyHosts:    []string{"crates.io", "static.crates.io"},
 		},
 		{
-			id: "rust-tauri-desktop", name: "Rust + Tauri Desktop App",
+			id: "rust-tauri-desktop", name: "Rust + Tauri Desktop",
 			desc: "Cross-platform Rust + Tauri desktop bay with code-signing gate.",
 			lang: "rust", fw: "tauri", appType: "desktop",
 			image:          "ghcr.io/faktrios/toolchain-rust-tauri@sha256:7d3e9a1c5b8f2d4a6e0c1b3f5a7d9e2c4b6a8f0d1e3c5b7a9d2f4e6c8a0b1d3e",
 			verifyCmd:      "cargo test && cargo clippy -- -D warnings && npm run build",
+			outputContract: "git-release/v1",
 			protectedPaths: []string{"Cargo.toml", "Cargo.lock", "src-tauri/tauri.conf.json", "package.json"},
-			verifyHosts:    []string{"crates.io", "registry.npmjs.org"},
+			verifyHosts:    []string{"crates.io", "static.crates.io", "registry.npmjs.org"},
 		},
 		{
-			id: "java-spring-service", name: "Java + Spring Boot Service",
-			desc: "Java Spring Boot microservice with Gradle/Maven deterministic verification.",
-			lang: "java", fw: "spring-boot", appType: "api",
-			image:          "ghcr.io/faktrios/toolchain-java@sha256:5555555555555555555555555555555555555555555555555555555555555555",
-			verifyCmd:      "./gradlew test",
-			protectedPaths: []string{"build.gradle", "settings.gradle"},
-			verifyHosts:    []string{"repo.maven.apache.org"},
+			id: "ts-nextjs-web", name: "TypeScript + Next.js Web",
+			desc: "TypeScript Next.js web application with deterministic typecheck, test, and build verification.",
+			lang: "typescript", fw: "nextjs", appType: "web",
+			image:          "ghcr.io/faktrios/toolchain-node@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+			verifyCmd:      "npm ci && npm run typecheck && npm test && npm run build",
+			outputContract: "deploy/v1",
+			protectedPaths: []string{"package.json", "next.config.*"},
+			verifyHosts:    []string{"registry.npmjs.org"},
 		},
 		{
-			id: "go-cli-tool", name: "Go CLI Tool",
-			desc: "Single-binary Go CLI tool with cross-platform build verification.",
-			lang: "go", fw: "cobra", appType: "cli",
-			image:          "ghcr.io/faktrios/toolchain-go@sha256:1111111111111111111111111111111111111111111111111111111111111111",
-			verifyCmd:      "go vet ./... && go test ./...",
-			protectedPaths: []string{"go.mod", "go.sum"},
-			verifyHosts:    []string{"proxy.golang.org"},
+			id: "ts-vscode-ext", name: "TypeScript + VS Code Extension",
+			desc: "VS Code extension compiled, tested, and packaged with vsce.",
+			lang: "typescript", fw: "vscode-api", appType: "vscode-ext",
+			image:          "ghcr.io/faktrios/toolchain-node@sha256:2222222222222222222222222222222222222222222222222222222222222222",
+			verifyCmd:      "npm ci && npm run compile && npm test && npx vsce package --no-dependencies",
+			outputContract: "package/v1",
+			protectedPaths: []string{"package.json", "tsconfig.json"},
+			verifyHosts:    []string{"registry.npmjs.org"},
+		},
+		{
+			id: "python-fastapi-api", name: "Python + FastAPI API",
+			desc: "Python FastAPI backend service with pytest and Ruff verification.",
+			lang: "python", fw: "fastapi", appType: "api",
+			image:          "ghcr.io/faktrios/toolchain-python@sha256:3333333333333333333333333333333333333333333333333333333333333333",
+			verifyCmd:      "pytest && ruff check .",
+			outputContract: "deploy/v1",
+			protectedPaths: []string{"pyproject.toml", "uv.lock"},
+			verifyHosts:    []string{"pypi.org", "files.pythonhosted.org"},
+		},
+		{
+			id: "cpp-cmake-desktop-cli", name: "C++ + CMake Desktop / CLI",
+			desc: "Offline-verified C++ CMake desktop/CLI project built and tested with ctest.",
+			lang: "cpp", fw: "cmake", appType: "desktop-cli",
+			image:          "ghcr.io/faktrios/toolchain-cpp@sha256:6666666666666666666666666666666666666666666666666666666666666666",
+			verifyCmd:      "cmake -B build && cmake --build build && ctest --test-dir build --output-on-failure",
+			outputContract: "git-release/v1",
+			protectedPaths: []string{"CMakeLists.txt"},
+			verifyHosts:    nil,
 		},
 	}
 
 	out := make(map[string]tplseam.Info, len(specs))
 	for _, sp := range specs {
+		verifyNet := map[string]any{"network": "none"}
+		if len(sp.verifyHosts) > 0 {
+			verifyNet = map[string]any{
+				"network":       "allowlist",
+				"allowed_hosts": sp.verifyHosts,
+			}
+		}
+		eventName := "release"
+		if strings.HasPrefix(sp.outputContract, "deploy/") {
+			eventName = "deploy"
+		}
 		doc := map[string]any{
 			"apiVersion": "faktri.template/v1",
 			"template": map[string]any{
@@ -180,19 +200,23 @@ func buildCuratedCombos() map[string]tplseam.Info {
 								"network":       "allowlist",
 								"allowed_hosts": []string{"api.anthropic.com"},
 							},
-							"verify": map[string]any{
-								"network":       "allowlist",
-								"allowed_hosts": sp.verifyHosts,
-							},
+							"verify": verifyNet,
 						},
 					},
 				},
 				"landing": map[string]any{
-					"strategy":        "pr-only",
-					"wait_for_merge":  true,
-					"branch_prefix":   "faktri/",
-					"merge_method":    "squash",
-					"commit_signoff":  true,
+					"strategy":       "pr-only",
+					"wait_for_merge": true,
+					"branch_prefix":  "faktri/",
+					"merge_method":   "squash",
+					"commit_signoff": true,
+				},
+				"outputs": map[string]any{
+					eventName: map[string]any{
+						"version":  "1.0.0",
+						"source":   fmt.Sprintf(".faktri/outputs/%s.json", eventName),
+						"contract": sp.outputContract,
+					},
 				},
 				"immutable_paths": []string{"faktri.yml"},
 				"protected_paths": sp.protectedPaths,

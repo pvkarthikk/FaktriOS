@@ -33,6 +33,7 @@ import (
 	redactseam "github.com/pvkarthikk/FaktriOS/internal/seams/redact"
 	schemaseam "github.com/pvkarthikk/FaktriOS/internal/seams/schema"
 	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
+	traceseam "github.com/pvkarthikk/FaktriOS/internal/seams/trace"
 )
 
 // Plugin provides handoff.bus and hooks run/pre-stage for Q3 withdrawn checks & G5 migration briefs.
@@ -274,7 +275,6 @@ func (b *bus) Emit(req hoseam.EmitRequest) (hoseam.Envelope, []hoseam.Delivery, 
 
 	hid := newID("ho")
 	sum := sha256.Sum256(payloadBytes)
-	traceHash := sha256.Sum256([]byte(rootID))
 
 	trigger := normalizeEnvelopeTriggerType(req.TriggerType)
 	if req.External {
@@ -310,7 +310,7 @@ func (b *bus) Emit(req hoseam.EmitRequest) (hoseam.Envelope, []hoseam.Delivery, 
 		Provenance: &hoseam.Provenance{
 			TriggerType: trigger,
 			Trace: &hoseam.Trace{
-				TraceID: hex.EncodeToString(traceHash[:16]),
+				TraceID: traceseam.TraceIDFor(rootID),
 			},
 		},
 	}
@@ -721,7 +721,7 @@ func (b *bus) dispatchDependentRun(targetBay string, m mseam.Manifest, dep mseam
 				"payload":    sibEnv.Payload,
 			}
 			for k, path := range sd.EffectiveMap(sibEnv.Event) {
-				if val, found := resolvePayloadPath(path, sibEnv.Payload); found {
+				if val, found := hoseam.ResolveEnvelopePath(path, *sibEnv); found {
 					inputs[k] = val
 				}
 			}
@@ -729,7 +729,7 @@ func (b *bus) dispatchDependentRun(targetBay string, m mseam.Manifest, dep mseam
 		inputs["siblings"] = sibMap
 	}
 	for k, path := range dep.EffectiveMap(env.Event) {
-		val, _ := resolvePayloadPath(path, env.Payload)
+		val, _ := hoseam.ResolveEnvelopePath(path, env)
 		inputs[k] = val
 	}
 	if env.MigrationBrief != nil {
@@ -1275,14 +1275,6 @@ func evalWhenExpr(expr string, env hoseam.Envelope) (bool, error) {
 		"$":             root,
 	}
 	return whenexpr.Eval(expr, vars)
-}
-
-func resolvePayloadPath(path string, payload map[string]any) (any, bool) {
-	p := strings.TrimSpace(path)
-	if strings.HasPrefix(p, "$.payload.") {
-		p = "$." + strings.TrimPrefix(p, "$.payload.")
-	}
-	return whenexpr.ResolveJSONPath(p, payload)
 }
 
 func maxInt(a, b int) int {

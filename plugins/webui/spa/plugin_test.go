@@ -217,7 +217,7 @@ func TestPhase8_S18_Templates_Memory_And_Evolution(t *testing.T) {
 		}
 	}
 	// N16: templates NEVER union allowed_hosts across layers!
-	rendered, err := tpl.RenderManifest("go-http-api", "billing-api", "/tmp/billing", map[string]any{
+	rendered, err := tpl.RenderManifest("go-cobra-cli", "billing-api", "/tmp/billing", map[string]any{
 		"protected_paths": []string{"internal/billing.go"},
 		"workspace": map[string]any{
 			"sandbox": map[string]any{

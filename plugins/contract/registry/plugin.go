@@ -9,6 +9,7 @@ import (
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	cseam "github.com/pvkarthikk/FaktriOS/internal/seams/contract"
+	hoseam "github.com/pvkarthikk/FaktriOS/internal/seams/handoff"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
 )
 
@@ -79,6 +80,9 @@ func (r *reg) CheckConsumer(provider *mseam.Manifest, dep mseam.Dependency, depe
 	for target, expr := range dep.EffectiveMap(event) {
 		trimmed := strings.TrimSpace(expr)
 		if !strings.HasPrefix(trimmed, "$.payload.") && !strings.HasPrefix(trimmed, "$.") {
+			continue
+		}
+		if hoseam.IsEnvelopeMetadataPath(trimmed) {
 			continue
 		}
 		path := strings.TrimPrefix(trimmed, "$.payload.")

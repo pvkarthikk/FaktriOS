@@ -153,7 +153,7 @@ flow:
 	// AC-4.12 (P1.15): simulate-handoff validates payload schema and skips deploy (N12).
 	goodPayload := filepath.Join(t.TempDir(), "rel.json")
 	_ = os.WriteFile(goodPayload, []byte(`{"version":"1.0.0"}`), 0o644)
-	if out, code := run("simulate-handoff", "web-cli", "--from", "api-svc", "--payload", goodPayload); code != 0 || !strings.Contains(out, "deploy (deploy): skipped") {
+	if out, code := run("simulate-handoff", "web-cli", "--from", "api-svc", "--payload", goodPayload); code != 0 || !strings.Contains(out, "deploy (deploy): simulated_skipped") {
 		t.Fatalf("AC-4.12 simulate-handoff failed (%d):\n%s", code, out)
 	}
 

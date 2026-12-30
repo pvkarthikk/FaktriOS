@@ -320,6 +320,7 @@ type Stage struct {
 	When         string          `json:"when,omitempty"`
 	Prompt       string          `json:"prompt,omitempty"`
 	Command      string          `json:"command,omitempty"`
+	Argv         []string        `json:"argv,omitempty"`
 	OutputsFile  string          `json:"outputs_file,omitempty"`
 	Produces     *ProducesConfig `json:"produces,omitempty"`
 	Consumes     []ConsumesDef   `json:"consumes,omitempty"`

@@ -118,6 +118,146 @@ type server struct {
 	memory    memseam.Store
 }
 
+func (s *server) graphService() graphseam.Service {
+	if s.graph != nil {
+		return s.graph
+	}
+	if v, ok := cordis.Use[graphseam.Service](s.ctx, graphseam.ServiceKey); ok {
+		return v
+	}
+	return nil
+}
+
+func (s *server) manifestLoader() mseam.Loader {
+	if s.loader != nil {
+		return s.loader
+	}
+	if v, ok := cordis.Use[mseam.Loader](s.ctx, mseam.LoaderKey); ok {
+		return v
+	}
+	return nil
+}
+
+func (s *server) manifestValidator() mseam.Validator {
+	if s.validator != nil {
+		return s.validator
+	}
+	if v, ok := cordis.Use[mseam.Validator](s.ctx, mseam.ValidatorKey); ok {
+		return v
+	}
+	return nil
+}
+
+func (s *server) contractRegistry() cseam.Registry {
+	if s.contracts != nil {
+		return s.contracts
+	}
+	if v, ok := cordis.Use[cseam.Registry](s.ctx, cseam.ServiceKey); ok {
+		return v
+	}
+	return nil
+}
+
+func (s *server) metricsCollector() metricsseam.Collector {
+	if s.metrics != nil {
+		return s.metrics
+	}
+	if v, ok := cordis.Use[metricsseam.Collector](s.ctx, metricsseam.ServiceKey); ok {
+		return v
+	}
+	return nil
+}
+
+func (s *server) traceRecorder() traceseam.Recorder {
+	if s.trace != nil {
+		return s.trace
+	}
+	if v, ok := cordis.Use[traceseam.Recorder](s.ctx, traceseam.ServiceKey); ok {
+		return v
+	}
+	return nil
+}
+
+func (s *server) receiptLedger() rcseam.Ledger {
+	if s.receipts != nil {
+		return s.receipts
+	}
+	if v, ok := cordis.Use[rcseam.Ledger](s.ctx, rcseam.ServiceKey); ok {
+		return v
+	}
+	return nil
+}
+
+func (s *server) handoffBus() hoseam.Bus {
+	if s.handoffs != nil {
+		return s.handoffs
+	}
+	if v, ok := cordis.Use[hoseam.Bus](s.ctx, hoseam.ServiceKey); ok {
+		return v
+	}
+	return nil
+}
+
+func (s *server) preflightRunner() pfseam.Runner {
+	if s.preflight != nil {
+		return s.preflight
+	}
+	if v, ok := cordis.Use[pfseam.Runner](s.ctx, pfseam.ServiceKey); ok {
+		return v
+	}
+	return nil
+}
+
+func (s *server) doctorService() docseam.Service {
+	if s.doctor != nil {
+		return s.doctor
+	}
+	if v, ok := cordis.Use[docseam.Service](s.ctx, docseam.ServiceKey); ok {
+		return v
+	}
+	return nil
+}
+
+func (s *server) auditService() auditseam.Service {
+	if s.audit != nil {
+		return s.audit
+	}
+	if v, ok := cordis.Use[auditseam.Service](s.ctx, auditseam.ServiceKey); ok {
+		return v
+	}
+	return nil
+}
+
+func (s *server) managerBus() mgrseam.Bus {
+	if s.managers != nil {
+		return s.managers
+	}
+	if v, ok := cordis.Use[mgrseam.Bus](s.ctx, mgrseam.BusKey); ok {
+		return v
+	}
+	return nil
+}
+
+func (s *server) templateCatalog() tplseam.Catalog {
+	if s.templates != nil {
+		return s.templates
+	}
+	if v, ok := cordis.Use[tplseam.Catalog](s.ctx, tplseam.ServiceKey); ok {
+		return v
+	}
+	return nil
+}
+
+func (s *server) memoryStore() memseam.Store {
+	if s.memory != nil {
+		return s.memory
+	}
+	if v, ok := cordis.Use[memseam.Store](s.ctx, memseam.ServiceKey); ok {
+		return v
+	}
+	return nil
+}
+
 func (*server) MaxAllowedRole() string { return string(authseam.RoleOperator) }
 
 func objSchema(props map[string]any, required ...string) map[string]any {
@@ -178,7 +318,8 @@ type rpcReq struct {
 }
 
 func (s *server) loadRegisteredManifests() ([]*mseam.LoadedManifest, error) {
-	if s.loader == nil {
+	ldr := s.manifestLoader()
+	if ldr == nil {
 		return nil, fmt.Errorf("manifest loader unavailable")
 	}
 	bays, err := s.policy.ListBays()
@@ -190,7 +331,7 @@ func (s *server) loadRegisteredManifests() ([]*mseam.LoadedManifest, error) {
 		if strings.TrimSpace(b.ManifestYAML) == "" {
 			continue
 		}
-		if lm, err := s.loader.LoadBytes(b.ManifestPath, []byte(b.ManifestYAML)); err == nil {
+		if lm, err := ldr.LoadBytes(b.ManifestPath, []byte(b.ManifestYAML)); err == nil {
 			out = append(out, lm)
 		}
 	}
@@ -286,10 +427,11 @@ func (s *server) HandleJSONRPC(callerRole string, rawReq []byte) ([]byte, error)
 			b, _ := json.MarshalIndent(bays, "", "  ")
 			return reply(map[string]any{"contents": []map[string]any{{"uri": uri, "mimeType": "application/json", "text": string(b)}}}, 0, "")
 		case "faktri://audit/verify":
-			if s.audit == nil {
+			aud := s.auditService()
+			if aud == nil {
 				return reply(nil, -32000, "audit service unavailable")
 			}
-			vr, err := s.audit.Verify()
+			vr, err := aud.Verify()
 			if err != nil {
 				return reply(nil, -32000, err.Error())
 			}
@@ -338,10 +480,12 @@ func (s *server) HandleJSONRPC(callerRole string, rawReq []byte) ([]byte, error)
 			v, err := s.policy.GetBay(strArg("bay_id"))
 			return replyTool(v, err)
 		case "validate_manifest":
-			if s.loader == nil || s.validator == nil {
+			ldr := s.manifestLoader()
+			val := s.manifestValidator()
+			if ldr == nil || val == nil {
 				return replyTool(nil, fmt.Errorf("manifest validator unavailable"))
 			}
-			lm, err := s.loader.LoadFile(strArg("path"))
+			lm, err := ldr.LoadFile(strArg("path"))
 			if err != nil {
 				return replyTool(nil, err)
 			}
@@ -349,40 +493,42 @@ func (s *server) HandleJSONRPC(callerRole string, rawReq []byte) ([]byte, error)
 			if tier == "" {
 				tier = "all"
 			}
-			diags := s.validator.Validate(lm, mseam.ValidateOptions{Tier: tier})
+			diags := val.Validate(lm, mseam.ValidateOptions{Tier: tier})
 			return replyTool(diags, nil)
 		case "get_graph":
-			if s.graph == nil {
+			gr := s.graphService()
+			if gr == nil {
 				return replyTool(nil, fmt.Errorf("graph service unavailable"))
 			}
 			lms, err := s.loadRegisteredManifests()
 			if err != nil {
 				return replyTool(nil, err)
 			}
-			g, err := s.graph.Build(lms)
+			g, err := gr.Build(lms)
 			if err != nil {
 				return replyTool(nil, err)
 			}
 			switch strings.ToLower(strArg("format")) {
 			case "json":
-				js, err := s.graph.RenderJSON(g)
+				js, err := gr.RenderJSON(g)
 				return replyTool(js, err)
 			case "mermaid":
-				return replyTool(s.graph.RenderMermaid(g), nil)
+				return replyTool(gr.RenderMermaid(g), nil)
 			case "dot":
-				return replyTool(s.graph.RenderDOT(g), nil)
+				return replyTool(gr.RenderDOT(g), nil)
 			default:
-				return replyTool(s.graph.RenderASCII(g), nil)
+				return replyTool(gr.RenderASCII(g), nil)
 			}
 		case "plan_cascade":
-			if s.graph == nil {
+			gr := s.graphService()
+			if gr == nil {
 				return replyTool(nil, fmt.Errorf("graph service unavailable"))
 			}
 			lms, err := s.loadRegisteredManifests()
 			if err != nil {
 				return replyTool(nil, err)
 			}
-			g, err := s.graph.Build(lms)
+			g, err := gr.Build(lms)
 			if err != nil {
 				return replyTool(nil, err)
 			}
@@ -390,16 +536,17 @@ func (s *server) HandleJSONRPC(callerRole string, rawReq []byte) ([]byte, error)
 			if ev == "" {
 				ev = "release"
 			}
-			return replyTool(s.graph.PlanCascade(g, strArg("bay_id"), ev), nil)
+			return replyTool(gr.PlanCascade(g, strArg("bay_id"), ev), nil)
 		case "check_contracts":
-			if s.contracts == nil {
+			creg := s.contractRegistry()
+			if creg == nil {
 				return replyTool(nil, fmt.Errorf("contract registry unavailable"))
 			}
 			kind := strArg("adapter")
 			if kind == "" {
 				kind = "openapi"
 			}
-			ad, ok := s.contracts.Get(kind)
+			ad, ok := creg.Get(kind)
 			if !ok {
 				return replyTool(nil, fmt.Errorf("unknown contract adapter %q", kind))
 			}
@@ -418,52 +565,63 @@ func (s *server) HandleJSONRPC(callerRole string, rawReq []byte) ([]byte, error)
 			v, err := s.engine.Logs(strArg("run_id"), strArg("stage_id"))
 			return replyTool(v, err)
 		case "get_metrics":
-			if s.metrics == nil {
+			mc := s.metricsCollector()
+			if mc == nil {
 				return replyTool(nil, fmt.Errorf("metrics service unavailable"))
 			}
-			v, err := s.metrics.Summary(strArg("bay_id"))
+			v, err := mc.Summary(strArg("bay_id"))
 			return replyTool(v, err)
 		case "get_trace":
-			if s.trace == nil {
+			tr := s.traceRecorder()
+			if tr == nil {
 				return replyTool(nil, fmt.Errorf("trace service unavailable"))
 			}
-			v, err := s.trace.Tree(strArg("root_run_id"))
+			v, err := tr.Tree(strArg("root_run_id"))
 			return replyTool(v, err)
 		case "get_release_badge":
-			if s.receipts == nil {
+			rc := s.receiptLedger()
+			if rc == nil {
 				return replyTool(nil, fmt.Errorf("receipt ledger unavailable"))
 			}
-			badge, rollup, err := s.receipts.Badge(strArg("bay_id"), strArg("release_ref"))
+			badge, rollup, err := rc.Badge(strArg("bay_id"), strArg("release_ref"))
 			return replyTool(map[string]any{"badge": badge, "rollup": rollup}, err)
 		case "list_handoffs":
-			if s.handoffs == nil {
+			hb := s.handoffBus()
+			if hb == nil {
 				return replyTool(nil, fmt.Errorf("handoff bus unavailable"))
 			}
-			v, err := s.handoffs.Ledger(strArg("bay_id"), intArg("limit", 20))
+			v, err := hb.Ledger(strArg("bay_id"), intArg("limit", 20))
 			return replyTool(v, err)
 		case "list_templates":
-			if s.templates == nil {
+			tpl := s.templateCatalog()
+			if tpl == nil {
 				return replyTool([]any{}, nil)
 			}
-			v, err := s.templates.List()
+			v, err := tpl.List()
 			return replyTool(v, err)
 		case "query_memory":
-			if s.memory == nil {
-				return replyTool([]any{}, nil)
+			mem := s.memoryStore()
+			if mem == nil {
+				return replyTool([]memseam.Entry{}, nil)
 			}
-			v, err := s.memory.Query(memseam.QueryOptions{BayID: strArg("bay_id"), Tier: strArg("tier")})
+			v, err := mem.Query(memseam.QueryOptions{BayID: strArg("bay_id"), Tier: strArg("tier")})
+			if err == nil && v == nil {
+				v = []memseam.Entry{}
+			}
 			return replyTool(v, err)
 		case "run_doctor":
-			if s.doctor == nil {
+			doc := s.doctorService()
+			if doc == nil {
 				return replyTool(nil, fmt.Errorf("doctor service unavailable"))
 			}
-			v, err := s.doctor.Run(false)
+			v, err := doc.Run(false)
 			return replyTool(v, err)
 		case "verify_audit":
-			if s.audit == nil {
+			aud := s.auditService()
+			if aud == nil {
 				return replyTool(nil, fmt.Errorf("audit service unavailable"))
 			}
-			v, err := s.audit.Verify()
+			v, err := aud.Verify()
 			return replyTool(v, err)
 		case "enqueue_run":
 			if !requireOp() {
@@ -491,19 +649,21 @@ func (s *server) HandleJSONRPC(callerRole string, rawReq []byte) ([]byte, error)
 			if !requireOp() {
 				return reply(nil, -32003, "operator role required for preflight_bay")
 			}
-			if s.preflight == nil {
+			pf := s.preflightRunner()
+			if pf == nil {
 				return replyTool(nil, fmt.Errorf("preflight runner unavailable"))
 			}
-			v, err := s.preflight.Run(strArg("bay_id"), strArg("ref"), nil, nil)
+			v, err := pf.Run(strArg("bay_id"), strArg("ref"), nil, nil)
 			return replyTool(v, err)
 		case "send_chat":
 			if !requireOp() {
 				return reply(nil, -32003, "operator role required for send_chat")
 			}
-			if s.managers == nil {
+			mgr := s.managerBus()
+			if mgr == nil {
 				return replyTool(nil, fmt.Errorf("manager bus unavailable"))
 			}
-			v, err := s.managers.SendChat(mgrseam.ChatRequest{
+			v, err := mgr.SendChat(mgrseam.ChatRequest{
 				BayID:    strArg("bay_id"),
 				ThreadID: strArg("thread_id"),
 				UserID:   "svc_mcp",

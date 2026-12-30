@@ -2,8 +2,6 @@
 package tracelocal
 
 import (
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"strings"
 
@@ -38,10 +36,10 @@ func (r *recorder) Tree(rootRunID string) (traceseam.CascadeTree, error) {
 	if err != nil {
 		return traceseam.CascadeTree{}, err
 	}
-	sum := sha256.Sum256([]byte(rootRunID))
+	traceID := traceseam.TraceIDFor(rootRunID)
 	tree := traceseam.CascadeTree{
 		RootRunID: rootRunID,
-		TraceID:   hex.EncodeToString(sum[:16]),
+		TraceID:   traceID,
 	}
 
 	// Collect all runs under root_run_id.

@@ -19,6 +19,7 @@ import (
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
 	hoseam "github.com/pvkarthikk/FaktriOS/internal/seams/handoff"
+	traceseam "github.com/pvkarthikk/FaktriOS/internal/seams/trace"
 )
 
 // ServiceKey names the OTLP span exporter inside a Cordis Context.
@@ -145,8 +146,7 @@ func parseOTLPHeaders() map[string]string {
 }
 
 func traceIDFor(rootRunID string) string {
-	h := sha256.Sum256([]byte(rootRunID))
-	return hex.EncodeToString(h[:16])
+	return traceseam.TraceIDFor(rootRunID)
 }
 
 func (e *exporter) add(rootRunID, name, bayID, runID string, attrs map[string]any) {

@@ -89,7 +89,12 @@ func (adapter) Run(ctx context.Context, req hseam.Request) (hseam.Result, error)
 	if req.Sandbox == nil {
 		return hseam.Result{ExitCode: 1}, fmt.Errorf("shell harness requires sandbox instance")
 	}
-	argv := BuildShellArgv(runtime.GOOS, req.HarnessConfig.Command, req.Stage.Command)
+	var argv []string
+	if len(req.Stage.Argv) > 0 {
+		argv = append([]string(nil), req.Stage.Argv...)
+	} else {
+		argv = BuildShellArgv(runtime.GOOS, req.HarnessConfig.Command, req.Stage.Command)
+	}
 	res, err := req.Sandbox.Exec(ctx, argv, "")
 	out := hseam.Result{
 		ExitCode: res.ExitCode,

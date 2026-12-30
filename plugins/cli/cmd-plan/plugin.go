@@ -12,6 +12,7 @@ import (
 	cliseam "github.com/pvkarthikk/FaktriOS/internal/seams/cli"
 	cseam "github.com/pvkarthikk/FaktriOS/internal/seams/contract"
 	gseam "github.com/pvkarthikk/FaktriOS/internal/seams/graph"
+	hoseam "github.com/pvkarthikk/FaktriOS/internal/seams/handoff"
 	iseam "github.com/pvkarthikk/FaktriOS/internal/seams/impact"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
 	schemaseam "github.com/pvkarthikk/FaktriOS/internal/seams/schema"
@@ -210,16 +211,21 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 									filteredOut[step.BayID] = true
 								}
 							}
-							// 3. Verify mapped JSONPaths resolve against actual payload.
+							// 3. Verify mapped JSONPaths resolve against the full envelope (payload + metadata).
 							if st.Status != "filtered_out" {
+								synthEnv := hoseam.Envelope{
+									EnvelopeVersion: "faktri.handoff/v1",
+									Event:           step.Event,
+									Source:          hoseam.Source{FactoryID: "local-factory", BayID: step.From},
+									Payload:         payloadObj,
+								}
 								for target, expr := range dep.EffectiveMap(step.Event) {
 									p := strings.TrimSpace(expr)
-									if !strings.HasPrefix(p, "$.payload.") && !strings.HasPrefix(p, "$.") {
+									if !strings.HasPrefix(p, "$.") {
 										continue
 									}
-									p = "$." + strings.TrimPrefix(strings.TrimPrefix(p, "$.payload."), "$.")
-									if _, found := whenexpr.ResolveJSONPath(p, payloadObj); !found {
-										msg := fmt.Sprintf("map %q references missing payload field %q", target, expr)
+									if _, found := hoseam.ResolveEnvelopePath(p, synthEnv); !found {
+										msg := fmt.Sprintf("map %q references missing envelope field %q", target, expr)
 										st.Issues = append(st.Issues, msg)
 										rep.ContractDiff.Compatible = false
 										rep.ContractDiff.Breaking = append(rep.ContractDiff.Breaking, cseam.Change{

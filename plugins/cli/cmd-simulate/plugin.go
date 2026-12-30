@@ -5,12 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"strings"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	"github.com/pvkarthikk/FaktriOS/internal/exitcode"
 	cliseam "github.com/pvkarthikk/FaktriOS/internal/seams/cli"
 	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
+	hoseam "github.com/pvkarthikk/FaktriOS/internal/seams/handoff"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
 	policyseam "github.com/pvkarthikk/FaktriOS/internal/seams/policy"
 	schemaseam "github.com/pvkarthikk/FaktriOS/internal/seams/schema"
@@ -111,12 +111,14 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 									return nil
 								}
 							}
+							synthEnv := hoseam.Envelope{
+								EnvelopeVersion: "faktri.handoff/v1",
+								Event:           event,
+								Source:          hoseam.Source{FactoryID: "local-factory", BayID: fromBay},
+								Payload:         payload,
+							}
 							for k, expr := range dep.EffectiveMap(event) {
-								p := strings.TrimSpace(expr)
-								if strings.HasPrefix(p, "$.payload.") {
-									p = "$." + strings.TrimPrefix(p, "$.payload.")
-								}
-								val, found := whenexpr.ResolveJSONPath(p, payload)
+								val, found := hoseam.ResolveEnvelopePath(expr, synthEnv)
 								if !found {
 									return exitcode.Wrap(exitcode.Contract, fmt.Errorf("simulated payload missing mapped field %q (%s)", k, expr))
 								}

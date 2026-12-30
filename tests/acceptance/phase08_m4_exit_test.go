@@ -485,7 +485,7 @@ harnesses:
 	// 2. Regressing proposal stays trial/pending after run 1 -> auto-reverts and records negative episode after run 5!
 	pBad, err := ev.Propose(evseam.ProposeRequest{
 		Scope: "bay", BayID: "evolve-demo", Title: "Aggressive verify timeout", Summary: "Regresses",
-		TargetKind: "template", TargetPath: "go-http-api", Patch: `{"stage_commands":{"verify":"` + testutil.CmdFalse() + `"}}`,
+		TargetKind: "template", TargetPath: "go-cobra-cli", Patch: `{"stage_commands":{"verify":"` + testutil.CmdFalse() + `"}}`,
 		EpisodeIDs: cleanEpIDs, AIRequiresAdmin: false,
 	})
 	if err != nil {

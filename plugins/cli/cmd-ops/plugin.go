@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
 	"strings"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
@@ -111,18 +110,24 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 		},
 	})
 
-	// 3. faktri promote <bay-id> --to <env> [--ref <commit-or-run>]
+	// 3. faktri promote <bay-id> [run-id|commit] --to <env> [--ref <commit-or-run>]
 	var toEnv, ref string
 	promoteCmd := &cobra.Command{
-		Use:   "promote <bay-id>",
+		Use:   "promote <bay-id> [run-id|commit]",
 		Short: "Promote a verified release across environments (F12)",
-		Args:  cobra.ExactArgs(1),
+		Args:  cobra.RangeArgs(1, 2),
 		RunE: func(c *cobra.Command, args []string) error {
 			actor, _, err := currentActor()
 			if err != nil {
 				return err
 			}
-			st, err := envP.Promote(args[0], ref, toEnv, actor)
+			targetRef := ref
+			if len(args) == 2 && strings.TrimSpace(args[1]) != "" {
+				if !c.Flags().Changed("ref") || targetRef == "" {
+					targetRef = strings.TrimSpace(args[1])
+				}
+			}
+			st, err := envP.Promote(args[0], targetRef, toEnv, actor)
 			if err != nil {
 				return err
 			}
@@ -251,7 +256,72 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	dataCmd.AddCommand(purgeCmd)
 
 	// 7. faktri mcp tools / serve (F18, N2)
+	var mcpStdio bool
+	var mcpBay string
 	mcpCmd := &cobra.Command{Use: "mcp", Short: "Sealed operator-capped MCP server (F18, N2)"}
+	mcpServeCmd := &cobra.Command{
+		Use:   "serve",
+		Short: "Serve JSON-RPC 2.0 MCP over stdio (capped at operator role)",
+		RunE: func(c *cobra.Command, _ []string) error {
+			_ = mcpStdio
+			sc := bufio.NewScanner(c.InOrStdin())
+			sc.Buffer(make([]byte, 64*1024), 10*1024*1024)
+			for sc.Scan() {
+				line := strings.TrimSpace(sc.Text())
+				if line == "" {
+					continue
+				}
+				if mcpBay != "" {
+					var req map[string]any
+					if json.Unmarshal([]byte(line), &req) == nil {
+						if method, _ := req["method"].(string); method == "tools/call" {
+							params, _ := req["params"].(map[string]any)
+							if params != nil {
+								args, _ := params["arguments"].(map[string]any)
+								if args == nil {
+									args = map[string]any{}
+								}
+								if target, _ := args["bay_id"].(string); target != "" && target != mcpBay {
+									errResp, _ := json.Marshal(map[string]any{
+										"jsonrpc": "2.0",
+										"id":      req["id"],
+										"error":   map[string]any{"code": -32003, "message": fmt.Sprintf("MCP session scoped to bay %q; access to %q denied (S3)", mcpBay, target)},
+									})
+									fmt.Fprintln(c.OutOrStdout(), string(errResp))
+									continue
+								}
+								if target, _ := args["bay_id"].(string); target == "" {
+									args["bay_id"] = mcpBay
+									params["arguments"] = args
+									req["params"] = params
+									if updated, err := json.Marshal(req); err == nil {
+										line = string(updated)
+									}
+								}
+							}
+						}
+					}
+				}
+				resp, err := mcpSrv.HandleJSONRPC("operator", []byte(line))
+				if err != nil {
+					errResp, _ := json.Marshal(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      nil,
+						"error":   map[string]any{"code": -32700, "message": err.Error()},
+					})
+					fmt.Fprintln(c.OutOrStdout(), string(errResp))
+					continue
+				}
+				if len(resp) == 0 {
+					continue
+				}
+				fmt.Fprintln(c.OutOrStdout(), string(resp))
+			}
+			return sc.Err()
+		},
+	}
+	mcpServeCmd.Flags().BoolVar(&mcpStdio, "stdio", true, "Serve MCP over stdio (JSON-RPC 2.0)")
+	mcpServeCmd.Flags().StringVar(&mcpBay, "bay", "", "Optional bay ID to scope the MCP session (S3)")
 	mcpCmd.AddCommand(
 		&cobra.Command{
 			Use:   "tools",
@@ -262,35 +332,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 				return nil
 			},
 		},
-		&cobra.Command{
-			Use:   "serve",
-			Short: "Serve JSON-RPC 2.0 MCP over stdio (capped at operator role)",
-			RunE: func(c *cobra.Command, _ []string) error {
-				sc := bufio.NewScanner(os.Stdin)
-				sc.Buffer(make([]byte, 64*1024), 10*1024*1024)
-				for sc.Scan() {
-					line := strings.TrimSpace(sc.Text())
-					if line == "" {
-						continue
-					}
-					resp, err := mcpSrv.HandleJSONRPC("operator", []byte(line))
-					if err != nil {
-						errResp, _ := json.Marshal(map[string]any{
-							"jsonrpc": "2.0",
-							"id":      nil,
-							"error":   map[string]any{"code": -32700, "message": err.Error()},
-						})
-						fmt.Fprintln(c.OutOrStdout(), string(errResp))
-						continue
-					}
-					if len(resp) == 0 {
-						continue
-					}
-					fmt.Fprintln(c.OutOrStdout(), string(resp))
-				}
-				return sc.Err()
-			},
-		},
+		mcpServeCmd,
 	)
 
 	// 8. faktri secret set/has/delete (K12)

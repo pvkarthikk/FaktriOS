@@ -3,11 +3,11 @@ package preflightlocal
 
 import (
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
+	hoseam "github.com/pvkarthikk/FaktriOS/internal/seams/handoff"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
 	policyseam "github.com/pvkarthikk/FaktriOS/internal/seams/policy"
 	pfseam "github.com/pvkarthikk/FaktriOS/internal/seams/preflight"
@@ -120,12 +120,14 @@ func (r *runner) Run(providerBay, ref string, payload map[string]any, dependentF
 				}
 			}
 			mapErr := ""
+			synthEnv := hoseam.Envelope{
+				EnvelopeVersion: "faktri.handoff/v1",
+				Event:           "release",
+				Source:          hoseam.Source{FactoryID: "local-factory", BayID: providerBay},
+				Payload:         payload,
+			}
 			for k, expr := range matchedDep.EffectiveMap("release") {
-				p := strings.TrimSpace(expr)
-				if strings.HasPrefix(p, "$.payload.") {
-					p = "$." + strings.TrimPrefix(p, "$.payload.")
-				}
-				val, found := whenexpr.ResolveJSONPath(p, payload)
+				val, found := hoseam.ResolveEnvelopePath(expr, synthEnv)
 				if !found {
 					mapErr = fmt.Sprintf("missing mapped field %q (%s)", k, expr)
 					break

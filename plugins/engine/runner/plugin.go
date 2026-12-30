@@ -132,7 +132,7 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 		case "passed":
 			passedStages[stg.StageID] = true
 			delete(pausedGateStages, stg.StageID)
-		case "skipped":
+		case "skipped", "simulated_skipped":
 			skippedStages[stg.StageID] = true
 		case "paused":
 			pausedGateStages[stg.StageID] = stg.ID
@@ -184,9 +184,9 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 
 		// N12: Simulation or preflight stops before land / release / deploy / rollback.
 		if (opts.Simulate || opts.Preflight) && isSideEffectRole(stage.Role) {
-			r.recordStage(run, stage, 1, "skipped", 0, 0, "skipped in simulation/preflight mode (N12)")
+			r.recordStage(run, stage, 1, "simulated_skipped", 0, 0, "skipped in simulation/preflight mode (N12)")
 			skippedStages[stage.ID] = true
-			stageStatuses[stage.ID] = "skipped"
+			stageStatuses[stage.ID] = "simulated_skipped"
 			continue
 		}
 

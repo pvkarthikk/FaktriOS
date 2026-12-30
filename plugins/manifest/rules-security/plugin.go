@@ -212,6 +212,11 @@ func applyRules(req *m.ValidateRequest) {
 		if hit := s2InterpRe.FindString(st.Command); hit != "" {
 			addErr("S2", fmt.Sprintf("$.flow[%d].command", i), fmt.Sprintf("forbidden interpolation %q in command; read .faktri/run-context/inputs.json instead", hit))
 		}
+		for j, arg := range st.Argv {
+			if hit := s2InterpRe.FindString(arg); hit != "" {
+				addErr("S2", fmt.Sprintf("$.flow[%d].argv[%d]", i, j), fmt.Sprintf("forbidden interpolation %q in argv; read .faktri/run-context/inputs.json instead", hit))
+			}
+		}
 		if hit := s2InterpRe.FindString(st.Prompt); hit != "" {
 			addErr("S2", fmt.Sprintf("$.flow[%d].prompt", i), fmt.Sprintf("forbidden interpolation %q in prompt; read .faktri/run-context/inputs.json instead", hit))
 		}

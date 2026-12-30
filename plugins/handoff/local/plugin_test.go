@@ -219,8 +219,8 @@ flow:
 	// Verify deploy was skipped during preflight (N12).
 	if r, _ := eng.RunDetail(pfRep.Results[0].RunID); r != nil {
 		for _, st := range r.Stages {
-			if st.Role == "deploy" && st.Status != "skipped" {
-				t.Fatalf("AC-4.12 expected deploy skipped in preflight, got %s", st.Status)
+			if st.Role == "deploy" && st.Status != "simulated_skipped" {
+				t.Fatalf("AC-4.12 expected deploy simulated_skipped in preflight, got %s", st.Status)
 			}
 		}
 	}
