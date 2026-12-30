@@ -212,8 +212,6 @@ func (s *service) Create(req csseam.CreateRequest) (csseam.ChangeSet, error) {
 	csID := newID("cs")
 	now := time.Now().UTC().Format(time.RFC3339)
 	members := make([]csseam.Member, 0, len(ordered))
-	var digestBuf strings.Builder
-	digestBuf.WriteString(csID + "|" + req.Title)
 
 	eng := s.engineSvc()
 
@@ -298,18 +296,29 @@ func (s *service) Create(req csseam.CreateRequest) (csseam.ChangeSet, error) {
 			OrderIndex: i,
 			Status:     "pr_opened",
 		})
-		digestBuf.WriteString("|" + bayID + ":" + memberRunID + ":" + branch + "@" + commitSHA)
 	}
-	sum := sha256.Sum256([]byte(digestBuf.String()))
-	boundDigest := "sha256:" + hex.EncodeToString(sum[:])
+	memberDigests := make([]string, 0, len(members))
+	for _, m := range members {
+		br := found[m.BayID]
+		head, _ := s.wt.HeadCommit(br.RepoPath, m.BranchName)
+		runDig := ""
+		if m.RunID != "" {
+			if a, _ := s.approv.GetForRun(m.RunID); a != nil && a.BoundDigest != "" {
+				runDig = a.BoundDigest
+			}
+		}
+		memberDigests = append(memberDigests, memberDigestEntry(m.BayID, m.RunID, m.BranchName, head, runDig))
+	}
+	boundDigest := computeBundleDigest(csID, memberDigests)
 
-	// Open a single bundle approval gate covering all linked bays (G6).
+	// Open a single bundle approval gate covering all linked bays (G6, SPEC-02, SPEC-12).
 	app, err := s.approv.CreateCombined(appseam.CreateRequest{
 		RunID:        csID,
 		BayID:        ordered[0],
-		Kind:         "changeset",
+		Kind:         appseam.SubjectChangeSetReview,
 		BoundDigest:  boundDigest,
 		InitiatorIDs: []string{req.CreatedBy},
+		MemberBays:   ordered,
 	})
 	if err != nil {
 		return csseam.ChangeSet{}, err
@@ -350,6 +359,48 @@ func (s *service) Create(req csseam.CreateRequest) (csseam.ChangeSet, error) {
 	}, nil
 }
 
+func memberDigestEntry(bayID, runID, branch, headSHA, runDigest string) string {
+	h := sha256.Sum256([]byte(bayID + "|" + runID + "|" + branch + "|" + headSHA + "|" + runDigest))
+	return hex.EncodeToString(h[:])
+}
+
+// computeBundleDigest computes SHA-256(cs_id || sorted(member digests)) per spec 03:338 / SPEC-02.
+func computeBundleDigest(csID string, memberDigests []string) string {
+	sorted := make([]string, len(memberDigests))
+	copy(sorted, memberDigests)
+	sort.Strings(sorted)
+	var b strings.Builder
+	b.WriteString(csID)
+	for _, d := range sorted {
+		b.WriteByte('|')
+		b.WriteString(d)
+	}
+	sum := sha256.Sum256([]byte(b.String()))
+	return "sha256:" + hex.EncodeToString(sum[:])
+}
+
+func (s *service) liveBundleDigest(cs *csseam.ChangeSet) (string, error) {
+	digests := make([]string, 0, len(cs.Members))
+	for _, m := range cs.Members {
+		br, err := s.policy.GetBay(m.BayID)
+		if err != nil || br == nil {
+			return "", fmt.Errorf("G6: member bay %q not found", m.BayID)
+		}
+		head, err := s.wt.HeadCommit(br.RepoPath, m.BranchName)
+		if err != nil {
+			return "", fmt.Errorf("G6: read member branch %s for bay %s: %w", m.BranchName, m.BayID, err)
+		}
+		runDig := ""
+		if m.RunID != "" {
+			if a, _ := s.approv.GetForRun(m.RunID); a != nil && a.BoundDigest != "" {
+				runDig = a.BoundDigest
+			}
+		}
+		digests = append(digests, memberDigestEntry(m.BayID, m.RunID, m.BranchName, head, runDig))
+	}
+	return computeBundleDigest(cs.ID, digests), nil
+}
+
 func (s *service) ApproveBundle(changesetID, boundDigest, actorID, note string) (csseam.ChangeSet, error) {
 	cs, err := s.Status(changesetID)
 	if err != nil {
@@ -358,8 +409,16 @@ func (s *service) ApproveBundle(changesetID, boundDigest, actorID, note string) 
 	if cs.Status != "open" {
 		return csseam.ChangeSet{}, fmt.Errorf("changeset %s is %s, not open", changesetID, cs.Status)
 	}
+	// Recompute live bundle digest so any member mutation after Create invalidates the bundle (SPEC-02).
+	liveDigest, err := s.liveBundleDigest(cs)
+	if err != nil {
+		return csseam.ChangeSet{}, err
+	}
+	if liveDigest != cs.BoundDigest {
+		return csseam.ChangeSet{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("%w: changeset member changed since creation (live %s != bound %s)", appseam.ErrDigestConflict, liveDigest, cs.BoundDigest))
+	}
 	if boundDigest == "" {
-		boundDigest = cs.BoundDigest
+		boundDigest = liveDigest
 	}
 	if _, err := s.approv.Decide(cs.ApprovalID, boundDigest, actorID, true, note); err != nil {
 		return csseam.ChangeSet{}, err
@@ -373,7 +432,7 @@ func (s *service) ApproveBundle(changesetID, boundDigest, actorID, note string) 
 	if err != nil {
 		return csseam.ChangeSet{}, err
 	}
-	_, _ = s.audit.Append(actorID, "approver", "changeset_approved", changesetID, map[string]any{"approval_id": cs.ApprovalID})
+	_, _ = s.audit.Append(actorID, "approver", "changeset_approved", changesetID, map[string]any{"approval_id": cs.ApprovalID, "bound_digest": liveDigest})
 	out, err := s.Status(changesetID)
 	if err != nil {
 		return csseam.ChangeSet{}, err
@@ -401,7 +460,12 @@ func (s *service) MergeInOrder(changesetID, actorID string, simulateFailBay ...s
 	if cs.Status != "approved" {
 		return csseam.ChangeSet{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("G6: changeset %s requires bundle approval before merge (current status: %s)", changesetID, cs.Status))
 	}
-	if err := s.approv.VerifyBound(cs.ApprovalID, cs.BoundDigest); err != nil {
+	// SPEC-02: Recompute live bundle digest before merge so mutating any member invalidates the bundle.
+	liveDigest, err := s.liveBundleDigest(cs)
+	if err != nil {
+		return csseam.ChangeSet{}, err
+	}
+	if err := s.approv.VerifyBound(cs.ApprovalID, liveDigest); err != nil {
 		return csseam.ChangeSet{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("G6: changeset approval verification failed: %w", err))
 	}
 	hb := s.handoffBus()

@@ -32,6 +32,7 @@ import (
 	fedseam "github.com/pvkarthikk/FaktriOS/internal/seams/federation"
 	hoseam "github.com/pvkarthikk/FaktriOS/internal/seams/handoff"
 	mgrseam "github.com/pvkarthikk/FaktriOS/internal/seams/manager"
+	pauseseam "github.com/pvkarthikk/FaktriOS/internal/seams/pause"
 	pfseam "github.com/pvkarthikk/FaktriOS/internal/seams/preflight"
 	rcseam "github.com/pvkarthikk/FaktriOS/internal/seams/receipt"
 	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
@@ -124,14 +125,55 @@ type transport struct {
 	audit         auditseam.Service
 	httpTransport *http.Transport
 
-	flushMu   sync.Mutex
-	mu        sync.Mutex
-	factoryID string
-	endpoint  string
-	srv       *http.Server
-	ln        net.Listener
-	streams   map[string]context.CancelFunc
-	wg        sync.WaitGroup
+	flushMu            sync.Mutex
+	mu                 sync.Mutex
+	factoryID          string
+	endpoint           string
+	srv                *http.Server
+	ln                 net.Listener
+	streams            map[string]context.CancelFunc
+	wg                 sync.WaitGroup
+	supportedProtocols []string
+	envelopeVersions   []string
+	receiptVersions    []string
+	capabilities       []string
+}
+
+func (t *transport) localHello() fedseam.Hello {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	protos := t.supportedProtocols
+	if len(protos) == 0 {
+		protos = SupportedProtocols
+	}
+	envs := t.envelopeVersions
+	if len(envs) == 0 {
+		envs = []string{"faktri.handoff/v1"}
+	}
+	rcpts := t.receiptVersions
+	if len(rcpts) == 0 {
+		rcpts = []string{"faktri.receipt/v1"}
+	}
+	return fedseam.Hello{
+		FactoryID:        t.factoryID,
+		ProtocolVersions: append([]string(nil), protos...),
+		EnvelopeVersions: append([]string(nil), envs...),
+		ReceiptVersions:  append([]string(nil), rcpts...),
+		Capabilities:     append([]string(nil), t.capabilities...),
+	}
+}
+
+func (t *transport) SetSupportedProtocols(protos []string) {
+	t.mu.Lock()
+	t.supportedProtocols = append([]string(nil), protos...)
+	t.mu.Unlock()
+}
+
+func (t *transport) peerProtocol(p *fedseam.Peer) string {
+	if p != nil && strings.TrimSpace(p.Protocol) != "" {
+		return strings.TrimSpace(p.Protocol)
+	}
+	return ProtocolVersion
 }
 
 func (t *transport) FactoryID() string {
@@ -154,13 +196,18 @@ func (t *transport) StartTLS(listenAddr string) (string, error) {
 	tlsCfg := &tls.Config{
 		MinVersion:   tls.VersionTLS13,
 		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"http/1.1"},
 	}
 	ln, err := tls.Listen("tcp", listenAddr, tlsCfg)
 	if err != nil {
 		return "", err
 	}
 	mux := t.buildMux()
-	sv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	sv := &http.Server{
+		Handler:           mux,
+		ReadHeaderTimeout: 10 * time.Second,
+		TLSNextProto:      make(map[string]func(*http.Server, *tls.Conn, http.Handler)),
+	}
 
 	t.mu.Lock()
 	t.ln = ln
@@ -324,7 +371,8 @@ func (t *transport) ApprovePeer(peerID string, scopes []string) (fedseam.Peer, e
 		scB, _ := json.Marshal(scopes)
 		_, _ = db.Exec(`UPDATE remote_peers SET scopes_json = ? WHERE peer_id = ?`, string(scB), peerID)
 	}
-	_, err = db.Exec(`UPDATE remote_peers SET status = 'online' WHERE peer_id = ?`, peerID)
+	nowStr := time.Now().UTC().Format(time.RFC3339Nano)
+	_, err = db.Exec(`UPDATE remote_peers SET status = 'online', last_seen_at = ? WHERE peer_id = ?`, nowStr, peerID)
 	if err != nil {
 		return fedseam.Peer{}, err
 	}
@@ -366,12 +414,13 @@ func (t *transport) reconnectLoop(streamCtx context.Context, peerID string) {
 			if reqErr != nil {
 				continue
 			}
-			req.Header.Set("X-Faktri-Protocol", ProtocolVersion)
+			req.Header.Set("X-Faktri-Protocol", t.peerProtocol(p))
 			resp, err := t.tlsClient(healthTimeout()).Do(req)
 			if err != nil {
-				if p.Status == "online" {
-					if db, dErr := t.store.DB(); dErr == nil {
-						_, _ = db.Exec(`UPDATE remote_peers SET status = 'offline' WHERE peer_id = ? AND status != 'revoked'`, peerID)
+				if db, dErr := t.store.DB(); dErr == nil {
+					t.applyHealth(db, p, time.Now())
+					if p.Health != "" && p.Health != p.Status {
+						_, _ = db.Exec(`UPDATE remote_peers SET status = ? WHERE peer_id = ? AND status != 'revoked'`, p.Health, peerID)
 					}
 				}
 				continue
@@ -379,9 +428,12 @@ func (t *transport) reconnectLoop(streamCtx context.Context, peerID string) {
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				if db, dErr := t.store.DB(); dErr == nil {
-					_, _ = db.Exec(`UPDATE remote_peers SET last_seen_at = ? WHERE peer_id = ?`, time.Now().UTC().Format(time.RFC3339Nano), peerID)
-					if p.Status != "online" {
-						_, _ = db.Exec(`UPDATE remote_peers SET status = 'online' WHERE peer_id = ? AND status != 'revoked'`, peerID)
+					now := time.Now().UTC()
+					_, _ = db.Exec(`UPDATE remote_peers SET last_seen_at = ? WHERE peer_id = ?`, now.Format(time.RFC3339Nano), peerID)
+					p.LastSeenAt = now.Format(time.RFC3339Nano)
+					t.applyHealth(db, p, now)
+					if p.Health != "" && p.Health != p.Status {
+						_, _ = db.Exec(`UPDATE remote_peers SET status = ? WHERE peer_id = ? AND status != 'revoked'`, p.Health, peerID)
 					}
 					var pending int
 					_ = db.QueryRow(`SELECT COUNT(1) FROM federation_outbox WHERE peer_id = ? AND status = 'pending'`, peerID).Scan(&pending)
@@ -396,8 +448,16 @@ func (t *transport) reconnectLoop(streamCtx context.Context, peerID string) {
 
 // Handshake negotiates F16 protocol major version (returns error / 426 Upgrade Required on incompatible major).
 func (t *transport) Handshake(peerID, remoteProtocol string) error {
-	if err := checkProtocolMajor(remoteProtocol); err != nil {
-		return err
+	tokens := strings.Split(remoteProtocol, ",")
+	remote := fedseam.Hello{ProtocolVersions: make([]string, 0, len(tokens))}
+	for _, tok := range tokens {
+		if v := strings.TrimSpace(tok); v != "" {
+			remote.ProtocolVersions = append(remote.ProtocolVersions, v)
+		}
+	}
+	ack, err := fedseam.NegotiateHello(t.localHello(), remote)
+	if err != nil {
+		return fmt.Errorf("F16: incompatible federation protocol %q (supported: %s, HTTP 426 Upgrade Required)", remoteProtocol, strings.Join(ack.SupportedVersion, ", "))
 	}
 	p, err := t.getPeer(peerID)
 	if err != nil || p == nil {
@@ -406,11 +466,29 @@ func (t *transport) Handshake(peerID, remoteProtocol string) error {
 	if p.Status == "revoked" {
 		return exitcode.Wrap(exitcode.Auth, fmt.Errorf("S6: peer %q is revoked (401)", peerID))
 	}
+	if db, dErr := t.store.DB(); dErr == nil && ack.ProtocolVersion != "" {
+		_, _ = db.Exec(`UPDATE remote_peers SET protocol = ? WHERE peer_id = ?`, ack.ProtocolVersion, peerID)
+	}
 	return nil
 }
 
 // SupportedProtocols lists complete federation protocol versions supported by this node (F16, item 10).
 var SupportedProtocols = []string{ProtocolVersion}
+
+func (t *transport) checkProtocol(proto string) (string, error) {
+	tokens := strings.Split(proto, ",")
+	remote := fedseam.Hello{ProtocolVersions: make([]string, 0, len(tokens))}
+	for _, tok := range tokens {
+		if v := strings.TrimSpace(tok); v != "" {
+			remote.ProtocolVersions = append(remote.ProtocolVersions, v)
+		}
+	}
+	ack, err := fedseam.NegotiateHello(t.localHello(), remote)
+	if err != nil {
+		return "", fmt.Errorf("F16: incompatible federation protocol %q (supported: %s, HTTP 426 Upgrade Required)", proto, strings.Join(ack.SupportedVersion, ", "))
+	}
+	return ack.ProtocolVersion, nil
+}
 
 func checkProtocolMajor(proto string) error {
 	for _, tok := range strings.Split(proto, ",") {
@@ -450,8 +528,9 @@ func (t *transport) getPeer(peerID string) (*fedseam.Peer, error) {
 	}
 	var p fedseam.Peer
 	var scJSON string
-	err = db.QueryRow(`SELECT peer_id, endpoint, pubkey_hex, key_id, scopes_json, status, protocol, created_at FROM remote_peers WHERE peer_id = ?`, peerID).
-		Scan(&p.PeerID, &p.Endpoint, &p.PubKeyHex, &p.KeyID, &scJSON, &p.Status, &p.Protocol, &p.CreatedAt)
+	var lastSeen sql.NullString
+	err = db.QueryRow(`SELECT peer_id, endpoint, pubkey_hex, key_id, scopes_json, status, protocol, created_at, last_seen_at FROM remote_peers WHERE peer_id = ?`, peerID).
+		Scan(&p.PeerID, &p.Endpoint, &p.PubKeyHex, &p.KeyID, &scJSON, &p.Status, &p.Protocol, &p.CreatedAt, &lastSeen)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -459,6 +538,8 @@ func (t *transport) getPeer(peerID string) (*fedseam.Peer, error) {
 		return nil, err
 	}
 	_ = json.Unmarshal([]byte(scJSON), &p.Scopes)
+	p.LastSeenAt = lastSeen.String
+	t.applyHealth(db, &p, time.Now())
 	t.mu.Lock()
 	_, p.StreamActive = t.streams[peerID]
 	t.mu.Unlock()
@@ -558,7 +639,7 @@ func (t *transport) postHandoffHTTP(p *fedseam.Peer, body []byte) (*rcseam.Recei
 		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Faktri-Protocol", ProtocolVersion)
+	req.Header.Set("X-Faktri-Protocol", t.peerProtocol(p))
 	req.Header.Set("X-Faktri-Peer", t.FactoryID())
 	resp, err := t.tlsClient(handoffTimeout()).Do(req)
 	if err != nil {
@@ -657,7 +738,6 @@ func (t *transport) DeliverInboundHandoff(peerID string, env hoseam.Envelope) (s
 		}
 	}
 
-	// S7 & R16: Check lexicographical (epoch, sequence) monotonicity!
 	db, err := t.store.DB()
 	if err != nil {
 		return "", nil, err
@@ -670,60 +750,128 @@ func (t *transport) DeliverInboundHandoff(peerID string, env hoseam.Envelope) (s
 	if seq < 1 {
 		seq = 1
 	}
-	var lastEpoch int
-	var lastSeq int64
-	err = db.QueryRow(`SELECT last_epoch, last_sequence FROM peer_sequences WHERE source_factory_id = ? AND source_bay_id = ?`,
-		env.Source.FactoryID, env.Source.BayID).Scan(&lastEpoch, &lastSeq)
-	if err == nil {
-		if epoch < lastEpoch || (epoch == lastEpoch && seq <= lastSeq) {
-			var existingStatus string
-			if qErr := db.QueryRow(`SELECT status FROM federation_inbox WHERE handoff_id = ? AND peer_id = ?`, env.HandoffID, peerID).Scan(&existingStatus); qErr == nil && existingStatus == "accepted" {
-				var rcptJSON string
-				if rErr := db.QueryRow(`SELECT receipt_json FROM handoff_receipts WHERE handoff_id = ? ORDER BY rowid DESC LIMIT 1`, env.HandoffID).Scan(&rcptJSON); rErr == nil && rcptJSON != "" {
-					var existingRcpt rcseam.Receipt
-					if json.Unmarshal([]byte(rcptJSON), &existingRcpt) == nil {
-						return "accepted", &existingRcpt, nil
+
+	// SPEC-07: Lexicographical (epoch, sequence) stale ordering applies ONLY to release/deploy,
+	// NOT to targeted withdrawals (withdrawing release A after B must not be rejected as stale
+	// or advance peer_sequences).
+	if env.Event == "release" || env.Event == "deploy" {
+		var lastEpoch int
+		var lastSeq int64
+		err = db.QueryRow(`SELECT last_epoch, last_sequence FROM peer_sequences WHERE source_factory_id = ? AND source_bay_id = ?`,
+			env.Source.FactoryID, env.Source.BayID).Scan(&lastEpoch, &lastSeq)
+		if err == nil {
+			if epoch < lastEpoch || (epoch == lastEpoch && seq <= lastSeq) {
+				var existingStatus string
+				if qErr := db.QueryRow(`SELECT status FROM federation_inbox WHERE handoff_id = ? AND peer_id = ?`, env.HandoffID, peerID).Scan(&existingStatus); qErr == nil && existingStatus == "accepted" {
+					var rcptJSON string
+					if rErr := db.QueryRow(`SELECT receipt_json FROM handoff_receipts WHERE handoff_id = ? ORDER BY rowid DESC LIMIT 1`, env.HandoffID).Scan(&rcptJSON); rErr == nil && rcptJSON != "" {
+						var existingRcpt rcseam.Receipt
+						if json.Unmarshal([]byte(rcptJSON), &existingRcpt) == nil {
+							return "accepted", &existingRcpt, nil
+						}
 					}
 				}
+				_, _ = db.Exec(`INSERT OR IGNORE INTO federation_inbox (handoff_id, peer_id, epoch, sequence, status, received_at) VALUES (?, ?, ?, ?, 'stale_ignored', ?)`,
+					env.HandoffID, peerID, epoch, seq, time.Now().UTC().Format(time.RFC3339))
+				return "stale_ignored", nil, nil
 			}
-			_, _ = db.Exec(`INSERT OR IGNORE INTO federation_inbox (handoff_id, peer_id, epoch, sequence, status, received_at) VALUES (?, ?, ?, ?, 'stale_ignored', ?)`,
-				env.HandoffID, peerID, epoch, seq, time.Now().UTC().Format(time.RFC3339))
-			return "stale_ignored", nil, nil
 		}
+		now := time.Now().UTC().Format(time.RFC3339)
+		_, _ = db.Exec(`INSERT INTO peer_sequences (source_factory_id, source_bay_id, last_epoch, last_sequence, updated_at) VALUES (?, ?, ?, ?, ?)
+			ON CONFLICT(source_factory_id, source_bay_id) DO UPDATE SET last_epoch=excluded.last_epoch, last_sequence=excluded.last_sequence, updated_at=excluded.updated_at`,
+			env.Source.FactoryID, env.Source.BayID, epoch, seq, now)
+		_, _ = db.Exec(`INSERT OR REPLACE INTO federation_inbox (handoff_id, peer_id, epoch, sequence, status, received_at) VALUES (?, ?, ?, ?, 'accepted', ?)`,
+			env.HandoffID, peerID, epoch, seq, now)
+	} else {
+		// Targeted withdraw or other non-monotonic event: verify origin if superseding an existing handoff.
+		if env.Event == "withdraw" && env.SupersedesHandoffID != "" {
+			if orig, gErr := t.handoffs.Get(env.SupersedesHandoffID); gErr == nil && orig != nil {
+				if orig.Source.BayID != env.Source.BayID || (orig.Source.FactoryID != "" && env.Source.FactoryID != "" && orig.Source.FactoryID != env.Source.FactoryID) {
+					_, _ = t.audit.Append("svc_federation", "service", "withdraw_origin_mismatch", env.SupersedesHandoffID, map[string]any{
+						"peer_id":         peerID,
+						"claimed_factory": env.Source.FactoryID,
+						"claimed_bay":     env.Source.BayID,
+						"actual_factory":  orig.Source.FactoryID,
+						"actual_bay":      orig.Source.BayID,
+					})
+					return "forbidden", nil, exitcode.Wrap(exitcode.Auth, fmt.Errorf("403 withdraw_origin_mismatch: %s/%s cannot withdraw %s", env.Source.FactoryID, env.Source.BayID, env.SupersedesHandoffID))
+				}
+			}
+		}
+		now := time.Now().UTC().Format(time.RFC3339)
+		_, _ = db.Exec(`INSERT OR REPLACE INTO federation_inbox (handoff_id, peer_id, epoch, sequence, status, received_at) VALUES (?, ?, ?, ?, 'accepted', ?)`,
+			env.HandoffID, peerID, epoch, seq, now)
 	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	_, _ = db.Exec(`INSERT INTO peer_sequences (source_factory_id, source_bay_id, last_epoch, last_sequence, updated_at) VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT(source_factory_id, source_bay_id) DO UPDATE SET last_epoch=excluded.last_epoch, last_sequence=excluded.last_sequence, updated_at=excluded.updated_at`,
-		env.Source.FactoryID, env.Source.BayID, epoch, seq, now)
-	_, _ = db.Exec(`INSERT OR REPLACE INTO federation_inbox (handoff_id, peer_id, epoch, sequence, status, received_at) VALUES (?, ?, ?, ?, 'accepted', ?)`,
-		env.HandoffID, peerID, epoch, seq, now)
 
 	dels, ingErr := t.handoffs.Ingest(env, true)
+	if ingErr != nil {
+		if strings.Contains(ingErr.Error(), "withdraw_origin_mismatch") {
+			return "forbidden", nil, exitcode.Wrap(exitcode.Auth, ingErr)
+		}
+		rcpt, _ := t.receipts.Record(rcseam.Receipt{
+			HandoffID:  env.HandoffID,
+			DeliveryID: "fed_" + peerID,
+			Responder: rcseam.Responder{
+				FactoryID: t.FactoryID(),
+				BayID:     env.Source.BayID,
+			},
+			Outcome: "failed",
+			Summary: ingErr.Error(),
+		})
+		return "accepted", &rcpt, nil
+	}
+
+	// SPEC-08: When all deliveries are paused_queued, ACK 200 OK without emitting a premature succeeded receipt.
+	allPaused := len(dels) > 0
+	for _, d := range dels {
+		if d.Status != "paused_queued" {
+			allPaused = false
+			break
+		}
+	}
+	if allPaused {
+		return "paused_queued", nil, nil
+	}
+
+	// SPEC-01: If local consumer deliveries already recorded receipts, return the consumer receipt
+	// instead of inserting a bogus provider-bay receipt that double-counts consumers in Rollup.
+	if len(dels) > 0 {
+		if ru, rErr := t.receipts.Rollup(env.HandoffID); rErr == nil && len(ru.Receipts) > 0 {
+			last := ru.Receipts[len(ru.Receipts)-1]
+			return "accepted", &last, nil
+		}
+	}
+
 	outcome := "succeeded"
 	summary := fmt.Sprintf("accepted (%s epoch=%d seq=%d)", env.Event, epoch, seq)
-	if ingErr != nil {
-		outcome = "failed"
-		summary = ingErr.Error()
-	} else {
+	responderBay := env.Source.BayID
+	deliveryID := "fed_" + peerID
+	if len(dels) > 0 {
+		responderBay = dels[0].TargetBayID
+		deliveryID = dels[0].ID
 		for _, d := range dels {
 			if d.Status == "schema_mismatch" {
 				outcome = "schema_mismatch"
 				summary = fmt.Sprintf("schema_mismatch on %s", d.TargetBayID)
+				responderBay = d.TargetBayID
+				deliveryID = d.ID
 				break
 			}
 			if d.Status == "failed" {
 				outcome = "failed"
 				summary = fmt.Sprintf("delivery failed on %s", d.TargetBayID)
+				responderBay = d.TargetBayID
+				deliveryID = d.ID
 				break
 			}
 		}
 	}
 	rcpt, err := t.receipts.Record(rcseam.Receipt{
 		HandoffID:  env.HandoffID,
-		DeliveryID: "fed_" + peerID,
+		DeliveryID: deliveryID,
 		Responder: rcseam.Responder{
 			FactoryID: t.FactoryID(),
-			BayID:     env.Source.BayID,
+			BayID:     responderBay,
 		},
 		Outcome: outcome,
 		Summary: summary,
@@ -792,7 +940,7 @@ func (t *transport) RemotePreflight(peerID, providerBay, ref string) (pfseam.Rep
 	body, _ := json.Marshal(map[string]string{"provider_bay": providerBay, "ref": ref})
 	req, _ := http.NewRequest(http.MethodPost, p.Endpoint+"/v1/federation/preflight", bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("X-Faktri-Protocol", ProtocolVersion)
+	req.Header.Set("X-Faktri-Protocol", t.peerProtocol(p))
 	req.Header.Set("X-Faktri-Peer", t.FactoryID())
 	resp, err := t.tlsClient(preflightTimeout()).Do(req)
 	if err != nil {
@@ -812,12 +960,12 @@ func (t *transport) RemotePreflight(peerID, providerBay, ref string) (pfseam.Rep
 func (t *transport) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	checkProto := func(w http.ResponseWriter, r *http.Request) bool {
-		if err := checkProtocolMajor(r.Header.Get("X-Faktri-Protocol")); err != nil {
+		if _, err := t.checkProtocol(r.Header.Get("X-Faktri-Protocol")); err != nil {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusUpgradeRequired)
 			_ = json.NewEncoder(w).Encode(map[string]any{
 				"error":              err.Error(),
-				"supported_versions": SupportedProtocols,
+				"supported_versions": t.localHello().ProtocolVersions,
 			})
 			return false
 		}
@@ -829,7 +977,110 @@ func (t *transport) buildMux() *http.ServeMux {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
-		_ = json.NewEncoder(w).Encode(map[string]any{"factory_id": t.FactoryID(), "protocol": ProtocolVersion, "status": "ok"})
+		_ = json.NewEncoder(w).Encode(map[string]any{"factory_id": t.FactoryID(), "protocol": t.localHello().ProtocolVersions[0], "status": "ok"})
+	})
+
+	// SPEC-09: Bootstrap protocol negotiation endpoint (always entered via X-Faktri-Protocol: faktri.fed/1).
+	mux.HandleFunc("POST /v1/federation/hello", func(w http.ResponseWriter, r *http.Request) {
+		boot := strings.TrimSpace(r.Header.Get("X-Faktri-Protocol"))
+		if boot != "" && boot != fedseam.BootstrapProtocol {
+			if _, err := t.checkProtocol(boot); err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUpgradeRequired)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error":              err.Error(),
+					"supported_versions": t.localHello().ProtocolVersions,
+				})
+				return
+			}
+		}
+		var remote fedseam.Hello
+		if err := json.NewDecoder(r.Body).Decode(&remote); err != nil {
+			http.Error(w, "invalid hello payload", http.StatusBadRequest)
+			return
+		}
+		ack, err := fedseam.NegotiateHello(t.localHello(), remote)
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUpgradeRequired)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":              err.Error(),
+				"supported_versions": ack.SupportedVersion,
+			})
+			return
+		}
+		if peerID := r.Header.Get("X-Faktri-Peer"); peerID != "" {
+			if db, dErr := t.store.DB(); dErr == nil {
+				_, _ = db.Exec(`UPDATE remote_peers SET protocol = ? WHERE peer_id = ?`, ack.ProtocolVersion, peerID)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Faktri-Protocol", ack.ProtocolVersion)
+		_ = json.NewEncoder(w).Encode(ack)
+	})
+
+	// SPEC-09: WebSocket stream endpoint performing hello/hello_ack negotiation (WS close 4002 on mismatch).
+	mux.HandleFunc("GET /v1/federation/stream", t.handleStreamWS)
+
+	// SPEC-08: Remote pause/resume enforce the EXACT same scoped RBAC & admin_pause_locked rules as local.
+	mux.HandleFunc("POST /v1/federation/pause", func(w http.ResponseWriter, r *http.Request) {
+		if !checkProto(w, r) {
+			return
+		}
+		pc, ok := cordis.Use[pauseseam.Controller](t.ctx, pauseseam.ServiceKey)
+		if !ok {
+			http.Error(w, "pause controller unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var req struct {
+			ScopeKey string `json:"scope_key"`
+			ActorID  string `json:"actor_id"`
+			Reason   string `json:"reason"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid pause request", http.StatusBadRequest)
+			return
+		}
+		sc, err := pc.Pause(req.ScopeKey, req.ActorID, req.Reason)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(sc)
+	})
+
+	mux.HandleFunc("POST /v1/federation/resume", func(w http.ResponseWriter, r *http.Request) {
+		if !checkProto(w, r) {
+			return
+		}
+		pc, ok := cordis.Use[pauseseam.Controller](t.ctx, pauseseam.ServiceKey)
+		if !ok {
+			http.Error(w, "pause controller unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		var req struct {
+			ScopeKey string `json:"scope_key"`
+			ActorID  string `json:"actor_id"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid resume request", http.StatusBadRequest)
+			return
+		}
+		if err := pc.Resume(req.ScopeKey, req.ActorID); err != nil {
+			http.Error(w, err.Error(), http.StatusForbidden)
+			return
+		}
+		drained := 0
+		if strings.HasPrefix(req.ScopeKey, "link:") {
+			rest := strings.TrimPrefix(req.ScopeKey, "link:")
+			rest = strings.ReplaceAll(rest, "->", ":")
+			if idx := strings.LastIndexByte(rest, ':'); idx > 0 {
+				drained, _ = t.handoffs.DrainPausedLink(rest[:idx], rest[idx+1:])
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"resumed": req.ScopeKey, "drained": drained})
 	})
 
 	mux.HandleFunc("POST /v1/federation/handoffs", func(w http.ResponseWriter, r *http.Request) {

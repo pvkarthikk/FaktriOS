@@ -49,6 +49,18 @@ func (s *service) Withdraw(originBay, handoffID, actorID, reason string) (wdseam
 	if err != nil || orig == nil {
 		return wdseam.Result{}, fmt.Errorf("handoff %q not found", handoffID)
 	}
+	// SPEC-04: svc_rollout:<bay> may only withdraw handoffs released by that exact <bay>.
+	if len(actorID) > len("svc_rollout:") && actorID[:len("svc_rollout:")] == "svc_rollout:" {
+		allowedBay := actorID[len("svc_rollout:"):]
+		if allowedBay != originBay || allowedBay != orig.Source.BayID {
+			_, _ = s.audit.Append(actorID, "service", "withdraw_denied_rollout_scope", handoffID, map[string]any{
+				"actor_bay":     allowedBay,
+				"claimed_bay":   originBay,
+				"actual_origin": orig.Source.BayID,
+			})
+			return wdseam.Result{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("S21: %s may only withdraw releases for bay %q, not %q", actorID, allowedBay, orig.Source.BayID))
+		}
+	}
 	// N11: ONLY the bay that released the handoff may withdraw it!
 	if originBay != orig.Source.BayID {
 		_, _ = s.audit.Append(actorID, "operator", "withdraw_denied_n11", handoffID, map[string]any{

@@ -1,0 +1,6 @@
+ALTER TABLE rollouts ADD COLUMN continue_on TEXT NOT NULL DEFAULT 'green-receipt';
+ALTER TABLE rollouts ADD COLUMN wave_timeout TEXT NOT NULL DEFAULT '24h';
+ALTER TABLE rollouts ADD COLUMN max_failed_explicit INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE rollout_waves ADD COLUMN soak TEXT NOT NULL DEFAULT '';
+ALTER TABLE rollout_waves ADD COLUMN started_at TEXT NOT NULL DEFAULT '';
+ALTER TABLE rollout_waves ADD COLUMN green_at TEXT NOT NULL DEFAULT '';

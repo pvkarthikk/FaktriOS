@@ -135,13 +135,13 @@ func TestPhase7_Keys_Ordering_ChatTaint_ConfigR12_RateLimit_Attest_Anchor_And_Un
 			Payload:         map[string]any{"v": seq},
 		}
 	}
-	if st1, _, err := tr.DeliverInboundHandoff("factory-b", mkEnv("ho_1_50", 1, 50)); err != nil || st1 != "accepted" {
+	if st1, _, err := tr.DeliverInboundHandoff("factory-b", mkEnv(hoseam.NewULID(), 1, 50)); err != nil || st1 != "accepted" {
 		t.Fatalf("AC-7.7 (1,50) want accepted, got %q (%v)", st1, err)
 	}
-	if st2, _, err := tr.DeliverInboundHandoff("factory-b", mkEnv("ho_1_49", 1, 49)); err != nil || st2 != "stale_ignored" {
+	if st2, _, err := tr.DeliverInboundHandoff("factory-b", mkEnv(hoseam.NewULID(), 1, 49)); err != nil || st2 != "stale_ignored" {
 		t.Fatalf("AC-7.7 (1,49) want stale_ignored, got %q (%v)", st2, err)
 	}
-	if st3, _, err := tr.DeliverInboundHandoff("factory-b", mkEnv("ho_2_1", 2, 1)); err != nil || st3 != "accepted" {
+	if st3, _, err := tr.DeliverInboundHandoff("factory-b", mkEnv(hoseam.NewULID(), 2, 1)); err != nil || st3 != "accepted" {
 		t.Fatalf("AC-7.7 post-restore (2,1) must supersede (1,50), got %q (%v)", st3, err)
 	}
 
@@ -150,7 +150,7 @@ func TestPhase7_Keys_Ordering_ChatTaint_ConfigR12_RateLimit_Attest_Anchor_And_Un
 	if err := rl.CheckSize(500); err == nil || !strings.Contains(err.Error(), "413") {
 		t.Fatalf("AC-7.10 expected 413 on oversized payload, got %v", err)
 	}
-	if _, _, err := tr.DeliverInboundHandoff("factory-b", mkEnv("ho_oversize", 2, 10)); err == nil || !strings.Contains(err.Error(), "413") {
+	if _, _, err := tr.DeliverInboundHandoff("factory-b", mkEnv(hoseam.NewULID(), 2, 10)); err == nil || !strings.Contains(err.Error(), "413") {
 		t.Fatalf("AC-7.10 expected 413 on oversized inbound handoff, got %v", err)
 	}
 	if err := rl.CheckDepth(4); err == nil {
@@ -158,9 +158,9 @@ func TestPhase7_Keys_Ordering_ChatTaint_ConfigR12_RateLimit_Attest_Anchor_And_Un
 	}
 	rl.Configure(2, 1<<20, 3)
 	rl.Reset()
-	_, _, _ = tr.DeliverInboundHandoff("factory-b", mkEnv("ho_2_2", 2, 2))
-	_, _, _ = tr.DeliverInboundHandoff("factory-b", mkEnv("ho_2_3", 2, 3))
-	if _, _, err := tr.DeliverInboundHandoff("factory-b", mkEnv("ho_2_4", 2, 4)); err == nil || !strings.Contains(err.Error(), "429") {
+	_, _, _ = tr.DeliverInboundHandoff("factory-b", mkEnv(hoseam.NewULID(), 2, 2))
+	_, _, _ = tr.DeliverInboundHandoff("factory-b", mkEnv(hoseam.NewULID(), 2, 3))
+	if _, _, err := tr.DeliverInboundHandoff("factory-b", mkEnv(hoseam.NewULID(), 2, 4)); err == nil || !strings.Contains(err.Error(), "429") {
 		t.Fatalf("AC-7.10 expected 429 on 3rd burst request, got %v", err)
 	}
 	rl.Configure(120, 1<<20, 5)

@@ -33,7 +33,7 @@ When a stage with `role: release` or `role: deploy` completes with exit status `
 3. **Secret leak check:** Compare all string values recursively against the Factory's active secret values for that Run (when `policy.redact_secrets` is `true`, which is default). **Hard-fail** emission if a secret value appears verbatim in a handoff payload — never silently emit a redacted token into a machine contract without alerting the operator.
 4. **Schema validation:** Validate `payload` against `outputs.<event>.schema` using JSON Schema Draft 2020-12 (`format` assertions enabled).
 5. **Canonicalize & hash:** Canonicalize `payload` using RFC 8785 (JCS) and compute lowercase hex `payload_sha256`.
-6. **Seal envelope:** Generate ULID `handoff_id`, deterministic `idempotency_key` (`<factory_id>:<bay_id>:<run_id>:<event>`), populate `source` (including `epoch` and monotonic `sequence`, R16), `contract`, and `provenance`, and attach a detached Ed25519 `signature` covering the canonical envelope excluding `signature` (**mandatory** for all cross-factory handoffs; optional for local same-factory handoffs, C3).
+6. **Seal envelope:** Generate canonical 26-character uppercase Crockford Base32 ULID `handoff_id` (`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`; persisted pre-ULID `ho_*` historical records remain readable and replayable without mutating `envelope_json`, while malformed IDs are rejected), deterministic `idempotency_key` (`<factory_id>:<bay_id>:<run_id>:<event>`), populate `source` (including `epoch` and monotonic `sequence`, R16), `contract`, and `provenance`, and attach a detached Ed25519 `signature` covering the canonical envelope excluding `signature` (**mandatory** for all cross-factory handoffs; optional for local same-factory handoffs, C3).
 7. **Atomic persist:** Insert the envelope into `handoffs` and fan-out delivery rows into `handoff_deliveries` in a single SQLite transaction.
 
 ---
@@ -72,7 +72,7 @@ See [examples/handoff-sample.json](../../examples/handoff-sample.json) for a com
 | Field | Required | Purpose |
 | --- | --- | --- |
 | `envelope_version` | Yes | Constant `"faktri.handoff/v1"`. |
-| `handoff_id` | Yes | Unique ULID for traceability and replay. |
+| `handoff_id` | Yes | Canonical 26-char uppercase Crockford Base32 ULID for new handoffs (`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`); historical persisted `ho_*` IDs remain readable/replayable unchanged. |
 | `idempotency_key` | Yes | `<factory_id>:<bay_id>:<run_id>:<event>` preventing duplicate side effects. |
 | `event` | Yes | `"release"`, `"deploy"`, or `"withdraw"` (F7). |
 | `target` | Remote | `{ factory_id, bay_id? }` bound under the signature preventing cross-peer misrouting (S7). |
@@ -180,7 +180,9 @@ CREATE TABLE handoff_deliveries (
   last_error        TEXT,
   triggered_run_id  TEXT,
   updated_at        TEXT NOT NULL,
-  UNIQUE (handoff_id, target_factory_id, target_bay_id)
+  -- Transport retries reuse the existing delivery row for (handoff_id, target_factory_id, target_bay_id);
+  -- explicit `faktri replay` allocates a new delivery_id row while rollups collapse by unique consumer.
+  UNIQUE (delivery_id)
 );
 
 -- Multi-upstream hydration cache (F3) + monotonic order tracking (S7, R16) — APPROVED & NON-WITHDRAWN ONLY (N3)
@@ -200,7 +202,7 @@ CREATE TABLE latest_handoffs (
 -- Immutable approval binding table (S1, S16, N2, N5, R1)
 CREATE TABLE approvals (
   approval_id       TEXT PRIMARY KEY,
-  subject_kind      TEXT NOT NULL CHECK (subject_kind IN ('handoff_delivery', 'stage_gate', 'env_promotion', 'protected_path_change', 'run_review')),
+  subject_kind      TEXT NOT NULL CHECK (subject_kind IN ('handoff_delivery', 'stage_gate', 'env_promotion', 'protected_path_change', 'run_review', 'change_set_review')),
   subject_ref       TEXT NOT NULL,
   bound_digest      TEXT NOT NULL,          -- SHA-256 binding exact payload/commit/manifest/diff shown to human approver
   status            TEXT NOT NULL CHECK (status IN ('pending', 'approved', 'rejected', 'superseded', 'expired')),
@@ -261,7 +263,8 @@ CREATE TABLE handoff_receipts (
   error_code         TEXT,
   receipt_json       TEXT NOT NULL,
   completed_at       TEXT NOT NULL,
-  UNIQUE (handoff_id, responder_factory, responder_bay)
+  -- Explicit replays record a new delivery_id and receipt attempt; rollups count the latest receipt per (responder_factory, responder_bay).
+  UNIQUE (handoff_id, delivery_id)
 );
 ```
 
@@ -335,7 +338,7 @@ One change that spans several bays (e.g., a provider API change plus its consume
 
 1. **Create:** `faktri changeset create --title "<t>" --bays payments-api,web-app` allocates `change_set.id` (`cs_<ulid>`) and queues one run per member bay (default `queue` mode, F21). Each member's `land` stage opens a PR on branch `faktri/<bay>/<cs-id>` carrying a `Faktri-Change-Set: <id>` trailer and cross-links the sibling PRs in its description (`provenance.change_set.linked_prs`).
 2. **Prepare (nothing merged yet):** Every member must reach `AWAITING_MERGE` with a passed `verify`. Pre-flight (G3) tests each dependent against the **provider PR head plus the other member heads**, so the set is validated together rather than one repo at a time.
-3. **One bundle review:** A `change_set_review` approval binds `bound_digest = SHA-256(cs_id || sorted(member run_review bound_digests))` (S16). Each member still needs an approver who holds a role **scoped to that bay** with no self-approval in `team` profile (N7); one human holding all scopes may approve the bundle in a single action (R1).
+3. **One bundle review:** A `change_set_review` approval binds `bound_digest = SHA-256(cs_id || sorted(member run_review bound_digests))` (S16). Each member still needs an approver who holds a role **scoped to that bay** with independent (non-self) approval in **both** `solo` and `team` profiles (N7); one human holding all scopes may approve the bundle in a single action (R1).
 4. **Merge in dependency order:** With `merge_order: dependency` the daemon topologically sorts members by `deps[]` (providers first) and merges one at a time using each bay's own landing credential (N21), waiting for platform checks and re-verifying the merge commit before moving on.
 5. **No release unless complete:** `release`/`deploy` stages of all members are held until **every** PR is merged. Handoffs then emit in dependency order with `provenance.change_set { id, position, total }`.
 

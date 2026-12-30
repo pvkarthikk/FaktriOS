@@ -109,6 +109,28 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 			return nil
 		},
 	})
+	rolloutCmd.AddCommand(&cobra.Command{
+		Use:   "continue <rollout-id>",
+		Short: "Advance a manual staged rollout to its next wave (operator+)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(c *cobra.Command, args []string) error {
+			actor, _, err := currentActor()
+			if err != nil {
+				return err
+			}
+			cfg, ok := rl.(rlseam.Configurer)
+			if !ok {
+				return fmt.Errorf("rollout engine does not support manual continue")
+			}
+			st, err := cfg.Continue(args[0], actor)
+			if err != nil {
+				return err
+			}
+			b, _ := json.MarshalIndent(st, "", "  ")
+			fmt.Fprintln(c.OutOrStdout(), string(b))
+			return nil
+		},
+	})
 
 	// 3. faktri promote <bay-id> [run-id|commit] --to <env> [--ref <commit-or-run>]
 	var toEnv, ref string

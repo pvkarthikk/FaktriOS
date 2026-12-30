@@ -62,7 +62,7 @@ Automated triggers (`cron`, `git`, `mode: auto` handoffs) and autonomous Manager
 | `svc_manager:<factory>[/<bay>]` | Read status/DAG/logs, draft proposals, request permitted operations within manager autonomy & taint lock (N10) | Shell/FS, secret values, `approver`/`admin` roles, policy/trust edits |
 | `svc_watcher:<bay>:<alias>` | Poll allowlisted external hosts (`allowed_external_watcher_hosts`) for unmanaged upstream versions and emit tainted `external-watch` handoffs (G4) | Any other bay/host, loopback/RFC 1918, approvals, config edits |
 | `svc_tracker:<bay>:<trigger>` | Receive verified tracker webhooks (or poll `allowed_tracker_hosts`) and start runs for that exact `<bay>`/`<trigger>`; post write-back comments (G11) | Any other bay/ticket, approvals, config edits |
-| `svc_rollout:<bay>` | Advance staged waves and emit `withdraw` for that bay's release when the daemon-computed threshold is crossed (G7) | Releasing, deploying, approving, any other bay |
+| `svc_rollout:<bay>` | Emit `withdraw` for that bay's release only when the daemon-computed threshold is crossed (the daemon itself advances staged waves) (G7) | Advancing waves, releasing, deploying, approving, any other bay |
 | `svc_changeset:<id>` | Sequence the merges of an already-approved change set in dependency order using each bay's landing credential (G6) | Approving, merging unapproved PRs, adding members |
 
 Service identities are stored in `principals` with `kind = 'service'`, can **never** hold `approver` or `admin` roles, and are logged in `audit_events` under their exact service ID (never disguised as a human principal).

@@ -27,12 +27,19 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	reg, _ := cordis.MustUse[cliseam.Registry](ctx, cliseam.ServiceKey)
 	hb, _ := cordis.MustUse[hoseam.Bus](ctx, hoseam.ServiceKey)
 
+	var replayBay string
 	replayCmd := &cobra.Command{
 		Use:   "replay <handoff-id>",
 		Short: "Re-dispatch an immutable handoff envelope to subscribed dependent bays",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
-			dels, err := hb.Replay(args[0])
+			var dels []hoseam.Delivery
+			var err error
+			if replayBay != "" {
+				dels, err = hb.DeliverToBays(args[0], []string{replayBay})
+			} else {
+				dels, err = hb.Replay(args[0])
+			}
 			if err != nil {
 				return err
 			}
@@ -45,6 +52,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 			return nil
 		},
 	}
+	replayCmd.Flags().StringVar(&replayBay, "bay", "", "Replay delivery to a single dependent bay")
 
 	handoffsCmd := &cobra.Command{
 		Use:   "handoffs [bay-id]",

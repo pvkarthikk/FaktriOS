@@ -18,7 +18,7 @@ Unknown top-level keys are rejected (`additionalProperties: false`) so typos are
 | `deps` | `Dependency[]` | No | Upstream Provider Bays (local or `<factory>/<bay>`) whose events notify this Bay. |
 | `deps_sync` | `object` | No | Multi-upstream sync strategy (`any` with latest-handoff hydration, or `all` barrier) (F3). |
 | `inputs` | `object` (JSON Schema) | No | Schema validating inputs supplied on manual or channel-triggered runs. |
-| `outputs` | `{ release?, deploy? }` | No | Typed output contracts emitted when `release` or `deploy` stages finish. |
+| `outputs` | `{ release?, deploy?, withdraw? }` | No | Typed output contracts emitted when `release` or `deploy` stages finish; `withdraw` contracts (`outputs.withdraw`) are emitted by `faktri withdraw`. |
 | `flow` | `Stage[]` | Yes | Non-empty DAG of stages executed for each Run. |
 | `environments` | `Environment[]` | No | Named deployment targets and staging-to-production promotion gates (F12). |
 | `budget` | `object` | No | Bay-level per-run (`max_tokens`, `max_usd`) and per-day (`max_daily_tokens`, `max_daily_usd`, `on_exceed`) spend caps (F13). |

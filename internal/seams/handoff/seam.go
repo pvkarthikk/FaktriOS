@@ -4,10 +4,13 @@ package handoff
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/json"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf16"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
@@ -98,8 +101,21 @@ type MigrationChange struct {
 }
 
 type Provenance struct {
-	TriggerType string `json:"trigger_type,omitempty"`
-	Trace       *Trace `json:"trace,omitempty"`
+	TriggerType string    `json:"trigger_type,omitempty"`
+	Approver    *Approver `json:"approver,omitempty"`
+	Trace       *Trace    `json:"trace,omitempty"`
+}
+
+// Approver binds the producer's human approval decision before envelope sealing (SPEC-11).
+type Approver struct {
+	PrincipalID    string `json:"principal_id"`
+	DisplayName    string `json:"display_name,omitempty"`
+	Role           string `json:"role"`
+	AuthMethod     string `json:"auth_method"`
+	ApprovedAt     string `json:"approved_at"`
+	ApprovalID     string `json:"approval_id"`
+	ApprovedDigest string `json:"approved_digest"`
+	SelfApproved   bool   `json:"self_approved,omitempty"`
 }
 
 type Trace struct {
@@ -131,6 +147,7 @@ type EmitRequest struct {
 	Payload             map[string]any
 	MigrationBrief      *MigrationBrief
 	TriggerType         string
+	Approver            *Approver
 	DeferDelivery       bool
 }
 
@@ -369,4 +386,65 @@ func writeCanonical(buf *bytes.Buffer, v any) error {
 		buf.Write(b)
 	}
 	return nil
+}
+
+const crockfordBase32 = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+var (
+	ulidRegex         = regexp.MustCompile(`^[0-7][0-9A-HJKMNP-TV-Z]{25}$`)
+	legacyHandoffRe   = regexp.MustCompile(`^ho_[A-Za-z0-9_-]+$`)
+)
+
+// NewULID generates a canonical 26-character uppercase Crockford Base32 ULID
+// (48-bit Unix millisecond timestamp + 80 bits of cryptographic randomness).
+func NewULID() string {
+	var raw [16]byte
+	ms := uint64(time.Now().UnixMilli())
+	raw[0] = byte(ms >> 40)
+	raw[1] = byte(ms >> 32)
+	raw[2] = byte(ms >> 24)
+	raw[3] = byte(ms >> 16)
+	raw[4] = byte(ms >> 8)
+	raw[5] = byte(ms)
+	_, _ = rand.Read(raw[6:])
+
+	var out [26]byte
+	out[0] = crockfordBase32[(raw[0]&224)>>5]
+	out[1] = crockfordBase32[raw[0]&31]
+	out[2] = crockfordBase32[(raw[1]&248)>>3]
+	out[3] = crockfordBase32[((raw[1]&7)<<2)|((raw[2]&192)>>6)]
+	out[4] = crockfordBase32[(raw[2]&62)>>1]
+	out[5] = crockfordBase32[((raw[2]&1)<<4)|((raw[3]&240)>>4)]
+	out[6] = crockfordBase32[((raw[3]&15)<<1)|((raw[4]&128)>>7)]
+	out[7] = crockfordBase32[(raw[4]&124)>>2]
+	out[8] = crockfordBase32[((raw[4]&3)<<3)|((raw[5]&224)>>5)]
+	out[9] = crockfordBase32[raw[5]&31]
+	out[10] = crockfordBase32[(raw[6]&248)>>3]
+	out[11] = crockfordBase32[((raw[6]&7)<<2)|((raw[7]&192)>>6)]
+	out[12] = crockfordBase32[(raw[7]&62)>>1]
+	out[13] = crockfordBase32[((raw[7]&1)<<4)|((raw[8]&240)>>4)]
+	out[14] = crockfordBase32[((raw[8]&15)<<1)|((raw[9]&128)>>7)]
+	out[15] = crockfordBase32[(raw[9]&124)>>2]
+	out[16] = crockfordBase32[((raw[9]&3)<<3)|((raw[10]&224)>>5)]
+	out[17] = crockfordBase32[raw[10]&31]
+	out[18] = crockfordBase32[(raw[11]&248)>>3]
+	out[19] = crockfordBase32[((raw[11]&7)<<2)|((raw[12]&192)>>6)]
+	out[20] = crockfordBase32[(raw[12]&62)>>1]
+	out[21] = crockfordBase32[((raw[12]&1)<<4)|((raw[13]&240)>>4)]
+	out[22] = crockfordBase32[((raw[13]&15)<<1)|((raw[14]&128)>>7)]
+	out[23] = crockfordBase32[(raw[14]&124)>>2]
+	out[24] = crockfordBase32[((raw[14]&3)<<3)|((raw[15]&224)>>5)]
+	out[25] = crockfordBase32[raw[15]&31]
+	return string(out[:])
+}
+
+// IsValidULID reports whether id is a canonical 26-character uppercase Crockford Base32 ULID.
+func IsValidULID(id string) bool {
+	return ulidRegex.MatchString(id)
+}
+
+// IsLegacyHandoffID reports whether id matches the pre-ULID persisted format (ho_*)
+// retained solely for reading and replaying historical ledger records (SPEC-10).
+func IsLegacyHandoffID(id string) bool {
+	return legacyHandoffRe.MatchString(id)
 }

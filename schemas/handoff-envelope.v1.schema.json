@@ -21,8 +21,8 @@
     },
     "handoff_id": {
       "type": "string",
-      "minLength": 1,
-      "description": "Globally unique ULID/UUID identifying this emitted handoff record."
+      "pattern": "^[0-7][0-9A-HJKMNP-TV-Z]{25}$",
+      "description": "Globally unique canonical 26-char uppercase Crockford Base32 ULID identifying this emitted handoff record. Persisted pre-ULID historical ho_* envelopes remain readable and replayable without mutating envelope_json."
     },
     "idempotency_key": {
       "type": "string",
@@ -334,7 +334,7 @@
         "approver": {
           "type": "object",
           "additionalProperties": false,
-          "required": ["principal_id", "role", "auth_method", "approved_at"],
+          "required": ["principal_id", "role", "auth_method", "approved_at", "approval_id", "approved_digest"],
           "description": "Authenticated human principal who approved the release/gate stage (never free text).",
           "properties": {
             "principal_id": {

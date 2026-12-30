@@ -146,6 +146,32 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 					break
 				}
 			}
+			if p.Run.ApprovalID != "" {
+				if ap, ok := cordis.Use[appseam.Service](b.ctx, appseam.ServiceKey); ok {
+					if a, aErr := ap.Get(p.Run.ApprovalID); aErr == nil && a != nil && a.Status == "approved" {
+						dig := strings.TrimPrefix(a.BoundDigest, "sha256:")
+						role := a.ApproverRole
+						if role == "" {
+							role = "approver"
+						}
+						authMethod := a.AuthMethod
+						if authMethod == "" {
+							authMethod = "cli-session"
+						}
+						if len(dig) == 64 && authMethod != "mcp-session" {
+							emitReq.Approver = &hoseam.Approver{
+								PrincipalID:    a.DecidedBy,
+								Role:           role,
+								AuthMethod:     authMethod,
+								ApprovedAt:     a.DecidedAt,
+								ApprovalID:     a.ID,
+								ApprovedDigest: dig,
+								SelfApproved:   a.SelfApproved,
+							}
+						}
+					}
+				}
+			}
 			env, _, err := b.Emit(emitReq)
 			if err != nil {
 				return p, err
@@ -273,12 +299,25 @@ func (b *bus) Emit(req hoseam.EmitRequest) (hoseam.Envelope, []hoseam.Delivery, 
 		}
 	}
 
-	hid := newID("ho")
+	hid := hoseam.NewULID()
 	sum := sha256.Sum256(payloadBytes)
 
 	trigger := normalizeEnvelopeTriggerType(req.TriggerType)
 	if req.External {
 		trigger = "external-watch"
+	}
+
+	if req.Approver != nil {
+		dig := strings.TrimPrefix(req.Approver.ApprovedDigest, "sha256:")
+		if req.Approver.ApprovalID == "" || len(dig) != 64 || !isHexString(dig) {
+			return hoseam.Envelope{}, nil, fmt.Errorf("SPEC-11: provenance.approver requires both approval_id and 64-hex approved_digest before sealing")
+		}
+		if req.Approver.AuthMethod == "mcp-session" {
+			return hoseam.Envelope{}, nil, fmt.Errorf("N2/SPEC-11: mcp-session cannot sign provenance.approver")
+		}
+		cp := *req.Approver
+		cp.ApprovedDigest = strings.ToLower(dig)
+		req.Approver = &cp
 	}
 
 	env := hoseam.Envelope{
@@ -309,6 +348,7 @@ func (b *bus) Emit(req hoseam.EmitRequest) (hoseam.Envelope, []hoseam.Delivery, 
 		MigrationBrief: req.MigrationBrief,
 		Provenance: &hoseam.Provenance{
 			TriggerType: trigger,
+			Approver:    req.Approver,
 			Trace: &hoseam.Trace{
 				TraceID: traceseam.TraceIDFor(rootID),
 			},
@@ -392,6 +432,19 @@ func (b *bus) ingest(env hoseam.Envelope, tainted, allowReplay, deferDelivery bo
 	if err != nil {
 		return nil, err
 	}
+	// SPEC-10: New handoff IDs must be canonical ULIDs. Historical ho_* records already
+	// persisted in SQLite remain readable/replayable when allowReplay is true.
+	if !hoseam.IsValidULID(env.HandoffID) {
+		if allowReplay && hoseam.IsLegacyHandoffID(env.HandoffID) {
+			var persisted int
+			_ = db.QueryRow(`SELECT COUNT(1) FROM handoff_envelopes WHERE handoff_id = ?`, env.HandoffID).Scan(&persisted)
+			if persisted == 0 {
+				return nil, fmt.Errorf("SPEC-10: legacy handoff_id %q is not a persisted historical record", env.HandoffID)
+			}
+		} else {
+			return nil, fmt.Errorf("SPEC-10: invalid handoff_id %q (expected 26-char canonical ULID)", env.HandoffID)
+		}
+	}
 	// P0.5: Idempotent delivery — duplicate handoff_id or idempotency_key returns existing deliveries without spawning new runs!
 	if !allowReplay {
 		var existingID string
@@ -399,6 +452,23 @@ func (b *bus) ingest(env hoseam.Envelope, tainted, allowReplay, deferDelivery bo
 			env.HandoffID, env.IdempotencyKey).Scan(&existingID)
 		if existingID != "" {
 			return b.Deliveries(existingID)
+		}
+	}
+
+	// SPEC-07 / N11: Validate withdraw origin BEFORE persisting or fanning out.
+	if env.Event == "withdraw" && env.SupersedesHandoffID != "" {
+		if orig, err := b.Get(env.SupersedesHandoffID); err == nil && orig != nil {
+			if orig.Source.BayID != env.Source.BayID || (orig.Source.FactoryID != "" && env.Source.FactoryID != "" && orig.Source.FactoryID != env.Source.FactoryID) {
+				_, _ = b.audit.Append("svc_handoff", "service", "withdraw_origin_mismatch", env.SupersedesHandoffID, map[string]any{
+					"withdraw_handoff_id": env.HandoffID,
+					"claimed_factory":     env.Source.FactoryID,
+					"claimed_bay":         env.Source.BayID,
+					"actual_factory":      orig.Source.FactoryID,
+					"actual_bay":          orig.Source.BayID,
+				})
+				return nil, fmt.Errorf("403 withdraw_origin_mismatch: %s/%s cannot withdraw %s emitted by %s/%s",
+					env.Source.FactoryID, env.Source.BayID, env.SupersedesHandoffID, orig.Source.FactoryID, orig.Source.BayID)
+			}
 		}
 	}
 
@@ -423,8 +493,23 @@ func (b *bus) ingest(env hoseam.Envelope, tainted, allowReplay, deferDelivery bo
 	}
 
 	if env.Event == "withdraw" && env.SupersedesHandoffID != "" {
-		if orig, err := b.Get(env.SupersedesHandoffID); err == nil && orig != nil && orig.Source.BayID == env.Source.BayID && orig.Source.FactoryID == env.Source.FactoryID {
-			_ = b.MarkWithdrawn(env.SupersedesHandoffID)
+		_ = b.MarkWithdrawn(env.SupersedesHandoffID)
+		// Q3 / SPEC-07: Cancel any queued/non-terminal runs triggered by the withdrawn handoff.
+		rows, qErr := db.Query(`SELECT id FROM runs WHERE handoff_id = ? AND status NOT IN ('completed', 'failed', 'canceled', 'rejected')`, env.SupersedesHandoffID)
+		if qErr == nil {
+			var runIDs []string
+			for rows.Next() {
+				var rid string
+				if rows.Scan(&rid) == nil {
+					runIDs = append(runIDs, rid)
+				}
+			}
+			_ = rows.Close()
+			if eng, ok := cordis.Use[engseam.Scheduler](b.ctx, engseam.ServiceKey); ok {
+				for _, rid := range runIDs {
+					_ = eng.Cancel(rid, "handoff_withdrawn")
+				}
+			}
 		}
 	}
 
@@ -600,8 +685,12 @@ func (b *bus) deliverOne(targetBay string, m mseam.Manifest, dep mseam.Dependenc
 		}
 	}
 
-	// F5/N14: Check link/bay/factory pause scope.
-	if paused, _ := b.pause.IsLinkPaused(env.Source.BayID, targetBay); paused != nil {
+	// F5/N14 / SPEC-08: Check link/bay/factory pause scope (supports both factory/bay and bare bay keys).
+	linkProvider := env.Source.BayID
+	if env.Source.FactoryID != "" && env.Source.FactoryID != "local-factory" {
+		linkProvider = env.Source.FactoryID + "/" + env.Source.BayID
+	}
+	if paused, _ := b.pause.IsLinkPaused(linkProvider, targetBay); paused != nil {
 		del.Status = "paused_queued"
 		b.insertDelivery(del)
 		return del, false
@@ -634,14 +723,19 @@ func (b *bus) deliverOne(targetBay string, m mseam.Manifest, dep mseam.Dependenc
 		return del, false
 	}
 
-	// P1.16 / Item 08: Update per-consumer latest handoff for accepted auto release/deploy delivery (never withdraw).
+	// P1.16 / Item 08 / SPEC-07: Update per-consumer latest handoff for accepted auto release/deploy delivery (never withdraw),
+	// enforcing monotonic (epoch, sequence) ordering for release/deploy only.
 	if env.Event != "withdraw" {
-		b.setConsumerLatest(targetBay, env.Source.BayID, env.HandoffID)
+		if stale := b.setConsumerLatestSeq(targetBay, env.Source.BayID, env.HandoffID, env.Source.Epoch, env.Source.Sequence, ""); stale {
+			del.Status = "stale_ignored"
+			b.insertDelivery(del)
+			return del, false
+		}
 	}
 
-	// F3 / P1.16: deps_sync: all waits until every required/wait_for upstream bay has a fresh handoff for this consumer.
+	// F3 / P1.16 / SPEC-03: deps_sync: all waits until every required/wait_for upstream bay has a fresh accepted non-withdrawn handoff.
 	var siblings map[string]*hoseam.Envelope
-	if m.DepsSync != nil && m.DepsSync.Strategy == "all" {
+	if env.Event != "withdraw" && m.DepsSync != nil && m.DepsSync.Strategy == "all" {
 		ready, sibs := b.checkConsumerSync(targetBay, m, env)
 		if !ready {
 			del.Status = "waiting_sync"
@@ -791,17 +885,44 @@ func (b *bus) ApproveDelivery(deliveryID, actorID string) (hoseam.Delivery, erro
 	if err != nil || env == nil {
 		return hoseam.Delivery{}, fmt.Errorf("handoff %q not found", del.HandoffID)
 	}
+	// SPEC-03: Withdrawn handoff cannot be accepted or satisfy deps_sync.
+	if b.IsWithdrawn(del.HandoffID) {
+		del.Status = "withdrawn"
+		_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'withdrawn' WHERE id = ?`, del.ID)
+		return del, fmt.Errorf("handoff %s was withdrawn", del.HandoffID)
+	}
 	m, depCfg, _ := b.findDepConfig(del.TargetBayID, env.Source.BayID, env.Event)
-	// P1.14 / N3: Now that approved, update per-consumer and global latest_handoffs and dispatch preserving dep map!
-	b.setConsumerLatest(del.TargetBayID, env.Source.BayID, env.HandoffID)
-	b.setLatest(env.Source.BayID, env.HandoffID)
-	runID, err := b.dispatchDependentRun(del.TargetBayID, m, depCfg, *env, nil)
+	// P1.14 / N3 / SPEC-07 / SPEC-11: Now that approved, update per-consumer latest (storing approval_id separately;
+	// envelope_json stays byte-identical!) and check deps_sync: all barrier BEFORE dispatching.
+	if env.Event != "withdraw" {
+		if stale := b.setConsumerLatestSeq(del.TargetBayID, env.Source.BayID, env.HandoffID, env.Source.Epoch, env.Source.Sequence, del.ApprovalID); stale {
+			del.Status = "stale_ignored"
+			_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'stale_ignored' WHERE id = ?`, del.ID)
+			return del, nil
+		}
+		b.setLatest(env.Source.BayID, env.HandoffID)
+	}
+	var siblings map[string]*hoseam.Envelope
+	if env.Event != "withdraw" && m.DepsSync != nil && m.DepsSync.Strategy == "all" {
+		ready, sibs := b.checkConsumerSync(del.TargetBayID, m, *env)
+		if !ready {
+			del.Status = "waiting_sync"
+			_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'waiting_sync' WHERE id = ?`, del.ID)
+			_, _ = b.audit.Append(actorID, "approver", "handoff_delivery_approved_waiting_sync", del.ID, map[string]any{"handoff_id": del.HandoffID, "approval_id": del.ApprovalID})
+			return del, nil
+		}
+		siblings = sibs
+	}
+	runID, err := b.dispatchDependentRun(del.TargetBayID, m, depCfg, *env, siblings)
 	if err != nil {
 		return del, err
 	}
 	del.Status = "delivered"
 	del.RunID = runID
 	_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'delivered', run_id = ? WHERE id = ?`, runID, del.ID)
+	if siblings != nil {
+		b.markWaitingSyncReleased(del.TargetBayID, runID)
+	}
 	_, _ = b.audit.Append(actorID, "approver", "handoff_delivery_approved", del.ID, map[string]any{"handoff_id": del.HandoffID, "run_id": runID, "approval_id": del.ApprovalID})
 	return del, nil
 }
@@ -899,9 +1020,12 @@ func (b *bus) DrainPausedLink(providerBayID, consumerBayID string) (int, error) 
 			drained++
 		default:
 			if env.Event != "withdraw" {
-				b.setConsumerLatest(it.target, env.Source.BayID, env.HandoffID)
+				if stale := b.setConsumerLatestSeq(it.target, env.Source.BayID, env.HandoffID, env.Source.Epoch, env.Source.Sequence, ""); stale {
+					_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'stale_ignored', mode = 'auto' WHERE id = ?`, it.id)
+					continue
+				}
 			}
-			if m.DepsSync != nil && m.DepsSync.Strategy == "all" {
+			if env.Event != "withdraw" && m.DepsSync != nil && m.DepsSync.Strategy == "all" {
 				ready, sibs := b.checkConsumerSync(it.target, m, *env)
 				if !ready {
 					_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'waiting_sync', mode = 'auto' WHERE id = ?`, it.id)
@@ -910,6 +1034,7 @@ func (b *bus) DrainPausedLink(providerBayID, consumerBayID string) (int, error) 
 				runID, err := b.dispatchDependentRun(it.target, m, depCfg, *env, sibs)
 				if err == nil {
 					_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'delivered', mode = 'auto', run_id = ? WHERE id = ?`, runID, it.id)
+					b.markWaitingSyncReleased(it.target, runID)
 					drained++
 				}
 				continue
@@ -929,7 +1054,13 @@ func (b *bus) Replay(handoffID string) ([]hoseam.Delivery, error) {
 	if err != nil || env == nil {
 		return nil, fmt.Errorf("handoff %q not found", handoffID)
 	}
-	return b.ingest(*env, env.Source.External, true, false)
+	dels, err := b.ingest(*env, env.Source.External, true, false)
+	if err == nil {
+		_, _ = b.audit.Append("svc_handoff", "service", "handoff_replayed", handoffID, map[string]any{
+			"delivery_count": len(dels),
+		})
+	}
+	return dels, err
 }
 
 func (b *bus) Get(handoffID string) (*hoseam.Envelope, error) {
@@ -1133,11 +1264,44 @@ func (b *bus) setLatest(providerBayID, handoffID string) {
 }
 
 func (b *bus) setConsumerLatest(consumerBayID, providerBayID, handoffID string) {
-	if db, err := b.store.DB(); err == nil {
-		_, _ = db.Exec(`INSERT INTO consumer_latest_handoffs (consumer_bay_id, provider_bay_id, handoff_id, updated_at) VALUES (?, ?, ?, ?)
-			ON CONFLICT(consumer_bay_id, provider_bay_id) DO UPDATE SET handoff_id=excluded.handoff_id, updated_at=excluded.updated_at`,
-			consumerBayID, providerBayID, handoffID, time.Now().UTC().Format(time.RFC3339))
+	b.setConsumerLatestSeq(consumerBayID, providerBayID, handoffID, 0, 0, "")
+}
+
+// setConsumerLatestSeq updates consumer_latest_handoffs for release/deploy only when (epoch, sequence)
+// is not older than the currently accepted entry. Returns true if the incoming envelope was stale.
+func (b *bus) setConsumerLatestSeq(consumerBayID, providerBayID, handoffID string, epoch int, seq int64, approvalID string) bool {
+	db, err := b.store.DB()
+	if err != nil {
+		return false
 	}
+	if epoch > 0 || seq > 0 {
+		var curEpoch int
+		var curSeq int64
+		var curID string
+		if qErr := db.QueryRow(`SELECT handoff_id, last_accepted_epoch, last_accepted_sequence FROM consumer_latest_handoffs WHERE consumer_bay_id = ? AND provider_bay_id = ?`,
+			consumerBayID, providerBayID).Scan(&curID, &curEpoch, &curSeq); qErr == nil && curID != "" && curID != handoffID {
+			if curEpoch > 0 || curSeq > 0 {
+				if epoch < curEpoch || (epoch == curEpoch && seq < curSeq) {
+					return true
+				}
+			}
+		}
+	}
+	_, _ = db.Exec(`INSERT INTO consumer_latest_handoffs (consumer_bay_id, provider_bay_id, handoff_id, last_accepted_epoch, last_accepted_sequence, approval_id, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(consumer_bay_id, provider_bay_id) DO UPDATE SET handoff_id=excluded.handoff_id, last_accepted_epoch=excluded.last_accepted_epoch, last_accepted_sequence=excluded.last_accepted_sequence, approval_id=excluded.approval_id, updated_at=excluded.updated_at`,
+		consumerBayID, providerBayID, handoffID, epoch, seq, approvalID, time.Now().UTC().Format(time.RFC3339))
+	return false
+}
+
+func isHexString(s string) bool {
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 func (b *bus) insertDelivery(d hoseam.Delivery) {
@@ -1179,19 +1343,30 @@ func (b *bus) checkConsumerSync(consumerBayID string, m mseam.Manifest, triggerE
 
 	sibs := make(map[string]*hoseam.Envelope, len(m.Deps))
 	for _, d := range m.Deps {
-		if d.Bay == "" {
+		key := d.Bay
+		if key == "" {
+			key = d.Alias
+		}
+		if key == "" {
 			continue
 		}
 		isRequired := d.Required == nil || *d.Required
 		if len(waitSet) > 0 {
 			isRequired = waitSet[d.Alias] || waitSet[d.Bay]
 		}
+		// SPEC-03: Notify-only deps never satisfy the all-sync barrier.
+		if d.EffectiveMode(triggerEnv.Event) == "notify" {
+			if isRequired {
+				return false, nil
+			}
+			continue
+		}
 		var env *hoseam.Envelope
-		if d.Bay == triggerEnv.Source.BayID {
+		if key == triggerEnv.Source.BayID {
 			cp := triggerEnv
 			env = &cp
 		} else {
-			env, _ = b.LatestForConsumer(consumerBayID, d.Bay)
+			env, _ = b.LatestForConsumer(consumerBayID, key)
 		}
 		if env == nil || b.IsWithdrawn(env.HandoffID) {
 			if isRequired {
@@ -1207,7 +1382,7 @@ func (b *bus) checkConsumerSync(consumerBayID string, m mseam.Manifest, triggerE
 				continue
 			}
 		}
-		sibs[d.Bay] = env
+		sibs[key] = env
 	}
 	return true, sibs
 }

@@ -206,28 +206,68 @@ func (l *ledger) Rollup(handoffID string) (rcseam.Rollup, error) {
 	if err != nil {
 		return rcseam.Rollup{}, err
 	}
-	defer rows.Close()
-
-	ru := rcseam.Rollup{HandoffID: handoffID}
+	var allReceipts []rcseam.Receipt
 	for rows.Next() {
 		var raw string
 		if rows.Scan(&raw) == nil {
 			var r rcseam.Receipt
 			if json.Unmarshal([]byte(raw), &r) == nil {
-				ru.Receipts = append(ru.Receipts, r)
-				if r.Outcome == "succeeded" {
-					ru.Succeeded++
-				} else if r.Outcome == "failed" || r.Outcome == "rejected" || r.Outcome == "schema_mismatch" {
-					ru.Failed++
-				}
+				allReceipts = append(allReceipts, r)
 			}
 		}
 	}
+	_ = rows.Close()
+	if err := rows.Err(); err != nil {
+		return rcseam.Rollup{}, err
+	}
+
+	// Collapse counts by unique consumer (responder_factory_id, responder_bay_id), using the latest attempt per consumer.
+	latestByConsumer := make(map[string]rcseam.Receipt)
+	consumerOrder := make([]string, 0)
+	for _, r := range allReceipts {
+		fid := r.Responder.FactoryID
+		if fid == "" {
+			fid = "local-factory"
+		}
+		key := fid + "/" + r.Responder.BayID
+		if _, seen := latestByConsumer[key]; !seen {
+			consumerOrder = append(consumerOrder, key)
+		}
+		latestByConsumer[key] = r
+	}
+
+	ru := rcseam.Rollup{HandoffID: handoffID, Receipts: allReceipts}
+	for _, key := range consumerOrder {
+		r := latestByConsumer[key]
+		switch r.Outcome {
+		case "succeeded":
+			ru.Succeeded++
+		case "failed", "rejected", "schema_mismatch", "rolled_back":
+			ru.Failed++
+		}
+	}
+
 	dels, _ := l.handoffs.Deliveries(handoffID)
-	ru.Total = len(ru.Receipts)
-	if len(dels) > ru.Total {
-		ru.Total = len(dels)
-		ru.Pending = ru.Total - len(ru.Receipts)
+	distinctTargets := make(map[string]bool)
+	for _, d := range dels {
+		// Delivery.TargetBayID may already be "factory/bay" for remote deliveries or bare bay_id for local.
+		t := d.TargetBayID
+		if t == "" {
+			continue
+		}
+		key := t
+		if !strings.Contains(t, "/") {
+			key = "local-factory/" + t
+		}
+		distinctTargets[key] = true
+	}
+	ru.Total = len(consumerOrder)
+	if len(distinctTargets) > ru.Total {
+		ru.Total = len(distinctTargets)
+	}
+	completed := ru.Succeeded + ru.Failed
+	if ru.Total > completed {
+		ru.Pending = ru.Total - completed
 	}
 	ru.Summary = fmt.Sprintf("%d of %d dependents green", ru.Succeeded, ru.Total)
 	return ru, nil

@@ -77,7 +77,7 @@ Extend `local-daemon` with typed multi-bay delivery, zero-secret pre-flight, res
 - [ ] **AC-4.5 (`F5`, `N14`):** `pause --link` queues as `paused_queued`; `resume` drains FIFO.
 - [ ] **AC-4.6 (`G2`):** All 4 adapters (`openapi`, `protobuf`, `graphql`, `ts-types`) pass additive (`0`) and breaking (`3`) tests.
 - [ ] **AC-4.7 (`G4`):** `deps[].external` watcher synthesizes `tainted: true` handoff envelope.
-- [ ] **AC-4.8 (`F13`, `G10`):** Exceeding `max_daily_usd` pauses bay; `faktri trace` prints trigger→receipt tree.
+- [ ] **AC-4.8 (`F13`, `G10`):** Exceeding `max_daily_usd` with `on_exceed: pause-bay` (explicitly set; the default `cancel` cancels only the Run and does NOT pause the Bay, and `notify` neither cancels nor pauses) pauses the bay; `faktri trace` prints trigger→receipt tree.
 - [ ] **AC-4.9 (`B9`, `B11`):** `cron`/`git` triggers fire obeying `ignore_faktri_commits`; `faktri replay` re-dispatches immutable envelope.
 
 ### Security & Governance (Negative Tests)

@@ -218,7 +218,7 @@ Each trigger configured in `bay.triggers[]` emits a normalized `TriggerEvent` to
 | `cron` | Built-in daemon scheduler (UTC or configured TZ) | `schedule` |
 | `slack` / `discord` / `telegram` | Bot webhook or Socket Mode/long-poll adapter (no public port required) | `mention`, `command`, `approval_action` |
 | `github-issue` / `jira` / `linear` | Signed tracker webhook or polling fallback (G11, see 7.1.1) | `labeled`, `assigned`, `issue_transitioned`, `status_changed` |
-| `bay-handoff` | Internal ledger dispatch or remote federation endpoint | `release`, `deploy` (wired via `deps[]`) |
+| `bay-handoff` | Internal ledger dispatch or remote federation endpoint | `release`, `deploy`, `withdraw` (wired via `deps[]`) |
 
 If `bay.inputs` is defined, non-handoff trigger payloads are validated against `bay.inputs` before queueing the Run. Trigger payloads are written to read-only `.faktri/run-context/inputs.json` and **never** pasted into `command` or `prompt` (S2).
 

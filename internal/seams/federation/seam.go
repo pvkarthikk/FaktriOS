@@ -3,6 +3,9 @@ package federation
 
 import (
 	"crypto/ed25519"
+	"errors"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
@@ -109,9 +112,110 @@ type Transport interface {
 
 // Peer health thresholds (spec 05 §health).
 const (
-	HealthDegradedAfter = 45 * time.Second
-	HealthOfflineAfter  = 120 * time.Second
+	HealthDegradedAfter         = 45 * time.Second
+	HealthOfflineAfter          = 120 * time.Second
+	BootstrapProtocol           = "faktri.fed/1"
+	WSCloseIncompatibleProtocol = 4002
 )
+
+// Hello is exchanged over bootstrap protocol faktri.fed/1 for REST and WebSocket negotiation (SPEC-09).
+type Hello struct {
+	FactoryID        string   `json:"factory_id,omitempty"`
+	ProtocolVersions []string `json:"protocol_versions"`
+	EnvelopeVersions []string `json:"envelope_versions,omitempty"`
+	ReceiptVersions  []string `json:"receipt_versions,omitempty"`
+	Capabilities     []string `json:"capabilities,omitempty"`
+}
+
+// HelloAck carries the highest mutually supported versions selected during negotiation (SPEC-09).
+type HelloAck struct {
+	FactoryID        string   `json:"factory_id,omitempty"`
+	ProtocolVersion  string   `json:"protocol_version"`
+	EnvelopeVersion  string   `json:"envelope_version,omitempty"`
+	ReceiptVersion   string   `json:"receipt_version,omitempty"`
+	Capabilities     []string `json:"capabilities,omitempty"`
+	SupportedVersion []string `json:"supported_versions,omitempty"`
+}
+
+// NegotiateHello selects the highest shared numeric version for protocol, envelope, and receipt
+// plus intersecting capabilities. Returns an error when protocol_versions have no exact overlap.
+func NegotiateHello(local, remote Hello) (HelloAck, error) {
+	proto, ok := highestSharedVersion(local.ProtocolVersions, remote.ProtocolVersions)
+	if !ok {
+		return HelloAck{SupportedVersion: local.ProtocolVersions}, ErrIncompatibleProtocol
+	}
+	envVer, _ := highestSharedVersion(local.EnvelopeVersions, remote.EnvelopeVersions)
+	rcptVer, _ := highestSharedVersion(local.ReceiptVersions, remote.ReceiptVersions)
+	return HelloAck{
+		FactoryID:        local.FactoryID,
+		ProtocolVersion:  proto,
+		EnvelopeVersion:  envVer,
+		ReceiptVersion:   rcptVer,
+		Capabilities:     intersectStrings(local.Capabilities, remote.Capabilities),
+		SupportedVersion: local.ProtocolVersions,
+	}, nil
+}
+
+// ErrIncompatibleProtocol indicates zero overlap between advertised protocol versions (HTTP 426 / WS 4002).
+var ErrIncompatibleProtocol = errors.New("no compatible federation protocol version")
+
+func parseVersionNumber(v string) (prefix string, num int, ok bool) {
+	idx := strings.LastIndexByte(v, '/')
+	if idx <= 0 || idx == len(v)-1 {
+		return "", 0, false
+	}
+	n, err := strconv.Atoi(strings.TrimSpace(v[idx+1:]))
+	if err != nil || n < 0 {
+		return "", 0, false
+	}
+	return strings.TrimSpace(v[:idx]), n, true
+}
+
+func highestSharedVersion(a, b []string) (string, bool) {
+	setB := make(map[string]bool, len(b))
+	for _, v := range b {
+		v = strings.TrimSpace(v)
+		if v != "" {
+			setB[v] = true
+		}
+	}
+	best := ""
+	bestNum := -1
+	found := false
+	for _, v := range a {
+		v = strings.TrimSpace(v)
+		if !setB[v] {
+			continue
+		}
+		if _, n, ok := parseVersionNumber(v); ok {
+			if !found || n > bestNum {
+				best = v
+				bestNum = n
+				found = true
+			}
+		} else if !found || v > best {
+			best = v
+			found = true
+		}
+	}
+	return best, found
+}
+
+func intersectStrings(a, b []string) []string {
+	setB := make(map[string]bool, len(b))
+	for _, s := range b {
+		setB[s] = true
+	}
+	var out []string
+	seen := map[string]bool{}
+	for _, s := range a {
+		if setB[s] && !seen[s] {
+			seen[s] = true
+			out = append(out, s)
+		}
+	}
+	return out
+}
 
 // ClassifyHealth derives peer health from the age of the last successful probe and the dead-letter queue:
 // age > 120s is offline; otherwise age >= 45s or a nonempty dead-letter queue is degraded; otherwise online.

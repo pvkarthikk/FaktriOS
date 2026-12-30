@@ -181,6 +181,43 @@ func applyRules(req *m.ValidateRequest) {
 		}
 	}
 
+	// SPEC-03: Validate deps_sync.wait_for aliases resolve and reject notify-only wait_for aliases.
+	if lm.Manifest.DepsSync != nil && lm.Manifest.DepsSync.Strategy == "all" {
+		for i, alias := range lm.Manifest.DepsSync.WaitFor {
+			matched := false
+			var dep m.Dependency
+			for _, d := range lm.Manifest.Deps {
+				if (d.Alias != "" && d.Alias == alias) || (d.Bay != "" && d.Bay == alias) {
+					matched = true
+					dep = d
+					break
+				}
+			}
+			if !matched {
+				addErr("deps_sync", fmt.Sprintf("$.deps_sync.wait_for[%d]", i), fmt.Sprintf("wait_for alias %q does not match any entry in deps[]", alias))
+				continue
+			}
+			// Reject if every subscribed release/deploy event resolves to mode: notify.
+			events := dep.On
+			if len(events) == 0 {
+				events = []string{"release"}
+			}
+			hasActive := false
+			hasSub := false
+			for _, ev := range events {
+				if ev == "release" || ev == "deploy" {
+					hasSub = true
+					if dep.EffectiveMode(ev) != "notify" {
+						hasActive = true
+					}
+				}
+			}
+			if hasSub && !hasActive {
+				addErr("deps_sync", fmt.Sprintf("$.deps_sync.wait_for[%d]", i), fmt.Sprintf("wait_for alias %q is notify-only and cannot satisfy deps_sync.strategy 'all'", alias))
+			}
+		}
+	}
+
 	// Item 02: reject duplicate trigger IDs and require valid 5-field cron expressions.
 	seenTriggers := map[string]bool{}
 	for i, tr := range lm.Manifest.Triggers {

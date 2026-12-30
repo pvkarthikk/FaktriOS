@@ -376,6 +376,13 @@
           "description": "Daemon emits a `withdraw` event under `svc_rollout:<bay>` when the threshold is crossed (N6, N11)."
         },
         "wave_timeout": { "$ref": "#/$defs/duration", "default": "24h" }
+      },
+      "if": {
+        "properties": { "strategy": { "const": "staged" } },
+        "required": ["strategy"]
+      },
+      "then": {
+        "required": ["waves"]
       }
     },
     "impactCommentConfig": {

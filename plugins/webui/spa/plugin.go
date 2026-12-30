@@ -889,6 +889,13 @@ func (h *host) handlePause(w http.ResponseWriter, r *http.Request, sess *authsea
 			http.Error(w, err.Error(), http.StatusForbidden)
 			return
 		}
+		if strings.HasPrefix(req.ScopeKey, "link:") && h.handoff != nil {
+			rest := strings.TrimPrefix(req.ScopeKey, "link:")
+			rest = strings.ReplaceAll(rest, "->", ":")
+			if idx := strings.LastIndexByte(rest, ':'); idx > 0 {
+				_, _ = h.handoff.DrainPausedLink(rest[:idx], rest[idx+1:])
+			}
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{"scope_key": req.ScopeKey, "resumed": true})
 	default:

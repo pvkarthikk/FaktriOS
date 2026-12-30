@@ -6,6 +6,12 @@ import "github.com/pvkarthikk/FaktriOS/internal/cordis"
 // ServiceKey names the Sealed pause/resume controller inside a Cordis Context.
 const ServiceKey cordis.ServiceKey = "pause.controller"
 
+// EventResumed fires after a pause scope is lifted; payload is the resumed scopeKey string.
+var EventResumed = cordis.EventSpec{
+	Name: "pause/resumed",
+	Mode: cordis.ModeEmit,
+}
+
 // Scope represents one active pause record on factory, bay, or provider->consumer link.
 type Scope struct {
 	ScopeKey  string `json:"scope_key"` // "factory", "bay:<id>", "link:<provider>:<consumer>"
