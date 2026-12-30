@@ -445,12 +445,19 @@ harnesses:
 	if err := ev.Enable(true, 3, admin.ID); err != nil {
 		t.Fatalf("Enable evolve: %v", err)
 	}
-	// Item 11: 1-episode proposal must be rejected.
-	if _, err := ev.Propose(evseam.ProposeRequest{
-		Scope: "bay", BayID: "evolve-demo", Title: "Too few episodes", Summary: "Rejected",
+	// Item 4: valid 1-episode candidate stays quietly in observing state (no error, no persisted proposal).
+	obs, err := ev.Propose(evseam.ProposeRequest{
+		Scope: "bay", BayID: "evolve-demo", Title: "Too few episodes", Summary: "Observing",
 		TargetKind: "faktri-yml", TargetPath: "faktri.yml", Patch: `{}`, EpisodeIDs: cleanEpIDs[:1],
-	}); err == nil {
-		t.Fatal("AC-8.6/item 11 proposal with 1 episode must be rejected")
+	})
+	if err != nil {
+		t.Fatalf("AC-8.6/item 4 valid 1-episode candidate must return observing, got error: %v", err)
+	}
+	if obs.Status != evseam.StatusObserving || obs.ID != "" {
+		t.Fatalf("AC-8.6/item 4 expected observing with no ID, got %+v", obs)
+	}
+	if list, _ := ev.List(""); len(list) != 0 {
+		t.Fatalf("AC-8.6/item 4 observing candidate must not persist a proposal row, got %+v", list)
 	}
 	// 1. Improved proposal measured from 5 real runs with overlay -> adopted via PR + trust!
 	pGood, err := ev.Propose(evseam.ProposeRequest{

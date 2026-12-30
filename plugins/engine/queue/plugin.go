@@ -499,7 +499,7 @@ func (s *scheduler) startRunNow(run *engseam.Run, bay *policyseam.BayRecord, m *
 	_ = s.updateRun(run)
 
 	// Release worktree on terminal state (keep open while awaiting_approval or awaiting_pr_merge).
-	if run.Status == "completed" || run.Status == "failed" || run.Status == "canceled" {
+	if run.Status == "completed" || run.Status == "failed" || run.Status == "canceled" || run.Status == "rejected" {
 		s.releaseWorktree(run.ID, wt)
 		s.releaseBlockedAndDrain(run.BayID, run.ID)
 	}
@@ -642,7 +642,7 @@ func (s *scheduler) ResumeAfterApproval(runID string) (engseam.Run, error) {
 		ResumeApproved: true,
 	})
 	_ = s.updateRun(run)
-	if run.Status == "completed" || run.Status == "failed" || run.Status == "canceled" {
+	if run.Status == "completed" || run.Status == "failed" || run.Status == "canceled" || run.Status == "rejected" {
 		s.releaseWorktree(run.ID, wt)
 		s.releaseBlockedAndDrain(run.BayID, run.ID)
 	}
@@ -734,33 +734,60 @@ func (s *scheduler) ProcessQueue(bayID string) ([]engseam.Run, error) {
 	return started, nil
 }
 
-func (s *scheduler) Cancel(runID, reason string) error {
+func (s *scheduler) finalizeTerminal(runID, status, eventKind, reason string) error {
 	db, err := s.store.DB()
 	if err != nil {
 		return err
 	}
-	var bayID string
-	_ = db.QueryRow(`SELECT bay_id FROM runs WHERE id = ?`, runID).Scan(&bayID)
+	var bayID, rootRunID, lineID string
+	_ = db.QueryRow(`SELECT bay_id, root_run_id, line_id FROM runs WHERE id = ?`, runID).Scan(&bayID, &rootRunID, &lineID)
 	now := time.Now().UTC().Format(time.RFC3339)
-	res, err := db.Exec(`UPDATE runs SET status = 'canceled', cancel_reason = ?, finished_at = ? WHERE id = ? AND status NOT IN ('completed', 'failed', 'canceled')`, reason, now, runID)
+	res, err := db.Exec(`UPDATE runs SET status = ?, cancel_reason = ?, finished_at = ? WHERE id = ? AND status NOT IN ('completed', 'failed', 'canceled', 'rejected')`, status, reason, now, runID)
 	if err != nil {
 		return err
 	}
 	if n, _ := res.RowsAffected(); n == 0 {
 		return fmt.Errorf("run %q not found or already terminal", runID)
 	}
-	s.releaseWorktree(runID, nil)
+	var fallbackWT *wtseam.Worktree
+	if bayID != "" {
+		if bay, _, bErr := s.loadBayManifest(bayID); bErr == nil && bay != nil {
+			if lineID == "" {
+				lineID = "line-1"
+			}
+			fallbackWT = &wtseam.Worktree{
+				BayID:    bay.ID,
+				RunID:    runID,
+				LineID:   lineID,
+				RepoPath: bay.RepoPath,
+				Path:     filepath.Join(s.store.HomeDir(), "worktrees", bay.ID, fmt.Sprintf("%s-%s", lineID, runID)),
+			}
+		}
+	}
+	s.releaseWorktree(runID, fallbackWT)
 	s.ctx.Emit(engseam.EventRun, engseam.RunEventPayload{
-		RunID:  runID,
-		BayID:  bayID,
-		Kind:   "run_canceled",
-		Status: "canceled",
-		Detail: map[string]any{"reason": reason},
+		RootRunID: rootRunID,
+		RunID:     runID,
+		BayID:     bayID,
+		Kind:      eventKind,
+		Status:    status,
+		Detail:    map[string]any{"reason": reason},
 	})
 	if bayID != "" {
 		s.releaseBlockedAndDrain(bayID, runID)
 	}
 	return nil
+}
+
+func (s *scheduler) Cancel(runID, reason string) error {
+	return s.finalizeTerminal(runID, "canceled", "run_canceled", reason)
+}
+
+func (s *scheduler) Reject(runID, reason string) error {
+	if strings.TrimSpace(reason) == "" {
+		reason = "approval_rejected"
+	}
+	return s.finalizeTerminal(runID, "rejected", "run_rejected", reason)
 }
 
 func (s *scheduler) QueueStatus(bayID string) (engseam.QueueView, error) {
@@ -769,22 +796,27 @@ func (s *scheduler) QueueStatus(bayID string) (engseam.QueueView, error) {
 	if err == nil {
 		maxLines = s.effectiveMaxLines(m)
 	}
-	runs, err := s.ListRuns(bayID, 100)
+	// Query active, queued, and awaiting_merge rows directly with stable FIFO ordering (rowid ASC)
+	// and no 100-row cap, while keeping ListRuns newest-first for run history (Item 3).
+	active, err := s.listRunsByStatuses(bayID, []string{"running", "awaiting_approval", "awaiting_pr_merge"})
 	if err != nil {
 		return engseam.QueueView{}, err
 	}
-	qv := engseam.QueueView{BayID: bayID, MaxLines: maxLines}
-	for _, r := range runs {
-		switch {
-		case r.Status == "running" || r.Status == "awaiting_approval" || r.Status == "awaiting_pr_merge":
-			qv.ActiveLines = append(qv.ActiveLines, r)
-		case r.Status == "queued":
-			qv.QueuedRuns = append(qv.QueuedRuns, r)
-		case strings.HasPrefix(r.Status, "awaiting_merge:"):
-			qv.AwaitingMerge = append(qv.AwaitingMerge, r)
-		}
+	queued, err := s.listRunsByStatuses(bayID, []string{"queued"})
+	if err != nil {
+		return engseam.QueueView{}, err
 	}
-	return qv, nil
+	awaiting, err := s.listAwaitingMergeRuns(bayID)
+	if err != nil {
+		return engseam.QueueView{}, err
+	}
+	return engseam.QueueView{
+		BayID:         bayID,
+		MaxLines:      maxLines,
+		ActiveLines:   active,
+		QueuedRuns:    queued,
+		AwaitingMerge: awaiting,
+	}, nil
 }
 
 func (s *scheduler) RunDetail(runID string) (*engseam.Run, error) {
@@ -865,6 +897,30 @@ func (s *scheduler) listRunsByStatuses(bayID string, statuses []string) ([]engse
 		bound_digest, approval_id, cost_usd, conflict_retries, inputs_json, outputs_json, created_at, started_at, finished_at
 		FROM runs WHERE bay_id = ? AND status IN (%s) ORDER BY rowid ASC`, strings.Join(ph, ","))
 	rows, err := db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []engseam.Run
+	for rows.Next() {
+		r, err := scanRun(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *r)
+	}
+	return out, rows.Err()
+}
+
+func (s *scheduler) listAwaitingMergeRuns(bayID string) ([]engseam.Run, error) {
+	db, err := s.store.DB()
+	if err != nil {
+		return nil, err
+	}
+	rows, err := db.Query(`SELECT id, root_run_id, bay_id, trigger_type, initiator_id, git_author_email, handoff_id,
+		mode, queue_gate, stack_parent_run_id, stack_depth, line_id, branch_name, pr_url, status, cancel_reason,
+		bound_digest, approval_id, cost_usd, conflict_retries, inputs_json, outputs_json, created_at, started_at, finished_at
+		FROM runs WHERE bay_id = ? AND status LIKE 'awaiting_merge:%' ORDER BY rowid ASC`, bayID)
 	if err != nil {
 		return nil, err
 	}

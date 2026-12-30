@@ -50,7 +50,7 @@ type RunEventPayload struct {
 	RunID     string         `json:"run_id"`
 	BayID     string         `json:"bay_id"`
 	StageID   string         `json:"stage_id,omitempty"`
-	Kind      string         `json:"kind"` // "run_queued", "run_started", "stage_started", "stage_finished", "run_paused", "run_completed", "run_failed", "run_canceled"
+	Kind      string         `json:"kind"` // "run_queued", "run_started", "stage_started", "stage_finished", "run_paused", "run_completed", "run_failed", "run_canceled", "run_rejected"
 	Status    string         `json:"status"`
 	CostUSD   float64        `json:"cost_usd,omitempty"`
 	Detail    map[string]any `json:"detail,omitempty"`
@@ -93,7 +93,7 @@ type Run struct {
 	LineID           string         `json:"line_id,omitempty"`
 	BranchName       string         `json:"branch_name,omitempty"`
 	PRURL            string         `json:"pr_url,omitempty"`
-	Status           string         `json:"status"` // queued, awaiting_merge:<id>, running, awaiting_approval, awaiting_pr_merge, completed, failed, canceled
+	Status           string         `json:"status"` // queued, awaiting_merge:<id>, running, awaiting_approval, awaiting_pr_merge, completed, failed, canceled, rejected
 	CancelReason     string         `json:"cancel_reason,omitempty"`
 	BoundDigest      string         `json:"bound_digest,omitempty"`
 	ApprovalID       string         `json:"approval_id,omitempty"`
@@ -113,7 +113,7 @@ type StageRecord struct {
 	RunID      string  `json:"run_id"`
 	StageID    string  `json:"stage_id"`
 	Role       string  `json:"role"`
-	Status     string  `json:"status"` // pending, running, passed, failed, skipped, paused
+	Status     string  `json:"status"` // pending, running, passed, failed, skipped, simulated_skipped, paused
 	Attempt    int     `json:"attempt"`
 	ExitCode   int     `json:"exit_code"`
 	CostUSD    float64 `json:"cost_usd"`
@@ -138,6 +138,7 @@ type Scheduler interface {
 	MarkPRMerged(runID, reviewerID string) (Run, error)
 	ProcessQueue(bayID string) ([]Run, error)
 	Cancel(runID, reason string) error
+	Reject(runID, reason string) error
 	QueueStatus(bayID string) (QueueView, error)
 	RunDetail(runID string) (*Run, error)
 	ListRuns(bayID string, limit int) ([]Run, error)

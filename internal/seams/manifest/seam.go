@@ -328,6 +328,7 @@ type Stage struct {
 	AllowFailure *bool           `json:"allow_failure,omitempty"`
 	Secrets      []string        `json:"secrets,omitempty"`
 	Timeout      string          `json:"timeout,omitempty"`
+	Retries      int             `json:"retries,omitempty"`
 }
 
 type RepairConfig struct {

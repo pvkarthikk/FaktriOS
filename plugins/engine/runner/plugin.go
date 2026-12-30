@@ -100,18 +100,98 @@ type Runner struct {
 	ks      ksseam.Store
 	repair  *enginerepair.Writer
 	schemas schemaseam.Registry
+	nowFn   func() time.Time
+	sleepFn func(ctx context.Context, d time.Duration) error
+}
+
+// SetClock overrides time.Now and sleep backoff for deterministic tests (Item 2).
+func (r *Runner) SetClock(nowFn func() time.Time, sleepFn func(ctx context.Context, d time.Duration) error) {
+	r.nowFn = nowFn
+	r.sleepFn = sleepFn
+}
+
+func (r *Runner) now() time.Time {
+	if r.nowFn != nil {
+		return r.nowFn()
+	}
+	return time.Now()
+}
+
+func (r *Runner) waitBackoff(ctx context.Context, d time.Duration) error {
+	if r.sleepFn != nil {
+		return r.sleepFn(ctx, d)
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-t.C:
+		return nil
+	}
+}
+
+// RetryBackoff returns the SPEC-19 exponential backoff for zero-indexed retry attempt:
+// 5s, 10s, 20s, 40s, capped at 60s maximum.
+func RetryBackoff(retryIndex int) time.Duration {
+	if retryIndex < 0 {
+		retryIndex = 0
+	}
+	d := 5 * time.Second
+	for i := 0; i < retryIndex && d < 60*time.Second; i++ {
+		d *= 2
+	}
+	if d > 60*time.Second {
+		return 60 * time.Second
+	}
+	return d
 }
 
 // ExecuteOpts controls partial/resumed execution of a run.
 type ExecuteOpts struct {
-	Run             *engseam.Run
-	Manifest        *mseam.Manifest
-	Worktree        *wtseam.Worktree
-	Simulate        bool
-	Preflight       bool
-	ResumeApproved  bool
-	ResumeMerged    bool
-	AutoApprove     bool
+	Ctx            context.Context
+	Run            *engseam.Run
+	Manifest       *mseam.Manifest
+	Worktree       *wtseam.Worktree
+	Simulate       bool
+	Preflight      bool
+	ResumeApproved bool
+	ResumeMerged   bool
+	AutoApprove    bool
+}
+
+func (r *Runner) isTerminalInDB(runID string) (string, bool) {
+	db, err := r.store.DB()
+	if err != nil {
+		return "", false
+	}
+	var st string
+	if db.QueryRow(`SELECT status FROM runs WHERE id = ?`, runID).Scan(&st) != nil {
+		return "", false
+	}
+	switch st {
+	case "completed", "failed", "canceled", "rejected":
+		return st, true
+	default:
+		return st, false
+	}
+}
+
+func isRetryableTransientFailure(stage mseam.Stage, adapter hseam.Adapter, res hseam.Result, stageErr error) bool {
+	if stage.Retries <= 0 || stage.Role == "gate" || res.TimedOut || res.Paused {
+		return false
+	}
+	// Never automatically replay irreversible side-effect stages unless the adapter explicitly opts in.
+	if isSideEffectRole(stage.Role) {
+		ir, ok := adapter.(hseam.IdempotentRetryer)
+		if !ok || !ir.SupportsIdempotentRetry() {
+			return false
+		}
+	}
+	if res.ExitCode == 75 || res.Transient || hseam.IsTransientError(stageErr) {
+		return true
+	}
+	return false
 }
 
 // Execute runs the stage DAG, handling repair loops, N5 path protection, combined run_review, Q2 rebase, and landing.
@@ -352,11 +432,26 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 		}
 
 		// Execute the stage with F2 repair loop support on verify stages.
+		execCtx := opts.Ctx
+		if execCtx == nil {
+			execCtx = context.Background()
+		}
+		var hcfg mseam.Harness
+		if cfg, ok := m.Harnesses[stage.Harness]; ok {
+			hcfg = cfg
+		}
+		stageTimeout := parseDuration(stage.Timeout)
+		if stageTimeout <= 0 {
+			stageTimeout = parseDuration(hcfg.Timeout)
+		}
+		stageStart := r.now()
 		maxRounds := 0
 		if stage.Repair != nil && stage.Repair.MaxRounds > 0 {
 			maxRounds = stage.Repair.MaxRounds
 		}
 		attempt := 1
+		retryCount := 0
+		repairRound := 0
 		for {
 			// Run pre-stage waterfall (Q3, artifacts, pause, etc.).
 			hook := &engseam.StageHookPayload{
@@ -389,11 +484,11 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 			}
 
 			// Execute stage via harness + sandbox.
-			res, stageErr := r.execStageHarness(run, m, wt, stage, inputsPath, attempt, opts.Simulate || opts.Preflight)
+			res, stageErr := r.execStageHarness(execCtx, run, m, wt, stage, inputsPath, attempt, opts.Simulate || opts.Preflight)
 			run.CostUSD += res.CostUSD
 			logs := r.redact.Scrub(strings.TrimSpace(res.Stdout + "\n" + res.Stderr))
 
-			// Check timeout or budget exceeded -> exit code 5.
+			// Check timeout or budget exceeded -> exit code 5 (never retried).
 			if res.TimedOut {
 				r.recordStage(run, stage, attempt, "failed", 124, res.CostUSD, logs+"\nstage timed out")
 				run.Status = "failed"
@@ -535,13 +630,54 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 				break
 			}
 
-			// Stage failed: check F2 repair loop!
+			// Stage failed: record this attempt first.
 			errMsg := logs
 			if stageErr != nil {
 				errMsg = strings.TrimSpace(errMsg + "\n" + stageErr.Error())
 			}
 			r.recordStage(run, stage, attempt, "failed", maxInt(res.ExitCode, 1), res.CostUSD, errMsg)
-			if stage.Repair != nil && attempt <= maxRounds {
+
+			// Item 2 (SPEC-19): Bounded transient retry loop (strictly separate from F2 repair rounds).
+			adapter, _ := r.harness.Get(hType)
+			if isRetryableTransientFailure(stage, adapter, res, stageErr) && retryCount < stage.Retries {
+				if st, term := r.isTerminalInDB(run.ID); term {
+					run.Status = st
+					return fmt.Errorf("run %s reached terminal state %s during retry", run.ID, st)
+				}
+				if execCtx.Err() != nil {
+					run.Status = "canceled"
+					run.CancelReason = "canceled_during_retry"
+					r.emitEvent(run, stage.ID, "run_canceled", "canceled", 0, map[string]any{"reason": run.CancelReason})
+					return execCtx.Err()
+				}
+				if m.Budget != nil && m.Budget.MaxUSD > 0 && run.CostUSD >= m.Budget.MaxUSD {
+					run.Status = "failed"
+					run.CancelReason = "budget_exceeded"
+					return exitcode.Wrap(exitcode.Budget, fmt.Errorf("run cost $%.2f exhausted budget.max_usd $%.2f", run.CostUSD, m.Budget.MaxUSD))
+				}
+				delay := RetryBackoff(retryCount)
+				if stageTimeout > 0 && r.now().Add(delay).Sub(stageStart) >= stageTimeout {
+					run.Status = "failed"
+					run.CancelReason = "stage_timeout"
+					return exitcode.Wrap(exitcode.Budget, fmt.Errorf("stage %s retry backoff %s would exceed timeout %s", stage.ID, delay, stageTimeout))
+				}
+				if err := r.waitBackoff(execCtx, delay); err != nil {
+					if st, term := r.isTerminalInDB(run.ID); term {
+						run.Status = st
+						return err
+					}
+					run.Status = "canceled"
+					run.CancelReason = "canceled_during_retry"
+					r.emitEvent(run, stage.ID, "run_canceled", "canceled", 0, map[string]any{"reason": run.CancelReason})
+					return err
+				}
+				retryCount++
+				attempt++
+				continue
+			}
+
+			// F2 repair loop (only after non-transient failure or transient retries exhausted).
+			if stage.Repair != nil && repairRound < maxRounds {
 				target, ok := stageByID[stage.Repair.TargetStage]
 				if ok {
 					includeLogs := stage.Repair.IncludeLogs == nil || *stage.Repair.IncludeLogs
@@ -549,21 +685,22 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 					if includeLogs {
 						fbLogs = errMsg
 					}
+					nextRound := repairRound + 1
 					_, _ = r.repair.WriteRepairFeedback(wt.Path, enginerepair.RepairFeedback{
 						RunID:         run.ID,
 						FailedStageID: stage.ID,
-						Round:         attempt,
+						Round:         nextRound,
 						ExitCode:      maxInt(res.ExitCode, 1),
 						Logs:          fbLogs,
 					})
 					// Run repair target stage, then re-verify!
-					repRes, repErr := r.execStageHarness(run, m, wt, target, inputsPath, attempt+1, opts.Simulate || opts.Preflight)
+					repRes, repErr := r.execStageHarness(execCtx, run, m, wt, target, inputsPath, attempt+1, opts.Simulate || opts.Preflight)
 					run.CostUSD += repRes.CostUSD
 					repLogs := r.redact.Scrub(strings.TrimSpace(repRes.Stdout + "\n" + repRes.Stderr))
 					if repErr != nil || repRes.ExitCode != 0 {
 						r.recordStage(run, target, attempt+1, "failed", maxInt(repRes.ExitCode, 1), repRes.CostUSD, repLogs)
 						run.Status = "failed"
-						return fmt.Errorf("repair target stage %s failed on round %d", target.ID, attempt)
+						return fmt.Errorf("repair target stage %s failed on round %d", target.ID, nextRound)
 					}
 					// Re-check immutable_paths after repair edit (N5)!
 					if imm, _ := r.checkPathProtection(wt, m); len(imm) > 0 {
@@ -572,6 +709,8 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 						return exitcode.Wrap(exitcode.Auth, fmt.Errorf("N5 immutable_paths modified during repair: %v", imm))
 					}
 					r.recordStage(run, target, attempt+1, "passed", 0, repRes.CostUSD, repLogs)
+					repairRound = nextRound
+					retryCount = 0
 					attempt++
 					continue
 				}
@@ -597,7 +736,7 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 }
 
 func (r *Runner) runSingleStage(run *engseam.Run, m *mseam.Manifest, wt *wtseam.Worktree, stage mseam.Stage, inputsPath string, attempt int, sim bool) error {
-	res, err := r.execStageHarness(run, m, wt, stage, inputsPath, attempt, sim)
+	res, err := r.execStageHarness(context.Background(), run, m, wt, stage, inputsPath, attempt, sim)
 	logs := r.redact.Scrub(strings.TrimSpace(res.Stdout + "\n" + res.Stderr))
 	if err != nil || res.ExitCode != 0 {
 		r.recordStage(run, stage, attempt, "failed", maxInt(res.ExitCode, 1), res.CostUSD, logs)
@@ -610,7 +749,10 @@ func (r *Runner) runSingleStage(run *engseam.Run, m *mseam.Manifest, wt *wtseam.
 	return nil
 }
 
-func (r *Runner) execStageHarness(run *engseam.Run, m *mseam.Manifest, wt *wtseam.Worktree, stage mseam.Stage, inputsPath string, attempt int, sim bool) (hseam.Result, error) {
+func (r *Runner) execStageHarness(execCtx context.Context, run *engseam.Run, m *mseam.Manifest, wt *wtseam.Worktree, stage mseam.Stage, inputsPath string, attempt int, sim bool) (hseam.Result, error) {
+	if execCtx == nil {
+		execCtx = context.Background()
+	}
 	// Resolve harness configuration.
 	var hcfg mseam.Harness
 	hType := stage.Harness
@@ -690,7 +832,7 @@ func (r *Runner) execStageHarness(run *engseam.Run, m *mseam.Manifest, wt *wtsea
 	defer func() { _ = inst.Cleanup() }()
 
 	r.emitEvent(run, stage.ID, "stage_started", "running", 0, map[string]any{"attempt": attempt, "role": stage.Role})
-	res, err := adapter.Run(context.Background(), hseam.Request{
+	res, err := adapter.Run(execCtx, hseam.Request{
 		RunID:         run.ID,
 		BayID:         run.BayID,
 		Stage:         stage,

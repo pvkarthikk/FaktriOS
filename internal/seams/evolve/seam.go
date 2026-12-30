@@ -6,6 +6,16 @@ import "github.com/pvkarthikk/FaktriOS/internal/cordis"
 // ServiceKey names the governed evolution engine inside a Cordis Context.
 const ServiceKey cordis.ServiceKey = "evolve.engine"
 
+// Proposal lifecycle statuses (spec 12 §2.3).
+const (
+	StatusObserving = "observing"
+	StatusOpen      = "open"
+	StatusTrial     = "trial"
+	StatusAdopted   = "adopted"
+	StatusReverted  = "reverted"
+	StatusRejected  = "rejected"
+)
+
 // Proposal represents a schema-validated, daemon-graded evolution proposal.
 type Proposal struct {
 	ID                  string   `json:"proposal_id"`
@@ -20,10 +30,11 @@ type Proposal struct {
 	TargetPath          string   `json:"target_path"`
 	Patch               string   `json:"patch"`
 	EpisodeIDs          []string `json:"episode_ids"`
-	Confidence          float64  `json:"confidence"`     // Daemon-computed (R3)
-	Verdict             string   `json:"verdict"`        // Daemon-computed: "pending", "improved", "neutral", "regressed" (R3)
-	RequiresAdmin       bool     `json:"requires_admin"` // Daemon-computed (R3)
-	Status              string   `json:"status"`         // "open", "trial", "adopted", "reverted", "rejected"
+	Confidence          float64  `json:"confidence"`      // Daemon-computed (R3)
+	Verdict             string   `json:"verdict"`         // Daemon-computed: "pending", "improved", "neutral", "regressed" (R3)
+	RequiresAdmin       bool     `json:"requires_admin"`  // Daemon-computed (R3)
+	Status              string   `json:"status"`          // "observing", "open", "trial", "adopted", "reverted", "rejected"
+	ObserveReasons      []string `json:"observe_reasons,omitempty"`
 	TrialOverlayPath    string   `json:"trial_overlay_path,omitempty"`
 	BaselineSuccessRate float64  `json:"baseline_success_rate"`
 	TrialSuccessRate    float64  `json:"trial_success_rate"`
@@ -36,19 +47,20 @@ type Proposal struct {
 // ProposeRequest submits an AI-proposed optimization. The daemon overwrites AIConfidence,
 // AIVerdict, and AIRequiresAdmin per R3.
 type ProposeRequest struct {
-	Scope           string
-	BayID           string
-	ProposedBy      string
-	Category        string
-	Title           string
-	Summary         string
-	TargetKind      string
-	TargetPath      string
-	Patch           string
-	EpisodeIDs      []string
-	AIConfidence    float64
-	AIVerdict       string
-	AIRequiresAdmin bool
+	Scope              string
+	BayID              string
+	ProposedBy         string
+	Category           string
+	Title              string
+	Summary            string
+	TargetKind         string
+	TargetPath         string
+	Patch              string
+	EpisodeIDs         []string
+	ProjectedImpactPct *float64
+	AIConfidence       float64
+	AIVerdict          string
+	AIRequiresAdmin    bool
 }
 
 // TrialOutcome records a single trial run result for daemon grading.
@@ -63,6 +75,15 @@ type TrialOutcome struct {
 type Engine interface {
 	Enable(enabled bool, maxOpenFactory int, actorID string) error
 	Config() (enabled bool, maxOpenFactory int)
+	// Propose evaluates an evolution candidate against daemon thresholds (spec 12 §2.1).
+	//   - Invalid requests (evolution disabled, missing required fields, invalid scope/target_kind,
+	//     empty/unknown/tainted/wrong-bay episode IDs, schema errors, or open-proposal cap reached
+	//     when promoting) return a non-nil error.
+	//   - Valid candidates whose verified evidence has not yet met all configured thresholds
+	//     (min_episodes, min_confidence, min_impact_pct, cooldown) return
+	//     Proposal{Status: StatusObserving, ObserveReasons: [...]}, nil with no persisted row,
+	//     no open-proposal slot consumed, no approval request, and no user notification.
+	//   - Once all thresholds pass, Propose persists (or deduplicates) a single StatusOpen proposal.
 	Propose(req ProposeRequest) (Proposal, error)
 	Grade(proposalID string) (Proposal, error)
 	StartTrial(proposalID, actorID string) (Proposal, error)

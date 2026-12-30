@@ -15,6 +15,7 @@ import (
 	auditseam "github.com/pvkarthikk/FaktriOS/internal/seams/audit"
 	authseam "github.com/pvkarthikk/FaktriOS/internal/seams/auth"
 	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
+	evseam "github.com/pvkarthikk/FaktriOS/internal/seams/evolve"
 	hoseam "github.com/pvkarthikk/FaktriOS/internal/seams/handoff"
 	ipcseam "github.com/pvkarthikk/FaktriOS/internal/seams/ipc"
 	ksseam "github.com/pvkarthikk/FaktriOS/internal/seams/keystore"
@@ -312,6 +313,62 @@ func (b *bus) ExecuteTool(tc *mgrseam.ToolCallPayload) error {
 				env, _ = hb.Get(hid)
 			}
 			cur.Result = map[string]any{"handoff_id": hid, "envelope": env}
+			return cur, nil
+		case "propose_evolve":
+			ev, ok := cordis.Use[evseam.Engine](b.ctx, evseam.ServiceKey)
+			if !ok {
+				return nil, fmt.Errorf("evolve.engine unavailable for propose_evolve")
+			}
+			var epIDs []string
+			if rawIDs, ok := cur.Args["episode_ids"].([]string); ok {
+				epIDs = rawIDs
+			} else if rawAny, ok := cur.Args["episode_ids"].([]any); ok {
+				for _, x := range rawAny {
+					if s, ok := x.(string); ok {
+						epIDs = append(epIDs, s)
+					}
+				}
+			}
+			var impact *float64
+			if f, ok := cur.Args["projected_impact_pct"].(float64); ok {
+				impact = &f
+			}
+			strArg := func(k string) string {
+				v, _ := cur.Args[k].(string)
+				return v
+			}
+			prop, err := ev.Propose(evseam.ProposeRequest{
+				Scope:              strArg("scope"),
+				BayID:              strArg("bay_id"),
+				ProposedBy:         strArg("proposed_by"),
+				Category:           strArg("category"),
+				Title:              strArg("title"),
+				Summary:            strArg("summary"),
+				TargetKind:         strArg("target_kind"),
+				TargetPath:         strArg("target_path"),
+				Patch:              strArg("patch"),
+				EpisodeIDs:         epIDs,
+				ProjectedImpactPct: impact,
+			})
+			if err != nil {
+				return nil, err
+			}
+			if prop.Status == evseam.StatusObserving {
+				cur.Result = map[string]any{
+					"status":          evseam.StatusObserving,
+					"notified":        false,
+					"observe_reasons": prop.ObserveReasons,
+					"proposal":        prop,
+				}
+				return cur, nil
+			}
+			_, _ = b.audit.Append(cur.ActorID, "service", "manager_evolution_proposed", prop.ID, map[string]any{"bay_id": prop.BayID, "confidence": prop.Confidence})
+			cur.Result = map[string]any{
+				"status":      prop.Status,
+				"notified":    true,
+				"proposal_id": prop.ID,
+				"proposal":    prop,
+			}
 			return cur, nil
 		case "read_pr", "read_issue", "read_remote_msg":
 			cur.Result = map[string]any{"tool": cur.ToolName, "args": cur.Args}

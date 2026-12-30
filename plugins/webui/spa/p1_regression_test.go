@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
+	appseam "github.com/pvkarthikk/FaktriOS/internal/seams/approval"
 	authseam "github.com/pvkarthikk/FaktriOS/internal/seams/auth"
 	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
@@ -127,17 +128,44 @@ harnesses:
 		t.Fatalf("P1.17 expected run1 resumed to completed, got %+v", r1After)
 	}
 
-	// 2. Reject cancels run with approval_rejected!
+	// 2. Reject marks both approval record and run record as rejected (approval_rejected), not canceled!
 	r2, err := eng.Enqueue(engseam.EnqueueRequest{BayID: "web-gate-bay", TriggerType: "cli", InitiatorID: "usr_admin"})
 	if err != nil || r2.Status != "awaiting_approval" || r2.ApprovalID == "" {
 		t.Fatalf("expected awaiting_approval run2, got %+v (%v)", r2, err)
+	}
+	// Submit r3 behind gated r2 so rejecting r2 releases the line and starts r3.
+	r3, err := eng.Enqueue(engseam.EnqueueRequest{BayID: "web-gate-bay", TriggerType: "cli", InitiatorID: "usr_admin"})
+	if err != nil || r3.Status != "queued" {
+		t.Fatalf("expected queued run3 behind r2, got %+v (%v)", r3, err)
 	}
 	rr2 := postCard(r2.ApprovalID, r2.BoundDigest, false, "nope")
 	if rr2.Code != http.StatusOK {
 		t.Fatalf("P1.17 reject failed: %d %s", rr2.Code, rr2.Body.String())
 	}
 	r2After, _ := eng.RunDetail(r2.ID)
-	if r2After == nil || r2After.Status != "canceled" || r2After.CancelReason != "approval_rejected" {
-		t.Fatalf("P1.17 expected run2 canceled (approval_rejected), got %+v", r2After)
+	if r2After == nil || r2After.Status != "rejected" || r2After.CancelReason != "approval_rejected" {
+		t.Fatalf("P1.17/item 1 expected run2 rejected (approval_rejected), got %+v", r2After)
+	}
+	approv, _ := cordis.MustUse[appseam.Service](ctx, appseam.ServiceKey)
+	if aprRec, err := approv.Get(r2.ApprovalID); err != nil || aprRec == nil || aprRec.Status != "rejected" {
+		t.Fatalf("item 1 expected approval record %s rejected, got %+v (%v)", r2.ApprovalID, aprRec, err)
+	}
+	for _, st := range r2After.Stages {
+		if st.StageID == "deploy" || st.Role == "deploy" || st.Role == "release" {
+			t.Fatalf("item 1 downstream stage ran after gate rejection: %+v", r2After.Stages)
+		}
+	}
+	// Verify r3 was drained and started on the released assembly line!
+	r3After, _ := eng.RunDetail(r3.ID)
+	if r3After == nil || r3After.Status != "awaiting_approval" {
+		t.Fatalf("item 1 expected queued run3 started after rejecting r2, got %+v", r3After)
+	}
+	// Explicit cancel still ends with status=canceled (never conflated with rejected).
+	if err := eng.Cancel(r3.ID, "canceled_by_user"); err != nil {
+		t.Fatalf("explicit cancel failed: %v", err)
+	}
+	r3Canceled, _ := eng.RunDetail(r3.ID)
+	if r3Canceled == nil || r3Canceled.Status != "canceled" || r3Canceled.CancelReason != "canceled_by_user" {
+		t.Fatalf("item 1 expected explicit cancel to stay canceled, got %+v", r3Canceled)
 	}
 }

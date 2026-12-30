@@ -747,7 +747,10 @@ func (h *host) handleActionCard(w http.ResponseWriter, r *http.Request, sess *au
 				}
 				resp["run"] = run
 			} else {
-				_ = eng.Cancel(res.RunID, "approval_rejected")
+				if rErr := eng.Reject(res.RunID, "approval_rejected"); rErr != nil {
+					http.Error(w, rErr.Error(), http.StatusConflict)
+					return
+				}
 				if run, _ := eng.RunDetail(res.RunID); run != nil {
 					resp["run"] = run
 				}

@@ -3,6 +3,7 @@ package harness
 
 import (
 	"context"
+	"errors"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
@@ -12,6 +13,42 @@ import (
 
 // ServiceKey names the stage harness registry inside a Cordis Context.
 const ServiceKey cordis.ServiceKey = "harness.registry"
+
+// TransientError marks a harness error as explicitly transient and eligible for bounded retry.
+type TransientError struct {
+	Err error
+}
+
+func (e *TransientError) Error() string {
+	if e == nil || e.Err == nil {
+		return "transient harness error"
+	}
+	return e.Err.Error()
+}
+
+func (e *TransientError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
+
+func (e *TransientError) Transient() bool { return true }
+
+// IsTransientError reports whether err (or any wrapped error) declares Transient() bool == true.
+func IsTransientError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var te interface{ Transient() bool }
+	return errors.As(err, &te) && te.Transient()
+}
+
+// IdempotentRetryer may be implemented by harness adapters that explicitly support safe
+// idempotent replay of side-effect stages (land, release, deploy, rollback).
+type IdempotentRetryer interface {
+	SupportsIdempotentRetry() bool
+}
 
 // Request passes stage execution parameters to a harness Adapter.
 type Request struct {
@@ -37,6 +74,7 @@ type Result struct {
 	CostUSD    float64
 	TokensUsed int
 	TimedOut   bool
+	Transient  bool // true when harness explicitly marks this failure as transient/retryable
 	Paused     bool // true when a human-gate or wait-for-merge pauses the run
 	PauseNote  string
 	CommitSHA  string

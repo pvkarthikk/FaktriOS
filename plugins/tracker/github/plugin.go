@@ -72,7 +72,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 		if !ok {
 			return
 		}
-		if rp.Kind != "run_completed" && rp.Kind != "run_failed" && rp.Kind != "run_canceled" {
+		if rp.Kind != "run_completed" && rp.Kind != "run_failed" && rp.Kind != "run_canceled" && rp.Kind != "run_rejected" {
 			return
 		}
 		reg.autoWriteBackForRun(rp)

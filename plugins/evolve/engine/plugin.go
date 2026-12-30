@@ -186,17 +186,23 @@ func computeRequiresAdmin(req evseam.ProposeRequest) bool {
 }
 
 type evolvePolicy struct {
-	minEpisodes   int
-	minConfidence float64
-	maxOpenBay    int
-	evalWindow    int
-	autoRevert    bool
+	minEpisodes       int
+	minConfidence     float64
+	minImpactPct      float64
+	minImpactExplicit bool
+	cooldown          time.Duration
+	cooldownExplicit  bool
+	maxOpenBay        int
+	evalWindow        int
+	autoRevert        bool
 }
 
 func (s *service) bayEvolvePolicy(bayID string) evolvePolicy {
 	p := evolvePolicy{
 		minEpisodes:   5,
 		minConfidence: 0.80,
+		minImpactPct:  15.0,
+		cooldown:      168 * time.Hour,
 		maxOpenBay:    3,
 		evalWindow:    5,
 		autoRevert:    true, // SPEC-24
@@ -233,11 +239,33 @@ func (s *service) bayEvolvePolicy(bayID string) evolvePolicy {
 			return 0, false
 		}
 	}
+	asFloat := func(v any) (float64, bool) {
+		switch x := v.(type) {
+		case float64:
+			return x, true
+		case int:
+			return float64(x), true
+		case int64:
+			return float64(x), true
+		default:
+			return 0, false
+		}
+	}
 	if n, ok := asInt(ev["min_episodes"]); ok && n > 0 {
 		p.minEpisodes = n
 	}
-	if f, ok := ev["min_confidence"].(float64); ok && f >= 0 && f <= 1 {
+	if f, ok := asFloat(ev["min_confidence"]); ok && f >= 0 && f <= 1 {
 		p.minConfidence = f
+	}
+	if f, ok := asFloat(ev["min_impact_pct"]); ok && f >= 0 {
+		p.minImpactPct = f
+		p.minImpactExplicit = true
+	}
+	if raw, ok := ev["cooldown"].(string); ok && strings.TrimSpace(raw) != "" {
+		if d, err := time.ParseDuration(strings.TrimSpace(raw)); err == nil && d >= 0 {
+			p.cooldown = d
+			p.cooldownExplicit = true
+		}
 	}
 	if n, ok := asInt(ev["max_open_proposals"]); ok && n > 0 {
 		p.maxOpenBay = n
@@ -280,23 +308,12 @@ func (s *service) Propose(req evseam.ProposeRequest) (evseam.Proposal, error) {
 	if err != nil {
 		return evseam.Proposal{}, err
 	}
-	var openCount int
-	_ = db.QueryRow(`SELECT COUNT(*) FROM evolution_proposals WHERE status IN ('open', 'trial')`).Scan(&openCount)
-	if openCount >= maxOpen {
-		return evseam.Proposal{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R8: factory-wide open proposal cap reached (%d/%d)", openCount, maxOpen))
-	}
-
-	ep := s.bayEvolvePolicy(req.BayID)
-	if req.BayID != "" {
-		var bayOpen int
-		_ = db.QueryRow(`SELECT COUNT(*) FROM evolution_proposals WHERE bay_id = ? AND status IN ('open', 'trial')`, req.BayID).Scan(&bayOpen)
-		if bayOpen >= ep.maxOpenBay {
-			return evseam.Proposal{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R8: bay %q open proposal cap reached (%d/%d)", req.BayID, bayOpen, ep.maxOpenBay))
-		}
-	}
 
 	if req.Scope == "" {
 		req.Scope = "bay"
+	}
+	if req.Scope != "bay" && req.Scope != "factory" {
+		return evseam.Proposal{}, fmt.Errorf("invalid evolution proposal scope %q (must be 'bay' or 'factory')", req.Scope)
 	}
 	if req.ProposedBy == "" {
 		if req.Scope == "factory" {
@@ -311,36 +328,127 @@ func (s *service) Propose(req evseam.ProposeRequest) (evseam.Proposal, error) {
 	if req.TargetKind == "" {
 		req.TargetKind = "faktri-yml"
 	}
+	switch req.TargetKind {
+	case "faktri-yml", "factory-config", "playbook", "template":
+	default:
+		return evseam.Proposal{}, fmt.Errorf("invalid evolution target_kind %q", req.TargetKind)
+	}
 	if req.TargetPath == "" {
 		req.TargetPath = "faktri.yml"
 	}
+	if strings.TrimSpace(req.Title) == "" {
+		return evseam.Proposal{}, fmt.Errorf("evolution proposal requires a non-empty title")
+	}
+	if strings.TrimSpace(req.Summary) == "" {
+		return evseam.Proposal{}, fmt.Errorf("evolution proposal requires a non-empty summary")
+	}
+	if strings.TrimSpace(req.Patch) == "" {
+		return evseam.Proposal{}, fmt.Errorf("evolution proposal requires a non-empty patch")
+	}
+
 	req.EpisodeIDs = dedupStrings(req.EpisodeIDs)
 	if len(req.EpisodeIDs) == 0 {
 		return evseam.Proposal{}, fmt.Errorf("R3: at least one supporting episode_id is required")
 	}
 
-	// R3 / Item 11: Daemon computes confidence strictly from verified unique untainted SQLite memory_entries (NEVER trusts AIConfidence).
+	// R3 / Item 4: Strictly validate EVERY supplied episode_id (missing, tainted, or wrong-bay is invalid evidence -> error).
 	verified := 0
 	for _, eid := range req.EpisodeIDs {
-		var c int
-		if db.QueryRow(`SELECT COUNT(*) FROM memory_entries WHERE id = ? AND tainted = 0`, eid).Scan(&c) == nil && c > 0 {
-			verified++
+		var epBay string
+		var tainted int
+		qErr := db.QueryRow(`SELECT bay_id, tainted FROM memory_entries WHERE id = ?`, eid).Scan(&epBay, &tainted)
+		if qErr != nil {
+			return evseam.Proposal{}, fmt.Errorf("R3: invalid or unknown episode_id %q", eid)
+		}
+		if tainted != 0 {
+			return evseam.Proposal{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R6/R3: tainted episode_id %q cannot support an evolution proposal", eid))
+		}
+		if req.Scope == "bay" && req.BayID != "" && epBay != "" && epBay != req.BayID {
+			return evseam.Proposal{}, fmt.Errorf("R3: episode_id %q belongs to bay %q, not %q", eid, epBay, req.BayID)
+		}
+		verified++
+	}
+
+	ep := s.bayEvolvePolicy(req.BayID)
+	confidence := daemonConfidence(verified)
+	reqAdmin := computeRequiresAdmin(req)
+	fid := s.factoryID()
+
+	// Item 4: Valid evidence below ANY configured threshold stays quietly in observing state
+	// (no error, no DB row, no open-proposal slot consumed, no approval request, no notification).
+	var unmet []string
+	if verified < ep.minEpisodes {
+		unmet = append(unmet, fmt.Sprintf("min_episodes (%d/%d)", verified, ep.minEpisodes))
+	}
+	if confidence < ep.minConfidence {
+		unmet = append(unmet, fmt.Sprintf("min_confidence (%.2f<%.2f)", confidence, ep.minConfidence))
+	}
+	if req.ProjectedImpactPct != nil && *req.ProjectedImpactPct < ep.minImpactPct {
+		unmet = append(unmet, fmt.Sprintf("min_impact_pct (%.1f<%.1f)", *req.ProjectedImpactPct, ep.minImpactPct))
+	} else if ep.minImpactExplicit && req.ProjectedImpactPct == nil {
+		unmet = append(unmet, fmt.Sprintf("min_impact_pct (missing<%.1f)", ep.minImpactPct))
+	}
+	if ep.cooldown > 0 {
+		var lastUpdated string
+		q := `SELECT updated_at FROM evolution_proposals WHERE status IN ('rejected', 'reverted') AND bay_id = ? AND target_path = ? AND patch = ? ORDER BY updated_at DESC LIMIT 1`
+		args := []any{req.BayID, req.TargetPath, req.Patch}
+		if ep.cooldownExplicit {
+			q = `SELECT updated_at FROM evolution_proposals WHERE status IN ('rejected', 'reverted') AND bay_id = ? AND category = ? AND target_path = ? ORDER BY updated_at DESC LIMIT 1`
+			args = []any{req.BayID, req.Category, req.TargetPath}
+		}
+		if db.QueryRow(q, args...).Scan(&lastUpdated) == nil && lastUpdated != "" {
+			if ts, err := time.Parse(time.RFC3339, lastUpdated); err == nil && time.Since(ts) < ep.cooldown {
+				unmet = append(unmet, fmt.Sprintf("cooldown (%s remaining)", (ep.cooldown-time.Since(ts)).Round(time.Second)))
+			}
 		}
 	}
-	if verified < ep.minEpisodes {
-		return evseam.Proposal{}, fmt.Errorf("F20/R3: evolution proposal requires at least %d verified untainted episodes (got %d)", ep.minEpisodes, verified)
+	if len(unmet) > 0 {
+		return evseam.Proposal{
+			Scope:          req.Scope,
+			FactoryID:      fid,
+			BayID:          req.BayID,
+			ProposedBy:     req.ProposedBy,
+			Category:       req.Category,
+			Title:          req.Title,
+			Summary:        req.Summary,
+			TargetKind:     req.TargetKind,
+			TargetPath:     req.TargetPath,
+			Patch:          req.Patch,
+			EpisodeIDs:     req.EpisodeIDs,
+			Confidence:     confidence,
+			Verdict:        "pending",
+			RequiresAdmin:  reqAdmin,
+			Status:         evseam.StatusObserving,
+			ObserveReasons: unmet,
+		}, nil
 	}
-	confidence := daemonConfidence(verified)
-	if confidence < ep.minConfidence {
-		return evseam.Proposal{}, fmt.Errorf("F20/R3: daemon-computed confidence %.2f is below min_confidence %.2f", confidence, ep.minConfidence)
+
+	// Deduplicate identical already-open/trial proposal instead of emitting duplicates.
+	var existingID string
+	if db.QueryRow(`SELECT id FROM evolution_proposals WHERE status IN ('open', 'trial') AND scope = ? AND bay_id = ? AND target_kind = ? AND target_path = ? AND title = ? AND patch = ? ORDER BY created_at DESC LIMIT 1`,
+		req.Scope, req.BayID, req.TargetKind, req.TargetPath, req.Title, req.Patch).Scan(&existingID) == nil && existingID != "" {
+		if existing, gErr := s.Get(existingID); gErr == nil && existing != nil {
+			return *existing, nil
+		}
 	}
-	// R3: Daemon computes requires_admin (NEVER trusts AIRequiresAdmin: false!).
-	reqAdmin := computeRequiresAdmin(req)
+
+	var openCount int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM evolution_proposals WHERE status IN ('open', 'trial')`).Scan(&openCount)
+	if openCount >= maxOpen {
+		return evseam.Proposal{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R8: factory-wide open proposal cap reached (%d/%d)", openCount, maxOpen))
+	}
+	if req.BayID != "" {
+		var bayOpen int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM evolution_proposals WHERE bay_id = ? AND status IN ('open', 'trial')`, req.BayID).Scan(&bayOpen)
+		if bayOpen >= ep.maxOpenBay {
+			return evseam.Proposal{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R8: bay %q open proposal cap reached (%d/%d)", req.BayID, bayOpen, ep.maxOpenBay))
+		}
+	}
+
 	// R3: Verdict starts as "pending" until daemon evaluates full eval_window_runs against baseline metrics.
 	verdict := "pending"
 
 	id := newID("EV")
-	fid := s.factoryID()
 	now := time.Now().UTC().Format(time.RFC3339)
 
 	// Validate against embedded evolution-proposal.v1.schema.json!

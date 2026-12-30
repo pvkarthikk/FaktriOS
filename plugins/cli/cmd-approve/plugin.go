@@ -102,7 +102,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	var rejNote string
 	rejectCmd := &cobra.Command{
 		Use:   "reject <approval-or-run-id>",
-		Short: "Reject a pending approval gate and cancel the associated run or handoff delivery",
+		Short: "Reject a pending approval gate and mark the associated run or handoff delivery rejected",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			sess, err := currentSession()
@@ -121,7 +121,9 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 				return nil
 			}
 			if apr.RunID != "" {
-				_ = eng.Cancel(apr.RunID, "approval_rejected")
+				if rErr := eng.Reject(apr.RunID, "approval_rejected"); rErr != nil {
+					return rErr
+				}
 			}
 			fmt.Fprintf(c.OutOrStdout(), "Rejected %s\n", apr.ID)
 			return nil

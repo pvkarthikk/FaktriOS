@@ -51,7 +51,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 		if !ok {
 			return
 		}
-		if rp.Kind != "run_completed" && rp.Kind != "run_failed" && rp.Kind != "run_canceled" {
+		if rp.Kind != "run_completed" && rp.Kind != "run_failed" && rp.Kind != "run_canceled" && rp.Kind != "run_rejected" {
 			return
 		}
 		l.recordAutoReceiptForRun(rp)
@@ -95,6 +95,9 @@ func (l *ledger) recordAutoReceiptForRun(rp engseam.RunEventPayload) {
 			outcome = "succeeded"
 			summary = fmt.Sprintf("Run %s completed successfully", rp.RunID)
 		}
+	case "run_rejected":
+		outcome = "rejected"
+		summary = fmt.Sprintf("Run %s rejected at approval gate", rp.RunID)
 	case "run_canceled":
 		if cancelReason == "approval_rejected" {
 			outcome = "rejected"
