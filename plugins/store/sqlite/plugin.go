@@ -43,6 +43,9 @@ func (plugin) Apply(ctx *cordis.Context, cfg any) error {
 		return err
 	}
 	ctx.Effect(func() {
+		s.mu.Lock()
+		s.disposed = true
+		s.mu.Unlock()
 		_ = s.Close()
 	})
 	return nil
@@ -54,6 +57,7 @@ type sqliteStore struct {
 	mu           sync.Mutex
 	db           *sql.DB
 	openedPath   string
+	disposed     bool
 	extraFS      []migSource
 }
 
@@ -97,6 +101,9 @@ func (s *sqliteStore) EnsureHome() error {
 func (s *sqliteStore) DB() (*sql.DB, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.disposed {
+		return nil, fmt.Errorf("store/sqlite: context disposed")
+	}
 	target := s.DBPath()
 	if s.db != nil && s.openedPath == target {
 		return s.db, nil

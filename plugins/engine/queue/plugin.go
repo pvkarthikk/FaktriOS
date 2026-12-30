@@ -90,7 +90,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 		}
 		s.mu.Unlock()
 		for i, id := range ids {
-			if r, err := s.RunDetail(id); err == nil && r != nil && (r.Status == "awaiting_approval" || r.Status == "awaiting_pr_merge") {
+			if r, err := s.RunDetail(id); err != nil || (r != nil && (r.Status == "awaiting_approval" || r.Status == "awaiting_pr_merge")) {
 				continue
 			}
 			_ = s.wt.Release(wts[i])
