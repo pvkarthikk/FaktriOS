@@ -1,4 +1,5 @@
-// Package sandboxos implements an OS-level sandbox.runner Cordis plugin (S3, S10, N1, R2).
+// Package sandboxos implements an OS-level sandbox.runner Cordis plugin (S3, S10, N1, R2, K1, K4)
+// enforcing real per-role HTTP/HTTPS egress rules via an embedded forward proxy.
 package sandboxos
 
 import (
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
+	"github.com/pvkarthikk/FaktriOS/internal/egressproxy"
 	policyseam "github.com/pvkarthikk/FaktriOS/internal/seams/policy"
 	sbseam "github.com/pvkarthikk/FaktriOS/internal/seams/sandbox"
 )
@@ -58,11 +60,19 @@ func (*runner) Prepare(spec sbseam.Spec) (sbseam.Instance, error) {
 	}
 	spec.Secrets = cleanSecrets
 
-	return &instance{spec: spec}, nil
+	inst := &instance{spec: spec}
+	// K1: Always launch a real forward HTTP/HTTPS CONNECT egress proxy enforcing this role's rules.
+	proxy, err := egressproxy.New("127.0.0.1:0", inst.CheckHostAllowed)
+	if err != nil {
+		return nil, fmt.Errorf("sandbox/os start egress proxy: %w", err)
+	}
+	inst.proxy = proxy
+	return inst, nil
 }
 
 type instance struct {
-	spec sbseam.Spec
+	spec  sbseam.Spec
+	proxy *egressproxy.Server
 }
 
 func (i *instance) Spec() sbseam.Spec { return i.spec }
@@ -81,7 +91,12 @@ func (i *instance) CheckHostAllowed(host string, port int) error {
 		return fmt.Errorf("sandbox policy (R2): stage role %q has network=none; host %q denied", i.spec.StageRole, host)
 	}
 	for _, ah := range i.spec.AllowedHosts {
-		if strings.EqualFold(strings.TrimSpace(ah), h) {
+		ah = strings.ToLower(strings.TrimSpace(ah))
+		if ah == "" {
+			continue
+		}
+		// Allow exact host or host:port match in allowed_hosts.
+		if ah == h || ah == fmt.Sprintf("%s:%d", h, port) {
 			return nil
 		}
 	}
@@ -91,7 +106,7 @@ func (i *instance) CheckHostAllowed(host string, port int) error {
 func (i *instance) buildEnv() ([]string, map[string]string) {
 	envMap := map[string]string{}
 	// Inherit minimal safe host vars for toolchains (PATH, HOME, TEMP, etc.)
-	// while stripping any host FAKTRI_* secret or credential tokens.
+	// while stripping any host secret/credential tokens or bypassing proxy vars.
 	for _, kv := range os.Environ() {
 		parts := strings.SplitN(kv, "=", 2)
 		if len(parts) != 2 {
@@ -100,6 +115,9 @@ func (i *instance) buildEnv() ([]string, map[string]string) {
 		k, v := parts[0], parts[1]
 		upper := strings.ToUpper(k)
 		if strings.Contains(upper, "SECRET") || strings.Contains(upper, "TOKEN") || strings.Contains(upper, "PASSWORD") || strings.Contains(upper, "API_KEY") {
+			continue
+		}
+		if upper == "HTTP_PROXY" || upper == "HTTPS_PROXY" || upper == "ALL_PROXY" || upper == "NO_PROXY" {
 			continue
 		}
 		envMap[k] = v
@@ -118,10 +136,23 @@ func (i *instance) buildEnv() ([]string, map[string]string) {
 		blocked = append(blocked, strconv.Itoa(p))
 	}
 	envMap["FAKTRI_SANDBOX"] = "os-sandbox"
+	envMap["FAKTRI_SANDBOX_EFFECTIVE"] = "os-egress-proxy"
 	envMap["FAKTRI_STAGE_ROLE"] = i.spec.StageRole
 	envMap["FAKTRI_NETWORK_MODE"] = i.spec.Network
 	envMap["FAKTRI_ALLOWED_HOSTS"] = strings.Join(i.spec.AllowedHosts, ",")
 	envMap["FAKTRI_BLOCKED_PORTS"] = strings.Join(blocked, ",")
+	if i.proxy != nil {
+		pu := i.proxy.URL()
+		envMap["HTTP_PROXY"] = pu
+		envMap["HTTPS_PROXY"] = pu
+		envMap["ALL_PROXY"] = pu
+		envMap["http_proxy"] = pu
+		envMap["https_proxy"] = pu
+		envMap["all_proxy"] = pu
+		envMap["NO_PROXY"] = ""
+		envMap["no_proxy"] = ""
+		envMap["FAKTRI_EGRESS_PROXY"] = pu
+	}
 
 	out := make([]string, 0, len(envMap))
 	for k, v := range envMap {
@@ -182,16 +213,33 @@ func (i *instance) Exec(ctx context.Context, argv []string, stdin string) (sbsea
 	return res, nil
 }
 
+// DefaultWindowsShell returns pwsh if available on PATH, otherwise powershell.exe.
+func DefaultWindowsShell() string {
+	if p, err := exec.LookPath("pwsh"); err == nil {
+		return p
+	}
+	if p, err := exec.LookPath("powershell.exe"); err == nil {
+		return p
+	}
+	return "powershell.exe"
+}
+
 func resolveArgv(argv []string) (string, []string) {
 	if runtime.GOOS == "windows" && (argv[0] == "/bin/sh" || argv[0] == "/bin/bash" || argv[0] == "sh" || argv[0] == "bash") {
 		if shPath, err := exec.LookPath("sh"); err == nil {
 			return shPath, argv[1:]
 		}
+		// K4: Fall back to PowerShell (never broken cmd /C) when sh is not on PATH on Windows.
 		if len(argv) >= 3 && argv[1] == "-c" {
-			return "cmd", []string{"/C", argv[2]}
+			return DefaultWindowsShell(), []string{"-NoProfile", "-NonInteractive", "-Command", argv[2]}
 		}
 	}
 	return argv[0], argv[1:]
 }
 
-func (*instance) Cleanup() error { return nil }
+func (i *instance) Cleanup() error {
+	if i.proxy != nil {
+		return i.proxy.Close()
+	}
+	return nil
+}

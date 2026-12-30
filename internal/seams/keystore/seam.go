@@ -13,3 +13,8 @@ type Store interface {
 	Delete(key string) error
 	Has(key string) bool
 }
+
+// BackendReporter is optionally implemented by keystore plugins to report their actual active backend.
+type BackendReporter interface {
+	BackendName() string
+}

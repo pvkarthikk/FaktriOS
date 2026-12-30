@@ -5,7 +5,9 @@ import (
 	"bufio"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
+	"strings"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	"github.com/pvkarthikk/FaktriOS/internal/exitcode"
@@ -265,13 +267,23 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 			Short: "Serve JSON-RPC 2.0 MCP over stdio (capped at operator role)",
 			RunE: func(c *cobra.Command, _ []string) error {
 				sc := bufio.NewScanner(os.Stdin)
+				sc.Buffer(make([]byte, 64*1024), 10*1024*1024)
 				for sc.Scan() {
-					line := sc.Bytes()
-					if len(line) == 0 {
+					line := strings.TrimSpace(sc.Text())
+					if line == "" {
 						continue
 					}
-					resp, err := mcpSrv.HandleJSONRPC("operator", line)
+					resp, err := mcpSrv.HandleJSONRPC("operator", []byte(line))
 					if err != nil {
+						errResp, _ := json.Marshal(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      nil,
+							"error":   map[string]any{"code": -32700, "message": err.Error()},
+						})
+						fmt.Fprintln(c.OutOrStdout(), string(errResp))
+						continue
+					}
+					if len(resp) == 0 {
 						continue
 					}
 					fmt.Fprintln(c.OutOrStdout(), string(resp))
@@ -281,6 +293,83 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 		},
 	)
 
+	// 8. faktri secret set/has/delete (K12)
+	var secretPrefix string
+	var secretFromStdin bool
+	var secretValue string
+	secretCmd := &cobra.Command{Use: "secret", Short: "Manage OS-protected stage and integration secrets in the keystore (K11, K12)"}
+	secretKey := func(name string) string {
+		if secretPrefix == "" {
+			if strings.Contains(name, ".") {
+				return name
+			}
+			return "secret." + name
+		}
+		if secretPrefix == "raw" {
+			return name
+		}
+		return secretPrefix + "." + name
+	}
+	secretSetCmd := &cobra.Command{
+		Use:   "set <name>",
+		Short: "Store a secret value in the OS keystore (reads stdin if --stdin or no --value)",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(c *cobra.Command, args []string) error {
+			val := secretValue
+			if secretFromStdin || val == "" {
+				b, err := io.ReadAll(c.InOrStdin())
+				if err != nil {
+					return err
+				}
+				val = strings.TrimRight(string(b), "\r\n")
+			}
+			if val == "" {
+				return exitcode.Wrap(exitcode.Manifest, fmt.Errorf("secret value cannot be empty (pass --value or --stdin)"))
+			}
+			k := secretKey(args[0])
+			if err := ks.Set(k, []byte(val)); err != nil {
+				return err
+			}
+			fmt.Fprintf(c.OutOrStdout(), "Stored secret %s\n", k)
+			return nil
+		},
+	}
+	secretSetCmd.Flags().StringVar(&secretPrefix, "prefix", "secret", "Keystore prefix (secret, landing, tracker, channel, llm, or raw)")
+	secretSetCmd.Flags().StringVar(&secretValue, "value", "", "Secret value (prefer --stdin to avoid shell history)")
+	secretSetCmd.Flags().BoolVar(&secretFromStdin, "stdin", false, "Read secret value from stdin")
+
+	secretHasCmd := &cobra.Command{
+		Use:   "has <name>",
+		Short: "Check whether a secret exists in the keystore",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(c *cobra.Command, args []string) error {
+			k := secretKey(args[0])
+			present := ks.Has(k)
+			fmt.Fprintf(c.OutOrStdout(), "%s: %v\n", k, present)
+			if !present {
+				return exitcode.Wrap(exitcode.Auth, fmt.Errorf("secret %s not found", k))
+			}
+			return nil
+		},
+	}
+	secretHasCmd.Flags().StringVar(&secretPrefix, "prefix", "secret", "Keystore prefix")
+
+	secretDelCmd := &cobra.Command{
+		Use:   "delete <name>",
+		Short: "Delete a secret from the keystore",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(c *cobra.Command, args []string) error {
+			k := secretKey(args[0])
+			if err := ks.Delete(k); err != nil {
+				return err
+			}
+			fmt.Fprintf(c.OutOrStdout(), "Deleted secret %s\n", k)
+			return nil
+		},
+	}
+	secretDelCmd.Flags().StringVar(&secretPrefix, "prefix", "secret", "Keystore prefix")
+	secretCmd.AddCommand(secretSetCmd, secretHasCmd, secretDelCmd)
+
 	ctx.Effect(reg.RegisterCommand(withdrawCmd))
 	ctx.Effect(reg.RegisterCommand(rolloutCmd))
 	ctx.Effect(reg.RegisterCommand(promoteCmd))
@@ -288,5 +377,6 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	ctx.Effect(reg.RegisterCommand(backupCmd))
 	ctx.Effect(reg.RegisterCommand(dataCmd))
 	ctx.Effect(reg.RegisterCommand(mcpCmd))
+	ctx.Effect(reg.RegisterCommand(secretCmd))
 	return nil
 }

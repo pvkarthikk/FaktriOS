@@ -531,15 +531,20 @@ func (r *Runner) execStageHarness(run *engseam.Run, m *mseam.Manifest, wt *wtsea
 	} else if d := parseDuration(hcfg.Timeout); d > 0 {
 		spec.Timeout = d
 	}
-	// Resolve declared stage secrets from keystore ONLY when not simulating/preflight and not build (S10, N12).
+	// Resolve declared stage secrets from keystore ONLY when not simulating/preflight and not build (S10, N12, K12).
 	if !sim && stage.Role != "build" {
 		for _, secName := range stage.Secrets {
-			if val, err := r.ks.Get("secret." + secName); err == nil {
-				spec.Secrets[secName] = string(val)
-				r.redact.RegisterSecret(string(val))
-			} else {
-				spec.Secrets[secName] = "faktri-ks-placeholder-" + secName
+			val, err := r.ks.Get("secret." + secName)
+			if err != nil || len(val) == 0 {
+				msg := fmt.Sprintf("S10/K12: required secret %q for stage %q is missing from keystore (store it via `faktri secret set %s`)", secName, stage.ID, secName)
+				_, _ = r.audit.Append(run.InitiatorID, "system", "stage_secret_missing", run.BayID+"/"+run.ID+"/"+stage.ID, map[string]any{
+					"secret": secName,
+					"stage":  stage.ID,
+				})
+				return hseam.Result{ExitCode: exitcode.Auth, Stderr: msg + "\n"}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("%s", msg))
 			}
+			spec.Secrets[secName] = string(val)
+			r.redact.RegisterSecret(string(val))
 		}
 	}
 

@@ -45,26 +45,24 @@ type fileKeystore struct {
 	store storeseam.Store
 }
 
-func (k *fileKeystore) keyFile() string  { return filepath.Join(k.store.HomeDir(), "keystore.key") }
-func (k *fileKeystore) dataFile() string { return filepath.Join(k.store.HomeDir(), "keystore.enc") }
+func (k *fileKeystore) dataFile() string    { return filepath.Join(k.store.HomeDir(), "keystore.enc") }
+func (k *fileKeystore) BackendName() string { return keystoreBackendName() }
 
 func (k *fileKeystore) loadMasterKeyLocked() ([]byte, error) {
 	if err := k.store.EnsureHome(); err != nil {
 		return nil, err
 	}
-	kf := k.keyFile()
-	if raw, err := os.ReadFile(kf); err == nil && len(raw) == 32 {
+	if raw, err := unprotectMasterKey(k.store.HomeDir()); err == nil && len(raw) == 32 {
 		return raw, nil
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
 	}
 	key := make([]byte, 32)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
 		return nil, err
 	}
-	if err := os.WriteFile(kf, key, 0o600); err != nil {
-		return nil, fmt.Errorf("write keystore master key: %w", err)
-	}
-	if runtime.GOOS != "windows" {
-		_ = os.Chmod(kf, 0o600)
+	if err := protectMasterKey(k.store.HomeDir(), key); err != nil {
+		return nil, err
 	}
 	return key, nil
 }

@@ -9,6 +9,7 @@ import (
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	docseam "github.com/pvkarthikk/FaktriOS/internal/seams/doctor"
+	ksseam "github.com/pvkarthikk/FaktriOS/internal/seams/keystore"
 	platseam "github.com/pvkarthikk/FaktriOS/internal/seams/platform"
 )
 
@@ -17,11 +18,14 @@ var Plugin cordis.Plugin = plugin{}
 
 type plugin struct{}
 
-func (plugin) Name() string                { return "platform/os" }
-func (plugin) Inject() []cordis.Dependency { return nil }
+func (plugin) Name() string { return "platform/os" }
+func (plugin) Inject() []cordis.Dependency {
+	return []cordis.Dependency{cordis.Optional(ksseam.ServiceKey)}
+}
 
 func (plugin) Apply(ctx *cordis.Context, _ any) error {
-	p := &provider{}
+	ks, _ := cordis.Use[ksseam.Store](ctx, ksseam.ServiceKey)
+	p := &provider{ks: ks}
 	if _, err := ctx.Provide(platseam.ServiceKey, p); err != nil {
 		return err
 	}
@@ -39,23 +43,34 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	return err
 }
 
-type provider struct{}
+type provider struct {
+	ks ksseam.Store
+}
 
-func (*provider) Capabilities() platseam.Capabilities {
+func (p *provider) Capabilities() platseam.Capabilities {
+	ksBackend := "file-aes256gcm-0600"
+	if runtime.GOOS == "windows" {
+		ksBackend = "windows-dpapi-aes256gcm"
+	}
+	if p.ks != nil {
+		if br, ok := p.ks.(ksseam.BackendReporter); ok {
+			ksBackend = br.BackendName()
+		}
+	}
 	if runtime.GOOS == "windows" {
 		return platseam.Capabilities{
 			OS:              "windows",
 			IPCTransport:    "windows-named-pipe-sid-dacl",
-			KeystoreBackend: "windows-dpapi-aes256gcm",
-			SandboxMode:     "container/appcontainer-probe",
+			KeystoreBackend: ksBackend,
+			SandboxMode:     "container/os-egress-proxy",
 			AppContainerOK:  true,
 		}
 	}
 	return platseam.Capabilities{
 		OS:              runtime.GOOS,
 		IPCTransport:    "unix-socket-0600",
-		KeystoreBackend: "aes256gcm-0600",
-		SandboxMode:     "container/posix",
+		KeystoreBackend: ksBackend,
+		SandboxMode:     "container/os-egress-proxy",
 	}
 }
 
