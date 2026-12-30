@@ -2,6 +2,18 @@
 
 All notable changes to FaktriOS are documented in this file.
 
+## [v1.3.0] — 2026-12-29 (Phase 8 — M4 Exit: Embedded Web UI, Linked Change Sets, Templates, Memory & Governed Evolution)
+
+### Added
+- 5 Phase 8 capability seams under `internal/seams/{webui,changeset,template,memory,evolve}`, SQLite migration `0009_templates_memory_evolve_changeset.sql`, and the `full` Cordis profile (`Extends: ["federated"]`, now default).
+- Embedded React 18 + TypeScript + Vite Web UI under `web/` (`go:embed all:dist` via `web/embed.go`) serving all 12 views directly from the single static Go binary (including `faktri-windows-amd64.exe`) with zero Node.js runtime (`B6`).
+- **Sealed** `plugins/webui/spa` enforcing all `S18` controls: mandatory login (`401`), per-session CSRF verification (`403`), `Host`/`Origin` allow-listing (`403`), strict CSP (`default-src 'self'; object-src 'none'`), HTML/XSS sanitization, HMAC-signed daemon-only Action Cards, and refusal of non-loopback binds without TLS 1.3.
+- `plugins/changeset/linked` (`G6`): linked PRs across 2+ bays, single bundle approval gate, strict topological dependency-order merge, and atomic abort emitting zero releases on partial failure.
+- `plugins/template/catalog` (`F19`, `N15`, `N16`, `N18`, `N19`): 8 curated v1 combos validated offline against `template.v1.schema.json`, admin-only Git pack pinning with commit + pre-extract SHA-256 verification, strict non-union `allowed_hosts` merging (`protected_paths` union only), and 3-way template diff/upgrade.
+- `plugins/memory/store` (`F20`, `R6`, `R7`): bay-isolated 3-tier memory (`episodic → semantic → procedural`, sharing off by default), taint propagation through facts and playbooks (tainted playbooks stay `active = 0` until human approval), `365d` max pin cap, and `data purge --scope memory`.
+- `plugins/evolve/engine` (`F20`, `R3`, `R4`, `R8`): off by default with factory-wide open proposal cap, daemon-computed confidence/verdict/`requires_admin` overriding AI-supplied flags, local trial overlays without touching `trusted_branch`, adoption gated on `git-land` PR + `faktri trust`, and automatic revert on regression.
+- `plugins/cli/cmd-full` (`ui`, `changeset`, `template`, `memory`, `evolve`), unit tests (`plugins/webui/spa/plugin_test.go`), and the official **M4 Exit Test** (`tests/acceptance/phase08_m4_exit_test.go`).
+
 ## [v1.2.0] — 2026-12-29 (Phase 7 — M3 Exit: Multi-Factory Federation, S6–S9/S19, Attestations & Audit Anchor)
 
 ### Added

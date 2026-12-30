@@ -106,13 +106,19 @@ import (
 	trackerextra "github.com/pvkarthikk/FaktriOS/plugins/tracker/extra"
 	trackergithub "github.com/pvkarthikk/FaktriOS/plugins/tracker/github"
 	trustgit "github.com/pvkarthikk/FaktriOS/plugins/trust/git"
+	changesetlinked "github.com/pvkarthikk/FaktriOS/plugins/changeset/linked"
+	cmdfull "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-full"
+	evolveengine "github.com/pvkarthikk/FaktriOS/plugins/evolve/engine"
+	memorystore "github.com/pvkarthikk/FaktriOS/plugins/memory/store"
+	templatecatalog "github.com/pvkarthikk/FaktriOS/plugins/template/catalog"
 	watcherreg "github.com/pvkarthikk/FaktriOS/plugins/watcher/registry"
+	webuispa "github.com/pvkarthikk/FaktriOS/plugins/webui/spa"
 	withdrawcore "github.com/pvkarthikk/FaktriOS/plugins/withdraw/core"
 	worktreegit "github.com/pvkarthikk/FaktriOS/plugins/worktree/git"
 )
 
 // DefaultProfileName is the active default profile mounted by the CLI binary.
-const DefaultProfileName = "federated"
+const DefaultProfileName = "full"
 
 // DefaultLoader returns a Loader populated with FaktriOS's built-in profiles.
 func DefaultLoader() *cordis.Loader {
@@ -248,6 +254,21 @@ func DefaultLoader() *cordis.Loader {
 			{Plugin: rolloutstaged.Plugin},
 			{Plugin: withdrawcore.Plugin},
 			{Plugin: platformos.Plugin},
+		},
+	})
+
+	// Phase 8 (M4 Exit): Full Spec Parity — Embedded Web UI (S18), Change Sets (G6),
+	// Composable Templates (F19), 3-Tier Memory & Governed Evolution (F20).
+	l.Register(cordis.Profile{
+		Name:    "full",
+		Extends: []string{"federated"},
+		Entries: []cordis.ProfileEntry{
+			{Plugin: cmdfull.Plugin},
+			{Plugin: webuispa.Plugin},
+			{Plugin: evolveengine.Plugin},
+			{Plugin: memorystore.Plugin},
+			{Plugin: templatecatalog.Plugin},
+			{Plugin: changesetlinked.Plugin},
 		},
 	})
 

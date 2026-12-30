@@ -1,0 +1,533 @@
+// Package evolveengine implements evolve.engine: off-by-default evolution with factory cap (R8),
+// daemon-computed confidence/verdict/requires_admin (R3), local trial overlays -> git-land PR + faktri trust (R4),
+// and automatic revert on regression.
+package evolveengine
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/pvkarthikk/FaktriOS/internal/cordis"
+	"github.com/pvkarthikk/FaktriOS/internal/exitcode"
+	auditseam "github.com/pvkarthikk/FaktriOS/internal/seams/audit"
+	authseam "github.com/pvkarthikk/FaktriOS/internal/seams/auth"
+	evseam "github.com/pvkarthikk/FaktriOS/internal/seams/evolve"
+	metricsseam "github.com/pvkarthikk/FaktriOS/internal/seams/metrics"
+	schemaseam "github.com/pvkarthikk/FaktriOS/internal/seams/schema"
+	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
+)
+
+// Plugin provides evolve.engine (F20, R3, R4, R8).
+var Plugin cordis.Plugin = plugin{}
+
+type plugin struct{}
+
+func (plugin) Name() string { return "evolve/engine" }
+func (plugin) Inject() []cordis.Dependency {
+	return []cordis.Dependency{
+		cordis.Require(storeseam.ServiceKey),
+		cordis.Require(metricsseam.ServiceKey),
+		cordis.Require(schemaseam.ServiceKey),
+		cordis.Require(authseam.ServiceKey),
+		cordis.Require(auditseam.ServiceKey),
+	}
+}
+
+func (plugin) Apply(ctx *cordis.Context, _ any) error {
+	st, _ := cordis.MustUse[storeseam.Store](ctx, storeseam.ServiceKey)
+	mc, _ := cordis.MustUse[metricsseam.Collector](ctx, metricsseam.ServiceKey)
+	sc, _ := cordis.MustUse[schemaseam.Registry](ctx, schemaseam.ServiceKey)
+	au, _ := cordis.MustUse[authseam.Service](ctx, authseam.ServiceKey)
+	aud, _ := cordis.MustUse[auditseam.Service](ctx, auditseam.ServiceKey)
+
+	_, err := ctx.Provide(evseam.ServiceKey, &service{
+		store:   st,
+		metrics: mc,
+		schemas: sc,
+		auth:    au,
+		audit:   aud,
+	})
+	return err
+}
+
+type service struct {
+	store   storeseam.Store
+	metrics metricsseam.Collector
+	schemas schemaseam.Registry
+	auth    authseam.Service
+	audit   auditseam.Service
+}
+
+func newID(prefix string) string {
+	b := make([]byte, 5)
+	_, _ = rand.Read(b)
+	return prefix + "-" + strings.ToUpper(hex.EncodeToString(b))
+}
+
+func (s *service) Config() (enabled bool, maxOpenFactory int) {
+	maxOpenFactory = 5 // default factory-wide cap when enabled (R8)
+	db, err := s.store.DB()
+	if err != nil {
+		return false, maxOpenFactory
+	}
+	var en string
+	if db.QueryRow(`SELECT value FROM factory_settings WHERE key = 'evolve_enabled'`).Scan(&en) == nil {
+		enabled = en == "true"
+	}
+	var capStr string
+	if db.QueryRow(`SELECT value FROM factory_settings WHERE key = 'evolve_max_open'`).Scan(&capStr) == nil {
+		if n, err := strconv.Atoi(capStr); err == nil && n > 0 {
+			maxOpenFactory = n
+		}
+	}
+	return enabled, maxOpenFactory
+}
+
+func (s *service) Enable(enabled bool, maxOpenFactory int, actorID string) error {
+	ok, err := s.auth.CheckRole(actorID, authseam.RoleAdmin, "factory", "*")
+	if err != nil || !ok {
+		return exitcode.Wrap(exitcode.Auth, fmt.Errorf("R8: admin role required to enable/configure evolution"))
+	}
+	if maxOpenFactory <= 0 {
+		maxOpenFactory = 5
+	}
+	db, err := s.store.DB()
+	if err != nil {
+		return err
+	}
+	val := "false"
+	if enabled {
+		val = "true"
+	}
+	_, err = db.Exec(`INSERT INTO factory_settings (key, value) VALUES ('evolve_enabled', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, val)
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(`INSERT INTO factory_settings (key, value) VALUES ('evolve_max_open', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, strconv.Itoa(maxOpenFactory))
+	if err == nil {
+		_, _ = s.audit.Append(actorID, "admin", "evolve_configured", "factory", map[string]any{"enabled": enabled, "max_open": maxOpenFactory})
+	}
+	return err
+}
+
+func (s *service) factoryID() string {
+	db, err := s.store.DB()
+	if err != nil {
+		return "local-factory"
+	}
+	var id string
+	if db.QueryRow(`SELECT value FROM factory_settings WHERE key = 'factory_id'`).Scan(&id) == nil && len(id) >= 3 {
+		return id
+	}
+	return "local-factory"
+}
+
+// computeRequiresAdmin enforces R3 + S5: factory-config, template, factory-scope, and any
+// security/network/secrets/trigger/ceiling diff ALWAYS require admin, ignoring AI-supplied false!
+func computeRequiresAdmin(req evseam.ProposeRequest) bool {
+	if req.Scope == "factory" || req.TargetKind == "factory-config" || req.TargetKind == "template" {
+		return true
+	}
+	low := strings.ToLower(req.Patch + " " + req.TargetPath)
+	sensitive := []string{
+		"allowed_hosts", "redact_secrets", "secrets", "triggers",
+		"ceilings", "protected_paths", "immutable_paths", "isolation",
+		"allow_self_approval", "plugin_sha256", "image",
+	}
+	for _, kw := range sensitive {
+		if strings.Contains(low, kw) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *service) Propose(req evseam.ProposeRequest) (evseam.Proposal, error) {
+	enabled, maxOpen := s.Config()
+	if !enabled {
+		return evseam.Proposal{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R8: self-evolution is disabled by default (enable with admin `faktri evolve enable`)"))
+	}
+	db, err := s.store.DB()
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	var openCount int
+	_ = db.QueryRow(`SELECT COUNT(*) FROM evolution_proposals WHERE status IN ('open', 'trial')`).Scan(&openCount)
+	if openCount >= maxOpen {
+		return evseam.Proposal{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R8: factory-wide open proposal cap reached (%d/%d)", openCount, maxOpen))
+	}
+
+	if req.Scope == "" {
+		req.Scope = "bay"
+	}
+	if req.ProposedBy == "" {
+		if req.Scope == "factory" {
+			req.ProposedBy = "factory-manager"
+		} else {
+			req.ProposedBy = "bay-manager"
+		}
+	}
+	if req.Category == "" {
+		req.Category = "verify-speed"
+	}
+	if req.TargetKind == "" {
+		req.TargetKind = "faktri-yml"
+	}
+	if req.TargetPath == "" {
+		req.TargetPath = "faktri.yml"
+	}
+	if len(req.EpisodeIDs) == 0 {
+		return evseam.Proposal{}, fmt.Errorf("R3: at least one supporting episode_id is required")
+	}
+
+	// R3: Daemon computes confidence strictly from verified SQLite memory_entries (NEVER trusts AIConfidence).
+	verified := 0
+	for _, eid := range req.EpisodeIDs {
+		var c int
+		if db.QueryRow(`SELECT COUNT(*) FROM memory_entries WHERE id = ? AND tainted = 0`, eid).Scan(&c) == nil && c > 0 {
+			verified++
+		}
+	}
+	confidence := math.Round(math.Min(0.95, float64(verified)/5.0)*100) / 100
+	if verified == 0 {
+		confidence = 0.05
+	}
+	// R3: Daemon computes requires_admin (NEVER trusts AIRequiresAdmin: false!).
+	reqAdmin := computeRequiresAdmin(req)
+	// R3: Verdict starts as "pending" until daemon evaluates trial outcomes against baseline metrics.
+	verdict := "pending"
+
+	id := newID("EV")
+	fid := s.factoryID()
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	// Validate against embedded evolution-proposal.v1.schema.json!
+	schemaDoc := map[string]any{
+		"proposal_version": "faktri.evolve/v1",
+		"proposal_id":      id,
+		"scope":            req.Scope,
+		"factory_id":       fid,
+		"proposed_by":      req.ProposedBy,
+		"category":         req.Category,
+		"title":            req.Title,
+		"summary":          req.Summary,
+		"evidence": map[string]any{
+			"episode_count": len(req.EpisodeIDs),
+			"confidence":    confidence,
+			"episode_ids":   req.EpisodeIDs,
+		},
+		"diff": map[string]any{
+			"target_kind": req.TargetKind,
+			"target_path": req.TargetPath,
+			"patch":       req.Patch,
+		},
+		"requires_admin": reqAdmin,
+		"status":         "proposed",
+		"created_at":     now,
+	}
+	if req.BayID != "" {
+		schemaDoc["bay_id"] = req.BayID
+	}
+	rawSchemaBytes, _ := json.Marshal(schemaDoc)
+	var normalizedDoc any
+	dec := json.NewDecoder(strings.NewReader(string(rawSchemaBytes)))
+	dec.UseNumber()
+	_ = dec.Decode(&normalizedDoc)
+	findings := s.schemas.ValidateNamed("evolution-proposal.v1.schema.json", normalizedDoc)
+	if len(findings) > 0 {
+		return evseam.Proposal{}, fmt.Errorf("evolution proposal schema error at %s: %s", findings[0].Path, findings[0].Message)
+	}
+
+	epJSON, _ := json.Marshal(req.EpisodeIDs)
+	reqAdminInt := 0
+	if reqAdmin {
+		reqAdminInt = 1
+	}
+	_, err = db.Exec(`INSERT INTO evolution_proposals
+		(id, scope, factory_id, bay_id, proposed_by, category, title, summary, target_kind, target_path, patch, episode_ids, confidence, verdict, requires_admin, status, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)`,
+		id, req.Scope, fid, req.BayID, req.ProposedBy, req.Category, req.Title, req.Summary,
+		req.TargetKind, req.TargetPath, req.Patch, string(epJSON), confidence, verdict, reqAdminInt, now, now)
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	_, _ = s.audit.Append(req.ProposedBy, "service", "evolve_proposed", id, map[string]any{
+		"confidence":     confidence,
+		"requires_admin": reqAdmin,
+		"target_kind":    req.TargetKind,
+	})
+	p, err := s.Get(id)
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	return *p, nil
+}
+
+func (s *service) Grade(proposalID string) (evseam.Proposal, error) {
+	p, err := s.Get(proposalID)
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	db, err := s.store.DB()
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	verified := 0
+	for _, eid := range p.EpisodeIDs {
+		var c int
+		if db.QueryRow(`SELECT COUNT(*) FROM memory_entries WHERE id = ? AND tainted = 0`, eid).Scan(&c) == nil && c > 0 {
+			verified++
+		}
+	}
+	conf := math.Round(math.Min(0.95, float64(verified)/5.0)*100) / 100
+	if verified == 0 {
+		conf = 0.05
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err = db.Exec(`UPDATE evolution_proposals SET confidence = ?, updated_at = ? WHERE id = ?`, conf, now, proposalID)
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	p.Confidence = conf
+	return *p, nil
+}
+
+// StartTrial writes a local overlay file without touching trusted_branch (R4).
+func (s *service) StartTrial(proposalID, actorID string) (evseam.Proposal, error) {
+	p, err := s.Get(proposalID)
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	if p.Status != "open" {
+		return evseam.Proposal{}, fmt.Errorf("proposal %s is %s, not open", proposalID, p.Status)
+	}
+	// Read baseline success rate from SQLite metrics (R3).
+	baseline := 0.80
+	if p.BayID != "" && s.metrics != nil {
+		if sum, err := s.metrics.Summary(p.BayID); err == nil && sum.RunsTotal > 0 {
+			baseline = float64(sum.RunsSucceeded) / float64(sum.RunsTotal)
+		}
+	}
+
+	trialsDir := filepath.Join(s.store.HomeDir(), "trials")
+	if err := os.MkdirAll(trialsDir, 0o700); err != nil {
+		return evseam.Proposal{}, err
+	}
+	overlayPath := filepath.Join(trialsDir, proposalID+".overlay")
+	if err := os.WriteFile(overlayPath, []byte(p.Patch), 0o600); err != nil {
+		return evseam.Proposal{}, err
+	}
+
+	db, err := s.store.DB()
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err = db.Exec(`UPDATE evolution_proposals SET status = 'trial', trial_overlay_path = ?, baseline_success_rate = ?, updated_at = ? WHERE id = ?`,
+		overlayPath, baseline, now, proposalID)
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	_, _ = s.audit.Append(actorID, "operator", "evolve_trial_started", proposalID, map[string]any{
+		"overlay_path":          overlayPath,
+		"baseline_success_rate": baseline,
+	})
+	out, err := s.Get(proposalID)
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	return *out, nil
+}
+
+// RecordTrialOutcome grades trial performance against baseline and auto-reverts on regression (R3, AC-8.6).
+func (s *service) RecordTrialOutcome(proposalID string, outcome evseam.TrialOutcome) (evseam.Proposal, error) {
+	db, err := s.store.DB()
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	var status, overlay string
+	var baseline float64
+	var runs, succ int
+	err = db.QueryRow(`SELECT status, trial_overlay_path, baseline_success_rate, trial_runs, trial_successes
+		FROM evolution_proposals WHERE id = ?`, proposalID).Scan(&status, &overlay, &baseline, &runs, &succ)
+	if err != nil {
+		return evseam.Proposal{}, fmt.Errorf("proposal %q not found", proposalID)
+	}
+	if status != "trial" {
+		return evseam.Proposal{}, fmt.Errorf("proposal %s is %s, not in trial", proposalID, status)
+	}
+	runs++
+	if outcome.Succeeded {
+		succ++
+	}
+	rate := float64(succ) / float64(runs)
+	verdict := "neutral"
+	nextStatus := "trial"
+	revertReason := ""
+	if rate < baseline-0.05 {
+		verdict = "regressed"
+		nextStatus = "reverted"
+		revertReason = fmt.Sprintf("auto-reverted: trial success rate %.2f < baseline %.2f", rate, baseline)
+		if overlay != "" {
+			_ = os.Remove(overlay)
+		}
+	} else if rate > baseline+0.02 {
+		verdict = "improved"
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err = db.Exec(`UPDATE evolution_proposals SET trial_runs = ?, trial_successes = ?, trial_success_rate = ?, verdict = ?, status = ?, revert_reason = ?, updated_at = ? WHERE id = ?`,
+		runs, succ, rate, verdict, nextStatus, revertReason, now, proposalID)
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	if nextStatus == "reverted" {
+		_, _ = s.audit.Append("svc_evolve", "service", "evolve_auto_reverted", proposalID, map[string]any{
+			"baseline": baseline,
+			"trial":    rate,
+			"reason":   revertReason,
+		})
+	}
+	out, err := s.Get(proposalID)
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	return *out, nil
+}
+
+// Adopt enforces R3 (admin check when requires_admin) and R4 (must land via git-land PR + faktri trust).
+func (s *service) Adopt(proposalID, actorID string, prMerged, trustPinned bool) (evseam.Proposal, error) {
+	p, err := s.Get(proposalID)
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	if p.Verdict == "regressed" || p.Status == "reverted" {
+		return evseam.Proposal{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R3: cannot adopt regressed/reverted proposal %s", proposalID))
+	}
+	if p.RequiresAdmin {
+		ok, err := s.auth.CheckRole(actorID, authseam.RoleAdmin, "factory", "*")
+		if err != nil || !ok {
+			return evseam.Proposal{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R3: proposal %s requires admin role to adopt", proposalID))
+		}
+	}
+	if !prMerged || !trustPinned {
+		return evseam.Proposal{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R4: adoption requires both a merged git-land PR (pr_merged=%v) and `faktri trust` pinning (trust_pinned=%v)", prMerged, trustPinned))
+	}
+	if p.TrialOverlayPath != "" {
+		_ = os.Remove(p.TrialOverlayPath)
+	}
+	prURL := fmt.Sprintf("https://git.local/%s/pull/evolve-%s", p.BayID, strings.ToLower(p.ID))
+	db, err := s.store.DB()
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err = db.Exec(`UPDATE evolution_proposals SET status = 'adopted', pr_url = ?, updated_at = ? WHERE id = ?`, prURL, now, proposalID)
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	_, _ = s.audit.Append(actorID, "admin", "evolve_adopted", proposalID, map[string]any{"pr_url": prURL})
+	out, err := s.Get(proposalID)
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	return *out, nil
+}
+
+func (s *service) Revert(proposalID, actorID, reason string) (evseam.Proposal, error) {
+	p, err := s.Get(proposalID)
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	if p.TrialOverlayPath != "" {
+		_ = os.Remove(p.TrialOverlayPath)
+	}
+	if reason == "" {
+		reason = "manually reverted"
+	}
+	db, err := s.store.DB()
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	_, err = db.Exec(`UPDATE evolution_proposals SET status = 'reverted', revert_reason = ?, updated_at = ? WHERE id = ?`, reason, now, proposalID)
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	_, _ = s.audit.Append(actorID, "operator", "evolve_reverted", proposalID, map[string]any{"reason": reason})
+	out, err := s.Get(proposalID)
+	if err != nil {
+		return evseam.Proposal{}, err
+	}
+	return *out, nil
+}
+
+// DirectMutateTrustedBranch is ALWAYS blocked (R4, S13, AC-8.9).
+func (s *service) DirectMutateTrustedBranch(proposalID, actorID string) error {
+	_, _ = s.audit.Append(actorID, "operator", "evolve_direct_mutation_blocked", proposalID, nil)
+	return exitcode.Wrap(exitcode.Auth, fmt.Errorf("R4/S13: direct mutation of trusted_branch is blocked; run trial as local overlay and adopt via git-land PR + `faktri trust`"))
+}
+
+func (s *service) Get(proposalID string) (*evseam.Proposal, error) {
+	db, err := s.store.DB()
+	if err != nil {
+		return nil, err
+	}
+	var p evseam.Proposal
+	var epJSON string
+	var reqAdmin int
+	err = db.QueryRow(`SELECT id, scope, factory_id, bay_id, proposed_by, category, title, summary,
+		target_kind, target_path, patch, episode_ids, confidence, verdict, requires_admin, status,
+		trial_overlay_path, baseline_success_rate, trial_success_rate, pr_url, revert_reason, created_at, updated_at
+		FROM evolution_proposals WHERE id = ?`, proposalID).Scan(
+		&p.ID, &p.Scope, &p.FactoryID, &p.BayID, &p.ProposedBy, &p.Category, &p.Title, &p.Summary,
+		&p.TargetKind, &p.TargetPath, &p.Patch, &epJSON, &p.Confidence, &p.Verdict, &reqAdmin, &p.Status,
+		&p.TrialOverlayPath, &p.BaselineSuccessRate, &p.TrialSuccessRate, &p.PRURL, &p.RevertReason,
+		&p.CreatedAt, &p.UpdatedAt)
+	if err != nil {
+		return nil, fmt.Errorf("evolution proposal %q not found", proposalID)
+	}
+	p.RequiresAdmin = reqAdmin != 0
+	_ = json.Unmarshal([]byte(epJSON), &p.EpisodeIDs)
+	return &p, nil
+}
+
+func (s *service) List(status string) ([]evseam.Proposal, error) {
+	db, err := s.store.DB()
+	if err != nil {
+		return nil, err
+	}
+	q := `SELECT id FROM evolution_proposals`
+	var args []any
+	if status != "" {
+		q += ` WHERE status = ?`
+		args = append(args, status)
+	}
+	q += ` ORDER BY created_at DESC`
+	rows, err := db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if rows.Scan(&id) == nil {
+			ids = append(ids, id)
+		}
+	}
+	_ = rows.Close()
+	out := make([]evseam.Proposal, 0, len(ids))
+	for _, id := range ids {
+		if p, err := s.Get(id); err == nil {
+			out = append(out, *p)
+		}
+	}
+	return out, nil
+}

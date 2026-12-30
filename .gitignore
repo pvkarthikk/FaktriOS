@@ -7,3 +7,7 @@
 # OS junk
 .DS_Store
 Thumbs.db
+
+# Node dependencies (keep web/package-lock.json and web/dist for go:embed + CI npm ci)
+web/node_modules/
+
