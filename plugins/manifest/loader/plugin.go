@@ -73,6 +73,9 @@ func (service) LoadBytes(path string, data []byte) (*m.LoadedManifest, error) {
 	if err := json.Unmarshal(jsonBytes, &typed); err != nil {
 		return nil, fmt.Errorf("decode manifest %q into struct: %w", path, err)
 	}
+	if typed.Bay.Workspace != nil && typed.Bay.Workspace.Sandbox != nil && typed.Bay.Workspace.Sandbox.Network == "" {
+		typed.Bay.Workspace.Sandbox.Network = "none"
+	}
 
 	return &m.LoadedManifest{
 		Path:     path,

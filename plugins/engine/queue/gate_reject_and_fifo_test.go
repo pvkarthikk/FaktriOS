@@ -3,6 +3,8 @@ package enginequeue_test
 import (
 	"bytes"
 	"fmt"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
@@ -108,6 +110,7 @@ harnesses:
 
 func TestItem3_QueueStatusFIFOAfterReopenAndOver100Waiting(t *testing.T) {
 	ctx, home := setupEngineCtx(t, "solo")
+	_ = os.WriteFile(filepath.Join(home, "config.toml"), []byte("[security.limits]\nmax_queue_depth_per_bay = 150\n"), 0o600)
 	eng, _ := cordis.MustUse[engseam.Scheduler](ctx, engseam.ServiceKey)
 
 	initGitBay(t, ctx, `apiVersion: faktri/v1

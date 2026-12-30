@@ -23,7 +23,7 @@ Unknown top-level keys are rejected (`additionalProperties: false`) so typos are
 | `environments` | `Environment[]` | No | Named deployment targets and staging-to-production promotion gates (F12). |
 | `budget` | `object` | No | Bay-level per-run (`max_tokens`, `max_usd`) and per-day (`max_daily_tokens`, `max_daily_usd`, `on_exceed`) spend caps (F13). |
 | `notifications` | `object` | No | Outbound routing (`on_release`, `on_deploy`, `on_withdraw`, `on_failure`, `on_approval_needed`), `reminders`, and `daily_digest` (F14). |
-| `policy` | `object` | No | Remote consent, concurrency cap, secret redaction, and `protected_paths` (S4). |
+| `policy` | `object` | No | Remote consent, secret redaction, and `protected_paths` (S4). Concurrency is configured via `bay.assembly_lines.max_lines`, not `policy.max_concurrent_runs`. |
 | `memory` | `object` | No | Per-bay episodic/semantic/procedural memory retention, redaction, and sharing settings (F20). |
 | `evolve` | `object` | No | Threshold-gated self-evolution settings (`min_episodes`, `min_confidence`, `min_impact_pct`, `cooldown`, `eval_window_runs`) (F20). |
 
@@ -70,7 +70,7 @@ Each entry maps a slug key (e.g. `agent-builder`, `ci-shell`) to an adapter defi
 
 | Field | Type | Required | Notes |
 | --- | --- | --- | --- |
-| `type` | `"shell" \| "docker" \| "claude-code" \| "codex" \| "openhands" \| "acp" \| "custom"` | Yes | Built-in or plugin harness kind (restricted by `[security.ceilings].allowed_harness_types`, S14). |
+| `type` | `"shell" \| "docker" \| "claude-code" \| "codex" \| "copilot" \| "openhands" \| "acp" \| "custom"` | Yes | Built-in or plugin harness kind (restricted by `[security.ceilings].allowed_harness_types`, S14). |
 | `image` | `string` | No | OCI container image (for `docker`); must be `@sha256:<64-hex>` digest-pinned unless ceiling permits tags (S14). |
 | `command` | `string` | No | Binary/shell executable path. |
 | `args` | `string[]` | No | Default CLI arguments. |
@@ -122,7 +122,7 @@ Each item in `deps[]` binds this Dependent (Parent) Bay to **either** a managed 
 | `debounce` | `duration` | No | `0s` | Coalesces burst events for `auto`/`notify` modes only; **never** mutates an open `mode: approve` payload (S16). |
 | `approve_supersede` | `"supersede" \| "queue"` | No | `"supersede"` | On newer arrival while an approval is pending: `supersede` invalidates the old approval and opens a new one; `queue` holds it separately (S16). |
 | `concurrency` | `"queue" \| "cancel-previous" \| "drop"` | No | `"queue"` | Policy when a new handoff arrives while a run triggered by this same dependency is still running. |
-| `execution_mode` | `"queue" \| "parallel"` | No | `"queue"` | Inherits `bay.assembly_lines.default_mode`; determines whether runs triggered by this dependency queue serially or allocate a parallel Assembly Line (F21). |
+| `execution_mode` | `"queue" \| "parallel"` | No | `bay.assembly_lines.default_mode` / `"queue"` | Precedence: `deps[].events.<event>.execution_mode` > `deps[].execution_mode` > `bay.assembly_lines.default_mode` > `"queue"` (F21). |
 
 **`deps_sync` (F3):**
 - `strategy`: `"any"` *(default)* triggers immediately when any dependency fires and hydrates sibling deps from their latest known handoff (`present`, `fresh`, `mapped`); `"all"` waits until every alias in `wait_for` has delivered a fresh handoff.
@@ -148,7 +148,7 @@ A Bay can declare typed output contracts under `outputs.release`, `outputs.deplo
 | `adapter` | `{ kind, spec, export_symbols?, compat_mode? }` | One of `schema`/`adapter` | Native contract adapter (`openapi`, `protobuf`, `graphql`, `ts-types`, `json-schema`) parsed offline from `spec` (S15, G2). |
 | `migration_brief_file` | `string` | No | Optional workspace-contained JSON file enriching the daemon-generated `migration_brief` with `before`/`after` examples and guidance (S15, G5). |
 
-When a stage with `role: release` (or `deploy`) finishes successfully, FaktriOS reads `outputs_file` (falling back to `outputs.<event>.source`), validates it against `outputs.<event>.schema`, rejects any leaked secret values, seals it into a `HandoffEnvelope`, and dispatches it to all Dependent Bays.
+When a stage with `role: release` (or `deploy`) finishes successfully (or `faktri withdraw` emits `outputs.withdraw`), FaktriOS reads `outputs_file` (falling back to `outputs.<event>.source`), validates it against `outputs.<event>.schema`, rejects any leaked secret values, seals it into a `HandoffEnvelope`, and dispatches it to all Dependent Bays.
 
 ### 2.6 `flow` (Stages)
 

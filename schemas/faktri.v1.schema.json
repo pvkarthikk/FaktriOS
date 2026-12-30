@@ -36,7 +36,7 @@
     },
     "deps": {
       "type": "array",
-      "description": "Upstream provider bays (local or remote) whose release/deploy events notify or trigger this dependent (parent) bay.",
+      "description": "Upstream provider bays (local or remote) whose release/deploy/withdraw events notify or trigger this dependent (parent) bay.",
       "items": {
         "$ref": "#/$defs/dependency"
       }
@@ -596,8 +596,8 @@
         "network": {
           "type": "string",
           "enum": ["none", "allowlist", "full"],
-          "default": "allowlist",
-          "description": "Fallback outbound network policy for stage roles not listed in `network_by_role`."
+          "default": "none",
+          "description": "Fallback outbound network policy for stage roles not listed in `network_by_role` (defaults to `none`)."
         },
         "allowed_hosts": {
           "type": "array",
@@ -633,10 +633,12 @@
       "allOf": [
         {
           "if": {
-            "properties": {
-              "isolation": { "const": "container" }
-            },
-            "required": ["isolation"]
+            "not": {
+              "properties": {
+                "isolation": { "enum": ["os-sandbox", "none"] }
+              },
+              "required": ["isolation"]
+            }
           },
           "then": {
             "required": ["image"]
@@ -698,8 +700,7 @@
     "executionMode": {
       "type": "string",
       "enum": ["queue", "parallel"],
-      "default": "queue",
-      "description": "Task execution mode: `queue` runs one-by-one in FIFO order (default); `parallel` allocates another free assembly line (`git-worktree`) up to `bay.assembly_lines.max_lines` (F21)."
+      "description": "Task execution mode: `queue` runs one-by-one in FIFO order; `parallel` allocates another free assembly line (`git-worktree`) up to `bay.assembly_lines.max_lines`. Precedence: event > dependency > `bay.assembly_lines.default_mode` > `queue` (F21)."
     },
     "assemblyLines": {
       "type": "object",
@@ -713,7 +714,8 @@
           "description": "Maximum simultaneous assembly lines (isolated `git-worktree` slots) allowed for this bay, clamped by `[security.ceilings].max_assembly_lines_per_bay`."
         },
         "default_mode": {
-          "$ref": "#/$defs/executionMode"
+          "allOf": [{ "$ref": "#/$defs/executionMode" }],
+          "default": "queue"
         },
         "max_queue_depth": {
           "type": "integer",

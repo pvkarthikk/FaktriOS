@@ -12,12 +12,14 @@ FaktriOS decouples **orchestration** (DAGs, typed handoffs, gates, ledger) from 
 | --- | --- | --- |
 | `shell` | Deterministic commands, scripts, builds, tests | Executes static trusted `command` or shell-free `argv` (`execve`) inside workspace. Reads untrusted inputs via `$FAKTRI_INPUT_FILE` (S2). |
 | `docker` | Reproducible containerized builds/tests | Runs `image` with minimal bind mounts, resource limits, allowlisted egress, and scoped env (S3). |
-| `git-land` | Source control landing (`builtin/git-land`) | Daemon-owned commit, branch, PR creation, and optional merge/auto-merge with provenance trailers (F1). |
+| `copilot` | Agentic coding via GitHub Copilot CLI | Passes static trusted `prompt`, out-of-band structured `data_payload`, `model`, and sandboxed workspace path (S2, S3). |
 | `claude-code` | Agentic coding via Claude Code CLI | Passes static trusted `prompt`, out-of-band structured `data_payload`, `model`, and sandboxed workspace path; parses token/cost telemetry (S2, S3). |
 | `codex` | Agentic coding via Codex CLI | Passes static trusted `prompt`, out-of-band structured `data_payload`, `model`, and sandboxed workspace path; parses usage telemetry (S2, S3). |
 | `openhands` | Agentic coding via OpenHands runner | Drives OpenHands CLI/API inside the mandatory container/OS sandbox (S3). |
 | `acp` | Any agent that speaks the Agent Client Protocol (G13) | FaktriOS is the ACP client; the agent runs as a sandboxed stdio subprocess (see 1.3). |
-| `custom` | User-supplied runner or built-in extension (e.g., `builtin/human-gate`) | Communicates over the stdio JSON-RPC Harness Adapter Protocol below. |
+| `custom` | User-supplied runner | Communicates over the stdio JSON-RPC Harness Adapter Protocol below. |
+
+> **Built-in stage shorthands vs. factory defaults (SPEC-17):** `shell`, `docker`, `git-land`, and `human-gate` are built-in stage identifiers usable directly in `flow[].harness` without a `harnesses:` block. Supported manifest `harnesses.<name>.type` values are `shell`, `docker`, `claude-code`, `codex`, `copilot`, `openhands`, `acp`, and `custom`. Factory-enabled defaults (`[security.ceilings].allowed_harness_types`) are `["shell", "docker", "git-land", "human-gate", "claude-code", "codex", "copilot"]`; `openhands`, `acp`, and `custom` are opt-in via factory config.
 
 ### 1.2 Custom Harness Adapter Protocol (stdio JSON-RPC 2.0)
 
@@ -82,10 +84,10 @@ To prevent unreviewed or self-approved agentic output from cascading across depe
 | `in-place` | Executes directly inside the Bay's root directory (forces `assembly_lines.max_lines: 1` and forbids `default_mode: parallel`, F21). | Local developer workflows with explicit opt-in only. |
 
 Because a Git worktree isolates branches but **not the host OS**, **EVERY stage executing commands or files from the workspace** (`build`, `verify`, `release`, `deploy`, `rollback`) MUST run inside `bay.workspace.sandbox` (`isolation: container` or `os-sandbox`, default `container`, **N1**). Only daemon-internal built-ins (`builtin/human-gate`, `builtin/git-land`) run outside the sandbox without executing workspace code:
-- **Pinned toolchain image (R2, S14):** When `isolation: container`, `bay.workspace.sandbox.image` (required, `@sha256:` digest-pinned; overridable per stage via `stage.sandbox_image`) supplies `make`, `npm`, `cargo`, `go`, `jq`, and project build tools. When `isolation: os-sandbox`, host toolchains are used and verified by `faktri doctor`.
+- **Pinned toolchain image (R2, S14):** Whenever effective isolation is `container` (explicit OR implicit when `workspace`, `sandbox`, or `sandbox.isolation` is omitted), `bay.workspace.sandbox.image` (required, `@sha256:` digest-pinned; overridable per stage via `stage.sandbox_image`) supplies `make`, `npm`, `cargo`, `go`, `jq`, and project build tools. Setting `isolation: none` fails validation by default; the separate S3 admin exception (`[security.ceilings].allow_unsandboxed_agents = true`) is disabled by default. When `isolation: os-sandbox`, host toolchains are used and verified by `faktri doctor`.
 - **Allowed mounts:** Run worktree (`rw`), `.faktri/run-context/` (`ro`), and `sandbox.read_only_paths` (`ro`). All declared output, schema, artifact, and workdir paths are strictly contained inside the workspace root with symlink-escape checks (**S15**).
 - **Denied:** `$HOME`, `~/.ssh`, `~/.faktri`, sibling bays, Docker socket, the daemon's Unix socket / Named Pipe, **Web UI port `7421`, MCP port `7422`**, and all other loopback listeners (**N1, N2**).
-- **Role-scoped network egress (R2):** `sandbox.network_by_role.<role>` sets independent egress rules per stage role (`build`, `verify`, `release`, `deploy`, `rollback`), keeping `build` isolated from deploy/publish endpoints (e.g., `api.vercel.com`, `deploy.acme.internal`). Unlisted roles fall back to top-level `sandbox.network` (default `none` when `network_by_role` is present). Fork PR runs also block loopback, metadata (`169.254.169.254`), and RFC 1918 CIDRs (**S13**).
+- **Role-scoped network egress (R2):** `sandbox.network_by_role.<role>` sets independent egress rules per stage role (`build`, `verify`, `release`, `deploy`, `rollback`), keeping `build` isolated from deploy/publish endpoints (e.g., `api.vercel.com`, `deploy.acme.internal`). Top-level `sandbox.network` defaults to `none` in schema, loader, and scaffold. Unlisted roles inherit the declared top-level `sandbox.network` fallback (default `none`), never implicit access. Fork PR runs also block loopback, metadata (`169.254.169.254`), and RFC 1918 CIDRs (**S13**).
 
 See [09 — Security & Governance](09-security-and-governance.md#s3--agents-get-the-minimum-least-privilege-sandboxing) for full enforcement details.
 
@@ -240,6 +242,7 @@ Outbound channels follow the syntax `<provider>:<target>` (e.g., `slack:#payment
 | --- | --- | --- |
 | `on_release` | Provider Bay emits `release` handoff | Bay ID, version, `handoff_id`, git ref, PR/merge URL, affected Dependent Bays |
 | `on_deploy` | Provider Bay emits `deploy` handoff | Bay ID, environment, `base_url`/`preview_url`, commit SHA |
+| `on_withdraw` | Provider Bay emits `withdraw` handoff | Bay ID, `withdrawn_handoff_id`, `superseded_release_tag`, reason |
 | `on_approval_needed` | Dependency `mode: approve` or `role: gate` pauses | Source event, payload summary, diff link, exact `faktri approve <id>` command |
 | `on_failure` | Stage fails, protected path touched, contract mismatch, or DLQ | Run ID, failed stage, scrubbed error excerpt, replay command |
 

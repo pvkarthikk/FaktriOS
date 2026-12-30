@@ -800,6 +800,9 @@ func (r *Runner) execStageHarness(execCtx context.Context, run *engseam.Run, m *
 			spec.AllowedHosts = append([]string(nil), nr.AllowedHosts...)
 		}
 	}
+	if spec.Network == "none" {
+		spec.AllowedHosts = nil
+	}
 	if stage.SandboxImage != "" {
 		spec.Image = stage.SandboxImage
 	}

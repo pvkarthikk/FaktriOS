@@ -86,8 +86,14 @@ func (c *containerRunner) Prepare(spec sbseam.Spec) (sbseam.Instance, error) {
 	if spec.Isolation == "" {
 		spec.Isolation = "container"
 	}
+	if spec.Isolation == "none" && !ceilings.AllowUnsandboxedAgents {
+		return nil, fmt.Errorf("sandbox policy (S3): isolation=none is forbidden by default; requires [security.ceilings].allow_unsandboxed_agents = true")
+	}
 	if spec.Isolation == "container" && !ceilings.AllowUnpinnedImages {
-		if spec.Image != "" && !strings.Contains(spec.Image, "@sha256:") {
+		if spec.Image == "" {
+			return nil, fmt.Errorf("sandbox policy (R2/S3/S14): container isolation requires a digest-pinned image (@sha256:...)")
+		}
+		if !strings.Contains(spec.Image, "@sha256:") {
 			return nil, fmt.Errorf("sandbox policy (R2/S14): container image %q must be digest-pinned (@sha256:...)", spec.Image)
 		}
 	}

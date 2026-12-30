@@ -14,6 +14,60 @@ import (
 // ServiceKey names the stage harness registry inside a Cordis Context.
 const ServiceKey cordis.ServiceKey = "harness.registry"
 
+// SupportedManifestHarnessTypes is the single canonical list of valid `harnesses.<name>.type` values
+// across schema, validation, CLI help, and runtime registry (SPEC-17).
+var SupportedManifestHarnessTypes = []string{
+	"shell",
+	"docker",
+	"claude-code",
+	"codex",
+	"copilot",
+	"openhands",
+	"acp",
+	"custom",
+}
+
+// BuiltinStageHarnesses are built-in shorthand identifiers usable directly in `flow[].harness`
+// without declaring an entry under `harnesses:`.
+var BuiltinStageHarnesses = []string{
+	"shell",
+	"docker",
+	"git-land",
+	"human-gate",
+}
+
+// DefaultAllowedHarnessTypes is the default factory `[security.ceilings].allowed_harness_types` allowlist.
+// Opt-in adapters (`openhands`, `acp`, `custom`) require explicit factory enablement.
+var DefaultAllowedHarnessTypes = []string{
+	"shell",
+	"docker",
+	"git-land",
+	"human-gate",
+	"claude-code",
+	"codex",
+	"copilot",
+}
+
+// IsSupportedManifestHarnessType reports whether t is in SupportedManifestHarnessTypes.
+func IsSupportedManifestHarnessType(t string) bool {
+	for _, s := range SupportedManifestHarnessTypes {
+		if s == t {
+			return true
+		}
+	}
+	return false
+}
+
+// IsBuiltinStageHarness reports whether name is a built-in stage shorthand harness.
+func IsBuiltinStageHarness(name string) bool {
+	for _, s := range BuiltinStageHarnesses {
+		if s == name {
+			return true
+		}
+	}
+	return false
+}
+
 // TransientError marks a harness error as explicitly transient and eligible for bounded retry.
 type TransientError struct {
 	Err error

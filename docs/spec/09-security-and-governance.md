@@ -133,12 +133,12 @@ A `git-worktree` isolates Git branches, **not the host machine**. Without OS/con
 ### 3.1 Universal Stage Sandbox (`bay.workspace.sandbox`, N1, N2, R2)
 
 - **Mandatory isolation for ALL workspace-executing stages:** Not only `build`, but **every** stage executing commands, tests, or scripts from the repository tree (`build`, `verify`, `release`, `deploy`, `rollback`) MUST run inside `sandbox.isolation: container` *(default)* or `os-sandbox` (Linux Landlock/seccomp/bubblewrap, macOS Seatbelt, or Windows AppContainer / WSL2 container, F17). Only daemon-internal built-ins (`builtin/human-gate`, `builtin/git-land`) execute inside the daemon without running workspace code. Setting `isolation: none` fails validation unless an `admin` explicitly enables `allow_unsandboxed_agents = true` in `[security.ceilings]`.
-- **Pinned toolchain image (R2, S14):** When `isolation: container`, `bay.workspace.sandbox.image` (required, `@sha256:<64-hex>` digest-pinned; overridable per stage via `stage.sandbox_image`) supplies `make`, `npm`, `cargo`, `go`, `jq`, and all project build tools. When `isolation: os-sandbox`, host toolchains are used and checked by `faktri doctor`.
+- **Pinned toolchain image (R2, S14):** Whenever effective isolation is `container` (explicit OR implicit when `workspace`, `sandbox`, or `sandbox.isolation` is omitted), `bay.workspace.sandbox.image` (required, `@sha256:<64-hex>` digest-pinned; overridable per stage via `stage.sandbox_image`) supplies `make`, `npm`, `cargo`, `go`, `jq`, and all project build tools. When `isolation: os-sandbox`, host toolchains are used and checked by `faktri doctor`.
 - **Minimal mounts:**
   - Read-write: **only** the single Run worktree directory.
   - Read-only: `.faktri/run-context/` (inputs, repair feedback, trusted metadata) and any declared `sandbox.read_only_paths`.
   - **Explicitly blocked:** `$HOME`, `~/.ssh`, `~/.aws`, `~/.faktri`, sibling bay directories, `/var/run/docker.sock`, the daemon's Unix socket / Named Pipe, **Web UI port `7421`, MCP port `7422`**, and all other host loopback listeners.
-- **Role-scoped network egress (R2):** `sandbox.network_by_role.<role>` sets independent egress policies per stage role (`build`, `verify`, `release`, `deploy`, `rollback`), isolating `build` agents from `release`/`deploy` targets (e.g., `api.vercel.com`, `deploy.acme.internal`). Unlisted roles fall back to top-level `sandbox.network` (default `none` when `network_by_role` is set). All hosts remain clamped by `[security.ceilings].allowed_egress_hosts` (N16).
+- **Role-scoped network egress (R2):** `sandbox.network_by_role.<role>` sets independent egress policies per stage role (`build`, `verify`, `release`, `deploy`, `rollback`), isolating `build` agents from `release`/`deploy` targets (e.g., `api.vercel.com`, `deploy.acme.internal`). Top-level `sandbox.network` defaults to `none` in schema, loader, and scaffold. Unlisted roles inherit the declared top-level `sandbox.network` fallback (default `none`), never implicit access. All hosts remain clamped by `[security.ceilings].allowed_egress_hosts` (N16).
 
 ### 3.2 Manager Agent Capability Scoping
 
@@ -185,7 +185,7 @@ allow_remote_trigger_ceiling = false
 allow_remote_config_ceiling = false
 allow_unsandboxed_agents = false
 allow_agent_secrets = false           # S10
-allowed_harness_types = ["shell", "docker", "git-land", "claude-code", "codex"] # S14
+allowed_harness_types = ["shell", "docker", "git-land", "human-gate", "claude-code", "codex", "copilot"] # S14 (SPEC-17; openhands/acp/custom opt-in)
 allow_unpinned_images = false         # S14
 allowed_model_providers = ["anthropic", "openai"] # S11
 allowed_egress_hosts = ["api.anthropic.com", "api.openai.com", "api.vercel.com", "registry.npmjs.org", "proxy.golang.org", "sum.golang.org", "crates.io", "static.crates.io", "pypi.org", "files.pythonhosted.org"] # N16, R2
@@ -348,7 +348,7 @@ Floating image tags (`:latest`), unpinned template packs, and unverified local a
 - **Hash-pinned plugins:** Every non-`builtin/*` `custom` harness plugin MUST declare `plugin_sha256` (64-char lowercase hex SHA-256). Before every `exec`, the daemon verifies: (a) the file digest matches `plugin_sha256`, (b) the path is not a symlink escaping an approved plugin directory, and (c) the binary is not group/world-writable (Unix) or writable by untrusted SIDs (Windows).
 - **Digest-pinned Docker images:** `harnesses.<name>.image` MUST be pinned by immutable digest (`@sha256:<64-hex>`, e.g., `node:22-slim@sha256:...`). Mutable tags (`:latest`, `:22`) fail `faktri validate` unless an `admin` sets `[security.ceilings].allow_unpinned_images = true`.
 - **Pinned Git template packs (N15):** Adding a Git template pack (`faktri template add <name> <git-url> --commit <sha> --sha256 <hash>`) is **`admin`-only** and pins the pack to an immutable 40-char commit SHA and tree SHA-256 in `template_packs`. Updating a pack (`faktri template update`) requires a diff review and explicit `admin` approval.
-- **Factory harness allowlist:** `[security.ceilings].allowed_harness_types` (managed by `admin` only) restricts which harness `type` values (`shell`, `docker`, `claude-code`, `codex`, `openhands`, `custom`) may execute on that Factory node.
+- **Factory harness allowlist:** `[security.ceilings].allowed_harness_types` (managed by `admin` only) restricts which harness `type` values (`shell`, `docker`, `claude-code`, `codex`, `copilot`, `openhands`, `acp`, `custom`) may execute on that Factory node.
 
 ---
 

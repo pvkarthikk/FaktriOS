@@ -21,6 +21,7 @@ import (
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	"github.com/pvkarthikk/FaktriOS/internal/exitcode"
 	auditseam "github.com/pvkarthikk/FaktriOS/internal/seams/audit"
+	hseam "github.com/pvkarthikk/FaktriOS/internal/seams/harness"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
 	policyseam "github.com/pvkarthikk/FaktriOS/internal/seams/policy"
 	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
@@ -63,6 +64,10 @@ type configFile struct {
 	Security struct {
 		Profile  string              `toml:"profile"`
 		Ceilings policyseam.Ceilings `toml:"ceilings"`
+		Limits   struct {
+			MaxTotalAssemblyLines int `toml:"max_total_assembly_lines"`
+			MaxQueueDepthPerBay   int `toml:"max_queue_depth_per_bay"`
+		} `toml:"limits"`
 	} `toml:"security"`
 }
 
@@ -73,7 +78,7 @@ func defaultCeilings() policyseam.Ceilings {
 		MaxDepMode:               "auto",
 		RequireGateBeforeRelease: true,
 		AllowSelfApproval:        true,
-		AllowedHarnessTypes:      []string{"shell", "docker", "git-land", "human-gate", "claude-code", "codex", "copilot", "acp"},
+		AllowedHarnessTypes:      append([]string(nil), hseam.DefaultAllowedHarnessTypes...),
 		AllowedModelProviders:    []string{"anthropic", "openai", "github", "local"},
 		AllowedEgressHosts: []string{
 			"api.anthropic.com", "api.openai.com", "api.vercel.com",
@@ -83,6 +88,8 @@ func defaultCeilings() policyseam.Ceilings {
 		MaxDailyUSD:            100.0,
 		MaxManagerDailyUSD:     20.0,
 		MaxAssemblyLinesPerBay: 4,
+		MaxTotalAssemblyLines:  16,
+		MaxQueueDepthPerBay:    50,
 	}
 }
 
@@ -123,6 +130,16 @@ func (s *service) Ceilings() policyseam.Ceilings {
 			if pc.MaxAssemblyLinesPerBay > 0 {
 				c.MaxAssemblyLinesPerBay = pc.MaxAssemblyLinesPerBay
 			}
+			if parsed.Security.Limits.MaxTotalAssemblyLines > 0 {
+				c.MaxTotalAssemblyLines = parsed.Security.Limits.MaxTotalAssemblyLines
+			} else if pc.MaxTotalAssemblyLines > 0 {
+				c.MaxTotalAssemblyLines = pc.MaxTotalAssemblyLines
+			}
+			if parsed.Security.Limits.MaxQueueDepthPerBay > 0 {
+				c.MaxQueueDepthPerBay = parsed.Security.Limits.MaxQueueDepthPerBay
+			} else if pc.MaxQueueDepthPerBay > 0 {
+				c.MaxQueueDepthPerBay = pc.MaxQueueDepthPerBay
+			}
 			c.AllowRemoteTrigger = pc.AllowRemoteTrigger
 			c.AllowRemoteConfig = pc.AllowRemoteConfig
 			c.AllowUnsandboxedAgents = pc.AllowUnsandboxedAgents
@@ -137,6 +154,31 @@ func (s *service) EvaluateRegistration(lm *mseam.LoadedManifest) policyseam.Eval
 	m := &lm.Manifest
 	c := s.Ceilings()
 	var res policyseam.EvaluationResult
+
+	// SPEC-17: Enforce factory [security.ceilings].allowed_harness_types on declared harnesses.
+	if len(c.AllowedHarnessTypes) > 0 {
+		allowedHarnesses := toSet(c.AllowedHarnessTypes)
+		for name, h := range m.Harnesses {
+			if h.Type != "" && !allowedHarnesses[h.Type] {
+				res.CeilingViolations = append(res.CeilingViolations, policyseam.EscalationItem{
+					Rule:    "S14",
+					Field:   "harnesses." + name + ".type",
+					After:   h.Type,
+					Message: fmt.Sprintf("harness type %q is not permitted by factory [security.ceilings].allowed_harness_types", h.Type),
+				})
+			}
+		}
+	}
+
+	// SPEC-16: Reject isolation: none unless admin enabled allow_unsandboxed_agents.
+	if m.Bay.Workspace != nil && m.Bay.Workspace.Sandbox != nil && m.Bay.Workspace.Sandbox.Isolation == "none" && !c.AllowUnsandboxedAgents {
+		res.CeilingViolations = append(res.CeilingViolations, policyseam.EscalationItem{
+			Rule:    "S3",
+			Field:   "bay.workspace.sandbox.isolation",
+			After:   "none",
+			Message: "isolation: none is forbidden by default; requires [security.ceilings].allow_unsandboxed_agents = true",
+		})
+	}
 
 	allowedProviders := toSet(c.AllowedModelProviders)
 	allowedEgress := toSet(c.AllowedEgressHosts)

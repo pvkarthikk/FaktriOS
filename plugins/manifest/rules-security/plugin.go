@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
+	hseam "github.com/pvkarthikk/FaktriOS/internal/seams/harness"
 	m "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
 )
 
@@ -38,12 +39,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 }
 
 func isBuiltinHarness(name string) bool {
-	switch name {
-	case "shell", "docker", "git-land", "human-gate":
-		return true
-	default:
-		return false
-	}
+	return hseam.IsBuiltinStageHarness(name)
 }
 
 func isDeterministicVerifyHarness(man *m.Manifest, harnessRef string) (bool, string) {
@@ -156,10 +152,36 @@ func applyRules(req *m.ValidateRequest) {
 		req.Diagnostics = append(req.Diagnostics, m.Diagnostic{Rule: rule, Path: path, Message: msg, Severity: "error"})
 	}
 
-	// Q4: reject removed policy.max_concurrent_runs.
+	// Q4 / SPEC-14: reject removed policy.max_concurrent_runs and legacy concurrency keys.
 	if policyMap, ok := lm.Raw["policy"].(map[string]any); ok {
 		if _, exists := policyMap["max_concurrent_runs"]; exists {
 			addErr("Q4", "$.policy.max_concurrent_runs", "policy.max_concurrent_runs was removed; configure bay.assembly_lines.max_lines instead")
+		}
+		if _, exists := policyMap["concurrency"]; exists {
+			addErr("Q4", "$.policy.concurrency", "policy.concurrency was removed; configure bay.assembly_lines.max_lines instead")
+		}
+	}
+	if _, exists := lm.Raw["concurrency"]; exists {
+		addErr("Q4", "$.concurrency", "top-level concurrency was removed; configure bay.assembly_lines.max_lines instead")
+	}
+	// SPEC-22: reject nested bay.triggers / bay.inputs with clear migration hints (and note conflict with top-level).
+	if bayMap, ok := lm.Raw["bay"].(map[string]any); ok {
+		if _, exists := bayMap["concurrency"]; exists {
+			addErr("Q4", "$.bay.concurrency", "bay.concurrency was removed; configure bay.assembly_lines.max_lines instead")
+		}
+		if _, exists := bayMap["triggers"]; exists {
+			if _, topExists := lm.Raw["triggers"]; topExists {
+				addErr("triggers", "$.bay.triggers", "conflicting nested bay.triggers and top-level triggers; remove bay.triggers and use top-level triggers only")
+			} else {
+				addErr("triggers", "$.bay.triggers", "bay.triggers is invalid; move triggers to top-level triggers")
+			}
+		}
+		if _, exists := bayMap["inputs"]; exists {
+			if _, topExists := lm.Raw["inputs"]; topExists {
+				addErr("inputs", "$.bay.inputs", "conflicting nested bay.inputs and top-level inputs; remove bay.inputs and use top-level inputs only")
+			} else {
+				addErr("inputs", "$.bay.inputs", "bay.inputs is invalid; move inputs to top-level inputs")
+			}
 		}
 	}
 
@@ -384,10 +406,20 @@ func checkFlowRules(man *m.Manifest) []m.Diagnostic {
 
 func checkPinningRules(man *m.Manifest) []m.Diagnostic {
 	var diags []m.Diagnostic
+	effectiveIso := "container"
+	sbImage := ""
 	if man.Bay.Workspace != nil && man.Bay.Workspace.Sandbox != nil {
 		sb := man.Bay.Workspace.Sandbox
-		if (sb.Isolation == "container" || sb.Image != "") && !sha256DigestRe.MatchString(sb.Image) {
-			diags = append(diags, m.Diagnostic{Rule: "S14", Path: "$.bay.workspace.sandbox.image", Message: fmt.Sprintf("sandbox image %q must be digest-pinned (@sha256:<64-hex>)", sb.Image), Severity: "error"})
+		if sb.Isolation != "" {
+			effectiveIso = sb.Isolation
+		}
+		sbImage = sb.Image
+	}
+	if effectiveIso == "none" {
+		diags = append(diags, m.Diagnostic{Rule: "S3", Path: "$.bay.workspace.sandbox.isolation", Message: "isolation: none is forbidden by default; use container (with digest-pinned image) or os-sandbox (S3 admin exception allow_unsandboxed_agents is disabled by default)", Severity: "error"})
+	} else if effectiveIso == "container" || sbImage != "" {
+		if !sha256DigestRe.MatchString(sbImage) {
+			diags = append(diags, m.Diagnostic{Rule: "S14", Path: "$.bay.workspace.sandbox.image", Message: fmt.Sprintf("effective container isolation requires a digest-pinned bay.workspace.sandbox.image (@sha256:<64-hex>), got %q", sbImage), Severity: "error"})
 		}
 	}
 	for i, st := range man.Flow {
@@ -408,6 +440,9 @@ func checkPinningRules(man *m.Manifest) []m.Diagnostic {
 	sort.Strings(names)
 	for _, name := range names {
 		h := man.Harnesses[name]
+		if !hseam.IsSupportedManifestHarnessType(h.Type) {
+			diags = append(diags, m.Diagnostic{Rule: "S14", Path: "$.harnesses." + name + ".type", Message: fmt.Sprintf("unsupported harness type %q (supported: %s)", h.Type, strings.Join(hseam.SupportedManifestHarnessTypes, ", ")), Severity: "error"})
+		}
 		if len(allowed) > 0 && !allowed[h.Type] {
 			diags = append(diags, m.Diagnostic{Rule: "S14", Path: "$.harnesses." + name + ".type", Message: fmt.Sprintf("harness type %q is not in policy.allowed_harness_types", h.Type), Severity: "error"})
 		}

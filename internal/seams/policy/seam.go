@@ -33,6 +33,8 @@ type Ceilings struct {
 	MaxDailyUSD             float64  `toml:"max_daily_usd" json:"max_daily_usd"`
 	MaxManagerDailyUSD      float64  `toml:"max_manager_daily_usd" json:"max_manager_daily_usd"`
 	MaxAssemblyLinesPerBay  int      `toml:"max_assembly_lines_per_bay" json:"max_assembly_lines_per_bay"`
+	MaxTotalAssemblyLines   int      `toml:"max_total_assembly_lines" json:"max_total_assembly_lines"`
+	MaxQueueDepthPerBay     int      `toml:"max_queue_depth_per_bay" json:"max_queue_depth_per_bay"`
 }
 
 // EscalationItem describes a single privilege escalation requiring admin approval (N8, N9).

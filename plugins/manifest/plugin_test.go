@@ -93,7 +93,7 @@ func TestExampleManifestsValidate(t *testing.T) {
 func TestOnKeyPreservedAsString(t *testing.T) {
 	_, ldr, val, _ := newManifestContext(t)
 	src := `apiVersion: faktri/v1
-bay: { id: consumer-app, name: Consumer App }
+bay: { id: consumer-app, name: Consumer App, workspace: { sandbox: { isolation: os-sandbox, network: none } } }
 harnesses: { ci-shell: { type: shell, command: /bin/bash } }
 deps:
   - bay: provider-api
@@ -269,7 +269,7 @@ flow:
   - { id: verify, role: verify, harness: my-custom, command: "true" }
 `, "S4", true)
 	check("01 custom agentic false verify allowed", `apiVersion: faktri/v1
-bay: { id: det-bay, name: Det }
+bay: { id: det-bay, name: Det, workspace: { sandbox: { isolation: os-sandbox, network: none } } }
 harnesses:
   my-custom: { type: custom, agentic: false, plugin_sha256: "0000000000000000000000000000000000000000000000000000000000000000" }
 flow:
@@ -312,7 +312,7 @@ flow:
   - { id: verify, role: verify, harness: shell, command: "true" }
 `, "triggers", true)
 	check("02 valid five-field cron allowed", `apiVersion: faktri/v1
-bay: { id: cron-bay, name: Cron }
+bay: { id: cron-bay, name: Cron, workspace: { sandbox: { isolation: os-sandbox, network: none } } }
 triggers:
   - { id: nightly, type: cron, schedule: "0 9 * * MON-FRI" }
 flow:

@@ -58,7 +58,10 @@ type idempotentScriptedAdapter struct {
 func (a *idempotentScriptedAdapter) SupportsIdempotentRetry() bool { return a.idempotent }
 
 func TestItem2_TransientRetriesWithFakeClock(t *testing.T) {
-	ctx, _ := setupEngineCtx(t, "solo")
+	ctx, home := setupEngineCtx(t, "solo")
+	_ = os.WriteFile(filepath.Join(home, "config.toml"), []byte(`[security.ceilings]
+allowed_harness_types = ["shell", "docker", "git-land", "human-gate", "claude-code", "codex", "copilot", "retry-ok", "retry-always75", "retry-exit1", "retry-terr", "deploy-nonidem", "deploy-idem", "retry-budget", "retry-imm", "retry-to", "retry-cancel"]
+`), 0o600)
 	eng, _ := cordis.MustUse[engseam.Scheduler](ctx, engseam.ServiceKey)
 	runner, _ := cordis.MustUse[*enginerunner.Runner](ctx, enginerunner.ServiceKey)
 	hreg, _ := cordis.MustUse[hseam.Registry](ctx, hseam.ServiceKey)

@@ -829,12 +829,17 @@ func (b *bus) dispatchDependentRun(targetBay string, m mseam.Manifest, dep mseam
 	if env.MigrationBrief != nil {
 		inputs["migration_brief"] = env.MigrationBrief
 	}
+	bayDefault := ""
+	if m.Bay.AssemblyLines != nil {
+		bayDefault = m.Bay.AssemblyLines.DefaultMode
+	}
 	run, err := b.engine.Enqueue(engseam.EnqueueRequest{
 		BayID:       targetBay,
 		RootRunID:   env.Source.RootRunID,
 		TriggerType: "bay-handoff",
 		InitiatorID: "svc_handoff",
 		HandoffID:   env.HandoffID,
+		Mode:        dep.EffectiveExecutionMode(env.Event, bayDefault),
 		Inputs:      inputs,
 		AutoApprove: dep.EffectiveMode(env.Event) == "auto",
 	})

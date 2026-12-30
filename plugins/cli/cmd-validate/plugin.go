@@ -11,6 +11,7 @@ import (
 	"github.com/pvkarthikk/FaktriOS/internal/exitcode"
 	cliseam "github.com/pvkarthikk/FaktriOS/internal/seams/cli"
 	gseam "github.com/pvkarthikk/FaktriOS/internal/seams/graph"
+	hseam "github.com/pvkarthikk/FaktriOS/internal/seams/harness"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
 	"github.com/spf13/cobra"
 )
@@ -60,7 +61,11 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	cmd := &cobra.Command{
 		Use:   "validate [path]",
 		Short: "Validate faktri.yml against embedded Draft 2020-12 schema, security rules, and tier",
-		Args:  cobra.MaximumNArgs(1),
+		Long: fmt.Sprintf("Validate faktri.yml against embedded Draft 2020-12 schema, security rules, and tier.\n\nSupported manifest harness types: %s\nBuilt-in stage shorthands: %s\nDefault factory-enabled harnesses: %s",
+			strings.Join(hseam.SupportedManifestHarnessTypes, ", "),
+			strings.Join(hseam.BuiltinStageHarnesses, ", "),
+			strings.Join(hseam.DefaultAllowedHarnessTypes, ", ")),
+		Args: cobra.MaximumNArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
 			_ = ci
 			if tier != "" && tier != "v1-core" {

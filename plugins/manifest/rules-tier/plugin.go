@@ -93,6 +93,9 @@ func checkV1Core(req *m.ValidateRequest) {
 			add(fmt.Sprintf("$.deps[%d].events.withdraw", i), "withdraw event handler (F7)")
 		}
 	}
+	if _, ok := man.Outputs["withdraw"]; ok {
+		add("$.outputs.withdraw", "withdraw output contract (F7)")
+	}
 	for i, st := range man.Flow {
 		if st.Role == "rollback" {
 			add(fmt.Sprintf("$.flow[%d].role", i), "rollback stage role (F7)")

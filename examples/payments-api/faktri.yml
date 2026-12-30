@@ -224,6 +224,41 @@ outputs:
         commit_sha:
           type: string
           pattern: "^[0-9a-f]{7,64}$"
+  withdraw:
+    version: 1.0.0
+    source: .faktri/outputs/withdraw.json
+    schema:
+      $schema: https://json-schema.org/draft/2020-12/schema
+      $id: https://faktrios.dev/examples/payments-api/withdraw.schema.json
+      type: object
+      additionalProperties: false
+      required:
+        - withdrawn_handoff_id
+        - reason
+      properties:
+        withdrawn_handoff_id:
+          type: string
+          minLength: 1
+        superseded_release_tag:
+          type: string
+        reason:
+          type: string
+          minLength: 1
+
+inputs:
+  type: object
+  additionalProperties: false
+  properties:
+    ticket:
+      type: object
+      additionalProperties: true
+      properties:
+        id:
+          type: string
+        title:
+          type: string
+        url:
+          type: string
 
 flow:
   - id: implement

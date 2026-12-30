@@ -90,6 +90,9 @@ func (i *instance) CheckHostAllowed(host string, port int) error {
 	if i.spec.Network == "none" {
 		return fmt.Errorf("sandbox policy (R2): stage role %q has network=none; host %q denied", i.spec.StageRole, host)
 	}
+	if i.spec.Network == "full" {
+		return nil
+	}
 	for _, ah := range i.spec.AllowedHosts {
 		ah = strings.ToLower(strings.TrimSpace(ah))
 		if ah == "" {

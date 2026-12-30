@@ -258,6 +258,7 @@ type Trigger struct {
 	Paths               []string `json:"paths,omitempty"`
 	PathsIgnore         []string `json:"paths_ignore,omitempty"`
 	IgnoreFaktriCommits *bool    `json:"ignore_faktri_commits,omitempty"`
+	ExecutionMode       string   `json:"execution_mode,omitempty"`
 	Enabled             *bool    `json:"enabled,omitempty"`
 }
 
@@ -268,23 +269,25 @@ type DepsSync struct {
 }
 
 type Dependency struct {
-	Bay         string                    `json:"bay,omitempty"`
-	Alias       string                    `json:"alias"`
-	External    *ExternalUpstream         `json:"external,omitempty"`
-	On          []string                  `json:"on,omitempty"`
-	Mode        string                    `json:"mode,omitempty"`
-	Required    *bool                     `json:"required,omitempty"`
-	When        string                    `json:"when,omitempty"`
-	InputSchema any                       `json:"input_schema,omitempty"`
-	Map         map[string]string         `json:"map,omitempty"`
-	Events      map[string]DepEventConfig `json:"events,omitempty"`
+	Bay           string                    `json:"bay,omitempty"`
+	Alias         string                    `json:"alias"`
+	External      *ExternalUpstream         `json:"external,omitempty"`
+	On            []string                  `json:"on,omitempty"`
+	Mode          string                    `json:"mode,omitempty"`
+	ExecutionMode string                    `json:"execution_mode,omitempty"`
+	Required      *bool                     `json:"required,omitempty"`
+	When          string                    `json:"when,omitempty"`
+	InputSchema   any                       `json:"input_schema,omitempty"`
+	Map           map[string]string         `json:"map,omitempty"`
+	Events        map[string]DepEventConfig `json:"events,omitempty"`
 }
 
 type DepEventConfig struct {
-	Mode        string            `json:"mode,omitempty"`
-	When        string            `json:"when,omitempty"`
-	InputSchema any               `json:"input_schema,omitempty"`
-	Map         map[string]string `json:"map,omitempty"`
+	Mode          string            `json:"mode,omitempty"`
+	ExecutionMode string            `json:"execution_mode,omitempty"`
+	When          string            `json:"when,omitempty"`
+	InputSchema   any               `json:"input_schema,omitempty"`
+	Map           map[string]string `json:"map,omitempty"`
 }
 
 type ExternalUpstream struct {
@@ -404,6 +407,20 @@ func (d Dependency) EffectiveMode(event string) string {
 		return d.Mode
 	}
 	return "approve"
+}
+
+// EffectiveExecutionMode resolves execution_mode by precedence: event > dependency > bay > "queue" (SPEC-18).
+func (d Dependency) EffectiveExecutionMode(event, bayDefault string) string {
+	if ev, ok := d.Events[event]; ok && ev.ExecutionMode != "" {
+		return ev.ExecutionMode
+	}
+	if d.ExecutionMode != "" {
+		return d.ExecutionMode
+	}
+	if bayDefault != "" {
+		return bayDefault
+	}
+	return "queue"
 }
 
 func (d Dependency) EffectiveWhen(event string) string {

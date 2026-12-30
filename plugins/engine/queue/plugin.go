@@ -179,7 +179,22 @@ func (s *scheduler) countPendingQueued(bayID string) int {
 	return count
 }
 
+func (s *scheduler) countGlobalActiveLines() int {
+	db, err := s.store.DB()
+	if err != nil {
+		return 0
+	}
+	var count int
+	_ = db.QueryRow(`SELECT COUNT(1) FROM runs WHERE status IN ('running', 'awaiting_approval', 'awaiting_pr_merge')`).Scan(&count)
+	return count
+}
+
 func (s *scheduler) wouldQueue(bayID string, m *mseam.Manifest, mode, qGate string) bool {
+	if maxTotal := s.policy.Ceilings().MaxTotalAssemblyLines; maxTotal > 0 {
+		if s.countGlobalActiveLines() >= maxTotal {
+			return true
+		}
+	}
 	maxLines := s.effectiveMaxLines(m)
 	active, err := s.listRunsByStatuses(bayID, []string{"running", "awaiting_approval", "awaiting_pr_merge"})
 	if err != nil {
@@ -249,7 +264,7 @@ func (s *scheduler) Enqueue(req engseam.EnqueueRequest) (engseam.Run, error) {
 	for k, v := range req.Inputs {
 		inputs[k] = v
 	}
-	// Item 04: Validate non-handoff trigger payloads against bay.inputs BEFORE inserting into the queue.
+	// Item 04 / SPEC-22: Validate non-handoff trigger payloads against top-level inputs schema BEFORE inserting into the queue.
 	if len(m.Inputs) > 0 && !req.Preflight && !req.Simulate && req.TriggerType != "bay-handoff" && req.TriggerType != "handoff" && req.HandoffID == "" {
 		if sch, ok := cordis.Use[schemaseam.Registry](s.ctx, schemaseam.ServiceKey); ok {
 			if findings := sch.ValidateSchema(m.Inputs, inputs); len(findings) > 0 {
@@ -262,10 +277,14 @@ func (s *scheduler) Enqueue(req engseam.EnqueueRequest) (engseam.Run, error) {
 		}
 	}
 
-	// Item 05: Enforce assembly_lines.max_queue_depth BEFORE inserting into the queue.
+	// Item 05 / SPEC-14: Enforce min(assembly_lines.max_queue_depth, [security.limits].max_queue_depth_per_bay) BEFORE inserting into the queue.
 	if !req.Simulate && !req.Preflight {
-		maxDepth := 50
-		if m.Bay.AssemblyLines != nil && m.Bay.AssemblyLines.MaxQueueDepth > 0 {
+		ceilDepth := s.policy.Ceilings().MaxQueueDepthPerBay
+		if ceilDepth <= 0 {
+			ceilDepth = 50
+		}
+		maxDepth := ceilDepth
+		if m.Bay.AssemblyLines != nil && m.Bay.AssemblyLines.MaxQueueDepth > 0 && m.Bay.AssemblyLines.MaxQueueDepth < maxDepth {
 			maxDepth = m.Bay.AssemblyLines.MaxQueueDepth
 		}
 		if s.wouldQueue(bay.ID, m, mode, qGate) {
@@ -332,6 +351,11 @@ func (s *scheduler) Enqueue(req engseam.EnqueueRequest) (engseam.Run, error) {
 }
 
 func (s *scheduler) scheduleOrHold(run *engseam.Run, bay *policyseam.BayRecord, m *mseam.Manifest, autoApprove bool) (engseam.Run, error) {
+	if maxTotal := s.policy.Ceilings().MaxTotalAssemblyLines; maxTotal > 0 {
+		if s.countGlobalActiveLines() >= maxTotal {
+			return *run, nil
+		}
+	}
 	maxLines := s.effectiveMaxLines(m)
 	active, err := s.listRunsByStatuses(bay.ID, []string{"running", "awaiting_approval", "awaiting_pr_merge"})
 	if err != nil {
