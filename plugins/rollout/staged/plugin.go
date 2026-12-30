@@ -82,6 +82,10 @@ func (e *engine) advanceForHandoff(handoffID string) {
 }
 
 func (e *engine) Start(providerBay, handoffID string, waves []rlseam.Wave, maxFailed int, autoWithdraw bool) (rlseam.Rollout, error) {
+	return e.StartWithPct(providerBay, handoffID, waves, maxFailed, nil, autoWithdraw)
+}
+
+func (e *engine) StartWithPct(providerBay, handoffID string, waves []rlseam.Wave, maxFailed int, maxPct *float64, autoWithdraw bool) (rlseam.Rollout, error) {
 	db, err := e.store.DB()
 	if err != nil {
 		return rlseam.Rollout{}, err
@@ -103,6 +107,9 @@ func (e *engine) Start(providerBay, handoffID string, waves []rlseam.Wave, maxFa
 	if _, err := db.Exec(`INSERT INTO rollouts (id, provider_bay, handoff_id, status, max_failed, auto_withdraw, current_wave, created_at)
 		VALUES (?, ?, ?, 'active', ?, ?, 0, ?)`, id, providerBay, handoffID, maxFailed, awI, now); err != nil {
 		return rlseam.Rollout{}, err
+	}
+	if maxPct != nil {
+		_, _ = db.Exec(`UPDATE rollouts SET max_failed_pct = ? WHERE id = ?`, *maxPct, id)
 	}
 	for i := range waves {
 		waves[i].Index = i
@@ -165,11 +172,11 @@ func (e *engine) Advance(rolloutID string) (rlseam.Rollout, error) {
 	}
 
 	db, _ := e.store.DB()
-	if failed >= rl.MaxFailed {
+	if rlseam.ThresholdExceeded(failed, len(cur.Bays), rl.MaxFailed, rl.MaxFailedPct) {
 		cur.Status = "failed"
 		_, _ = db.Exec(`UPDATE rollout_waves SET status = 'failed' WHERE rollout_id = ? AND wave_index = ?`, rl.ID, cur.Index)
 		if rl.AutoWithdraw {
-			return e.Withdraw(rl.ID, "svc_rollout", fmt.Sprintf("wave %s failed (%d >= max_failed %d)", cur.Name, failed, rl.MaxFailed))
+			return e.Withdraw(rl.ID, "svc_rollout", fmt.Sprintf("wave %s failed (%d of %d failed; max_failed %d)", cur.Name, failed, len(cur.Bays), rl.MaxFailed))
 		}
 		rl.Status = "paused"
 		_, _ = db.Exec(`UPDATE rollouts SET status = 'paused' WHERE id = ?`, rl.ID)
@@ -244,6 +251,11 @@ func (e *engine) Status(rolloutID string) (*rlseam.Rollout, error) {
 		return nil, err
 	}
 	rl.AutoWithdraw = awI == 1
+	var pct sql.NullFloat64
+	if db.QueryRow(`SELECT max_failed_pct FROM rollouts WHERE id = ?`, rolloutID).Scan(&pct) == nil && pct.Valid {
+		v := pct.Float64
+		rl.MaxFailedPct = &v
+	}
 	rows, err := db.Query(`SELECT wave_index, name, bays_json, status FROM rollout_waves WHERE rollout_id = ? ORDER BY wave_index ASC`, rolloutID)
 	if err == nil {
 		defer rows.Close()

@@ -21,10 +21,36 @@ type Rollout struct {
 	HandoffID   string `json:"handoff_id"`
 	Status      string `json:"status"` // active, paused, completed, withdrawn
 	MaxFailed   int    `json:"max_failed"`
+	// MaxFailedPct is the optional failure percentage limit (0-100) of the wave size; nil means unset.
+	// A configured 0 is zero tolerance: any failed outcome stops the rollout.
+	MaxFailedPct *float64 `json:"max_failure_pct,omitempty"`
 	AutoWithdraw bool  `json:"auto_withdraw"`
 	CurrentWave int    `json:"current_wave"`
 	Waves       []Wave `json:"waves"`
 	CreatedAt   string `json:"created_at"`
+}
+
+// ThresholdExceeded reports whether a wave's failure count OR percentage reached the configured limit.
+// The wave size is the denominator; nothing is exceeded before any bad outcome (failed == 0).
+func ThresholdExceeded(failed, waveSize, maxFailed int, maxPct *float64) bool {
+	if failed <= 0 {
+		return false
+	}
+	if maxFailed <= 0 {
+		maxFailed = 1
+	}
+	if failed >= maxFailed {
+		return true
+	}
+	if maxPct != nil && waveSize > 0 {
+		return float64(failed)*100/float64(waveSize) >= *maxPct
+	}
+	return false
+}
+
+// PctStarter is implemented by engines supporting a failure percentage threshold.
+type PctStarter interface {
+	StartWithPct(providerBay, handoffID string, waves []Wave, maxFailed int, maxPct *float64, autoWithdraw bool) (Rollout, error)
 }
 
 // Engine manages staged wave advancement and auto-withdraw on receipt failures.
