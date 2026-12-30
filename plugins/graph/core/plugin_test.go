@@ -61,8 +61,8 @@ func TestGraphPluginEndToEnd(t *testing.T) {
 	}
 
 	// Cycle detection.
-	a, _ := ldr.LoadBytes("a/faktri.yml", []byte("apiVersion: faktri/v1\nbay: { id: cyc-a, name: A }\ndeps: [{ bay: cyc-b, alias: b, on: [release] }]\nflow: [{ id: v, role: verify, harness: s, command: 'true' }]\n"))
-	b, _ := ldr.LoadBytes("b/faktri.yml", []byte("apiVersion: faktri/v1\nbay: { id: cyc-b, name: B }\ndeps: [{ bay: cyc-a, alias: a, on: [release] }]\nflow: [{ id: v, role: verify, harness: s, command: 'true' }]\n"))
+	a, _ := ldr.LoadBytes("a/faktri.yml", []byte("apiVersion: faktri/v1\nbay: { id: cyc-a, name: A }\ndeps: [{ bay: cyc-b, alias: b, on: [release] }]\nflow: [{ id: v, role: verify, harness: shell, command: 'true' }]\n"))
+	b, _ := ldr.LoadBytes("b/faktri.yml", []byte("apiVersion: faktri/v1\nbay: { id: cyc-b, name: B }\ndeps: [{ bay: cyc-a, alias: a, on: [release] }]\nflow: [{ id: v, role: verify, harness: shell, command: 'true' }]\n"))
 	cg, _ := gs.Build([]*mseam.LoadedManifest{a, b})
 	if _, err := gs.TopoSort(cg); err == nil || !strings.Contains(err.Error(), "cycle") {
 		t.Fatalf("expected cycle error, got %v", err)

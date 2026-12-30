@@ -99,11 +99,6 @@ harnesses:
 		t.Fatal("MatchesCron expected false for minute 17")
 	}
 
-	// Start/Stop timer cleanly (no goroutine leaks under -race).
-	sched.Start(50 * time.Millisecond)
-	if !sched.Running() {
-		t.Fatal("expected scheduler running")
-	}
 	sum := sched.TickNow(time.Date(2026, 12, 30, 9, 30, 0, 0, time.UTC))
 	if sum.CronRunsEnqueued != 1 || !sum.DigestSent {
 		t.Fatalf("K14 expected 1 cron run and digest sent, got %+v", sum)
@@ -112,6 +107,11 @@ harnesses:
 	sum2 := sched.TickNow(time.Date(2026, 12, 30, 9, 30, 10, 0, time.UTC))
 	if sum2.CronRunsEnqueued != 0 || sum2.DigestSent {
 		t.Fatalf("K14 expected deduped cron & digest, got %+v", sum2)
+	}
+	// Start/Stop timer cleanly (no goroutine leaks under -race).
+	sched.Start(50 * time.Millisecond)
+	if !sched.Running() {
+		t.Fatal("expected scheduler running")
 	}
 	sched.Stop()
 

@@ -788,7 +788,11 @@ func (h *host) handleRun(w http.ResponseWriter, r *http.Request, sess *authseam.
 		InitiatorID: sess.PrincipalID,
 	})
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusConflict)
+		status := http.StatusConflict
+		if strings.Contains(err.Error(), "queue_full") {
+			status = http.StatusTooManyRequests
+		}
+		http.Error(w, err.Error(), status)
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")

@@ -246,6 +246,7 @@ type Harness struct {
 	Image        string   `json:"image,omitempty"`
 	PluginSHA256 string   `json:"plugin_sha256,omitempty"`
 	Timeout      string   `json:"timeout,omitempty"`
+	Agentic      *bool    `json:"agentic,omitempty"`
 }
 
 type Trigger struct {

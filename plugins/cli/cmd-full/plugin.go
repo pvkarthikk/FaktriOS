@@ -228,7 +228,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 			return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{"enabled": true, "max_open_factory": evCap})
 		},
 	}
-	evEnable.Flags().IntVar(&evCap, "max-open", 5, "factory-wide open proposal cap")
+	evEnable.Flags().IntVar(&evCap, "max-open", 10, "factory-wide open proposal cap")
 	evEnable.Flags().StringVar(&evActor, "actor", "usr_admin", "admin actor ID")
 	evCmd.AddCommand(evEnable)
 

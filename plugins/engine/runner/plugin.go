@@ -415,16 +415,16 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 					run.PRURL = res.PRURL
 				}
 
-				// P0.2: Strictly validate produces.values_file and release/deploy outputs before EventPostStage!
-				if !opts.Simulate && !opts.Preflight {
-					if stage.Produces != nil && stage.Produces.ValuesFile != "" {
-						if err := r.copyValidatedValuesFile(wt.Path, stage.ID, stage.Produces.ValuesFile); err != nil {
-							r.recordStage(run, stage, attempt, "failed", exitcode.Contract, res.CostUSD, logs+"\n"+err.Error())
-							run.Status = "failed"
-							run.CancelReason = "invalid_values_file"
-							return exitcode.Wrap(exitcode.Contract, err)
-						}
+				// P0.2 / F10: Strictly validate and copy produces.values_file before EventPostStage (also available to verify in simulate/preflight).
+				if stage.Produces != nil && stage.Produces.ValuesFile != "" {
+					if err := r.copyValidatedValuesFile(wt.Path, stage.ID, stage.Produces.ValuesFile); err != nil {
+						r.recordStage(run, stage, attempt, "failed", exitcode.Contract, res.CostUSD, logs+"\n"+err.Error())
+						run.Status = "failed"
+						run.CancelReason = "invalid_values_file"
+						return exitcode.Wrap(exitcode.Contract, err)
 					}
+				}
+				if !opts.Simulate && !opts.Preflight {
 					if stage.Role == "release" || stage.Role == "deploy" {
 						payloadObj, err := r.loadAndValidateStageOutput(wt.Path, m, stage, res.Outputs)
 						if err != nil {

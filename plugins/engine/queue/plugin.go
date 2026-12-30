@@ -26,6 +26,7 @@ import (
 	ipcseam "github.com/pvkarthikk/FaktriOS/internal/seams/ipc"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
 	policyseam "github.com/pvkarthikk/FaktriOS/internal/seams/policy"
+	schemaseam "github.com/pvkarthikk/FaktriOS/internal/seams/schema"
 	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
 	trustseam "github.com/pvkarthikk/FaktriOS/internal/seams/trust"
 	wtseam "github.com/pvkarthikk/FaktriOS/internal/seams/worktree"
@@ -49,6 +50,7 @@ func (plugin) Inject() []cordis.Dependency {
 		cordis.Require(authseam.ServiceKey),
 		cordis.Require(auditseam.ServiceKey),
 		cordis.Require(enginerunner.ServiceKey),
+		cordis.Optional(schemaseam.ServiceKey),
 		cordis.Optional(ipcseam.ServiceKey),
 	}
 }
@@ -151,6 +153,9 @@ func (s *scheduler) loadBayManifest(bayID string) (*policyseam.BayRecord, *mseam
 // effectiveMaxLines computes Q4: min(bay.assembly_lines.max_lines, ceiling.MaxAssemblyLinesPerBay).
 func (s *scheduler) effectiveMaxLines(m *mseam.Manifest) int {
 	bayMax := 1
+	if m.Bay.Workspace != nil && m.Bay.Workspace.Strategy == "in-place" {
+		return 1
+	}
 	if m.Bay.AssemblyLines != nil && m.Bay.AssemblyLines.MaxLines > 0 {
 		bayMax = m.Bay.AssemblyLines.MaxLines
 	}
@@ -162,6 +167,54 @@ func (s *scheduler) effectiveMaxLines(m *mseam.Manifest) int {
 		return bayMax
 	}
 	return ceil
+}
+
+func (s *scheduler) countPendingQueued(bayID string) int {
+	db, err := s.store.DB()
+	if err != nil {
+		return 0
+	}
+	var count int
+	_ = db.QueryRow(`SELECT COUNT(1) FROM runs WHERE bay_id = ? AND (status = 'queued' OR status LIKE 'awaiting_merge:%')`, bayID).Scan(&count)
+	return count
+}
+
+func (s *scheduler) wouldQueue(bayID string, m *mseam.Manifest, mode, qGate string) bool {
+	maxLines := s.effectiveMaxLines(m)
+	active, err := s.listRunsByStatuses(bayID, []string{"running", "awaiting_approval", "awaiting_pr_merge"})
+	if err != nil {
+		return false
+	}
+	usedLines := map[string]bool{}
+	var blockingPRRun *engseam.Run
+	var blockingActiveRun *engseam.Run
+	for i := range active {
+		if active[i].LineID != "" {
+			usedLines[active[i].LineID] = true
+		}
+		if active[i].Status == "awaiting_pr_merge" && active[i].BranchName != "" {
+			blockingPRRun = &active[i]
+		} else if active[i].Status == "running" || active[i].Status == "awaiting_approval" || active[i].Status == "awaiting_pr_merge" {
+			blockingActiveRun = &active[i]
+		}
+	}
+	if mode != "parallel" {
+		stackTarget := blockingPRRun
+		if stackTarget == nil && blockingActiveRun != nil && blockingActiveRun.BranchName != "" {
+			stackTarget = blockingActiveRun
+		}
+		if qGate == "stack" && stackTarget != nil {
+			maxStack := 2
+			if m.Bay.AssemblyLines != nil && m.Bay.AssemblyLines.MaxStackDepth > 0 {
+				maxStack = m.Bay.AssemblyLines.MaxStackDepth
+			}
+			if stackTarget.StackDepth+1 <= maxStack && len(usedLines) < maxLines {
+				return false
+			}
+		}
+		return blockingPRRun != nil || blockingActiveRun != nil
+	}
+	return len(usedLines) >= maxLines
 }
 
 func (s *scheduler) Enqueue(req engseam.EnqueueRequest) (engseam.Run, error) {
@@ -177,6 +230,9 @@ func (s *scheduler) Enqueue(req engseam.EnqueueRequest) (engseam.Run, error) {
 			mode = "queue"
 		}
 	}
+	if m.Bay.Workspace != nil && m.Bay.Workspace.Strategy == "in-place" && mode == "parallel" {
+		return engseam.Run{}, exitcode.Wrap(exitcode.Manifest, fmt.Errorf("F21: bay %q uses workspace.strategy 'in-place' and forbids parallel mode", bay.ID))
+	}
 	qGate := req.QueueGate
 	if qGate == "" {
 		if m.Bay.AssemblyLines != nil && m.Bay.AssemblyLines.QueueGate != "" {
@@ -188,6 +244,37 @@ func (s *scheduler) Enqueue(req engseam.EnqueueRequest) (engseam.Run, error) {
 	if req.TriggerType == "" {
 		req.TriggerType = "cli"
 	}
+
+	inputs := make(map[string]any, len(req.Inputs)+1)
+	for k, v := range req.Inputs {
+		inputs[k] = v
+	}
+	// Item 04: Validate non-handoff trigger payloads against bay.inputs BEFORE inserting into the queue.
+	if len(m.Inputs) > 0 && !req.Preflight && !req.Simulate && req.TriggerType != "bay-handoff" && req.TriggerType != "handoff" && req.HandoffID == "" {
+		if sch, ok := cordis.Use[schemaseam.Registry](s.ctx, schemaseam.ServiceKey); ok {
+			if findings := sch.ValidateSchema(m.Inputs, inputs); len(findings) > 0 {
+				var msgs []string
+				for _, f := range findings {
+					msgs = append(msgs, fmt.Sprintf("%s: %s", f.Path, f.Message))
+				}
+				return engseam.Run{}, exitcode.Wrap(exitcode.Contract, fmt.Errorf("inputs failed bay inputs schema validation: %s", strings.Join(msgs, "; ")))
+			}
+		}
+	}
+
+	// Item 05: Enforce assembly_lines.max_queue_depth BEFORE inserting into the queue.
+	if !req.Simulate && !req.Preflight {
+		maxDepth := 50
+		if m.Bay.AssemblyLines != nil && m.Bay.AssemblyLines.MaxQueueDepth > 0 {
+			maxDepth = m.Bay.AssemblyLines.MaxQueueDepth
+		}
+		if s.wouldQueue(bay.ID, m, mode, qGate) {
+			if pending := s.countPendingQueued(bay.ID); pending >= maxDepth {
+				return engseam.Run{}, exitcode.Wrap(exitcode.Budget, fmt.Errorf("429 queue_full: bay %q pending queue depth %d reached max_queue_depth %d", bay.ID, pending, maxDepth))
+			}
+		}
+	}
+
 	id := newRunID()
 	rootID := req.RootRunID
 	if rootID == "" {
@@ -195,10 +282,6 @@ func (s *scheduler) Enqueue(req engseam.EnqueueRequest) (engseam.Run, error) {
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 
-	inputs := make(map[string]any, len(req.Inputs)+1)
-	for k, v := range req.Inputs {
-		inputs[k] = v
-	}
 	if req.Event != "" {
 		if existing, ok := inputs["event"].(string); !ok || existing == "" {
 			inputs["event"] = req.Event
@@ -220,6 +303,7 @@ func (s *scheduler) Enqueue(req engseam.EnqueueRequest) (engseam.Run, error) {
 		HandoffID:      req.HandoffID,
 		Mode:           mode,
 		QueueGate:      qGate,
+		BranchName:     req.BranchName,
 		Status:         "queued",
 		Inputs:         inpOut,
 		CreatedAt:      now,
@@ -377,11 +461,14 @@ func (s *scheduler) startRunNow(run *engseam.Run, bay *policyseam.BayRecord, m *
 	if stackBase != "" {
 		baseRef = stackBase
 	}
-	prefix := fmt.Sprintf("faktri/%s/", bay.ID)
-	if m.Bay.Landing != nil && m.Bay.Landing.BranchPrefix != "" {
-		prefix = m.Bay.Landing.BranchPrefix
+	branchName := run.BranchName
+	if branchName == "" {
+		prefix := fmt.Sprintf("faktri/%s/", bay.ID)
+		if m.Bay.Landing != nil && m.Bay.Landing.BranchPrefix != "" {
+			prefix = m.Bay.Landing.BranchPrefix
+		}
+		branchName = prefix + run.ID
 	}
-	branchName := prefix + run.ID
 
 	wt, err := s.wt.Acquire(bay.ID, bay.RepoPath, run.ID, lineID, baseRef, branchName)
 	if err != nil {
@@ -900,7 +987,11 @@ func (s *scheduler) registerRoutes(ctx *cordis.Context, srv ipcseam.Server) {
 		req.BayID = r.PathValue("id")
 		run, err := s.Enqueue(req)
 		if err != nil {
-			writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error(), "run": run})
+			status := http.StatusBadRequest
+			if strings.Contains(err.Error(), "queue_full") {
+				status = http.StatusTooManyRequests
+			}
+			writeJSON(w, status, map[string]any{"error": err.Error(), "run": run})
 			return
 		}
 		writeJSON(w, http.StatusOK, run)

@@ -188,18 +188,88 @@ max_assembly_lines_per_bay = 4
 		}
 	}
 
-	// --- AC-8.3 (G6): Linked change set — bundle approval, dep-order merge, atomic abort (0 releases) ---
-	// 1. Happy path: payments-api (provider) merged BEFORE web-app (dependent)!
+	// --- AC-8.3 (G6, item 09): Linked change set — real member runs, faktri/<bay>/<set>, bundle approval, dep-order merge, atomic abort (0 releases) ---
+	initCustomBayRepo := func(body string) string {
+		t.Helper()
+		dir := t.TempDir()
+		dst := filepath.Join(dir, "faktri.yml")
+		if err := os.WriteFile(dst, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", dst, err)
+		}
+		for _, args := range [][]string{
+			{"init", "-b", "main"},
+			{"config", "user.email", "ci@example.com"},
+			{"config", "user.name", "CI"},
+			{"add", "faktri.yml"},
+			{"commit", "-m", "init custom bay"},
+		} {
+			c := exec.Command("git", args...)
+			c.Dir = dir
+			if out, err := c.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		return dst
+	}
+	csProvManifest := initCustomBayRepo(`apiVersion: faktri/v1
+bay:
+  id: cs-payments-api
+  name: CS Payments API
+  repo: { url: https://github.com/acme/cs-payments-api, trusted_branch: main, root: . }
+  workspace: { sandbox: { isolation: container, image: ghcr.io/faktrios/base@sha256:4b8c2a9f7e1d3c5b6a8e0f2d4c6b8a0e1f3d5c7b9a2e4f6c8d0a1b3e5f7a9c1d, network: none } }
+  change_set: { enabled: true }
+harnesses:
+` + testutil.ShellHarnessYAML() + `flow:
+  - { id: build, role: build, harness: ci-shell, command: "` + testutil.CmdTrue() + `" }
+  - { id: verify, role: verify, harness: ci-shell, needs: [build], command: "` + testutil.CmdTrue() + `" }
+`)
+	csWebManifest := initCustomBayRepo(`apiVersion: faktri/v1
+bay:
+  id: cs-web-app
+  name: CS Web App
+  repo: { url: https://github.com/acme/cs-web-app, trusted_branch: main, root: . }
+  workspace: { sandbox: { isolation: container, image: ghcr.io/faktrios/base@sha256:4b8c2a9f7e1d3c5b6a8e0f2d4c6b8a0e1f3d5c7b9a2e4f6c8d0a1b3e5f7a9c1d, network: none } }
+  change_set: { enabled: true }
+deps:
+  - { bay: cs-payments-api, alias: pay, on: [release], mode: notify }
+harnesses:
+` + testutil.ShellHarnessYAML() + `flow:
+  - { id: build, role: build, harness: ci-shell, command: "` + testutil.CmdTrue() + `" }
+  - { id: verify, role: verify, harness: ci-shell, needs: [build], command: "` + testutil.CmdTrue() + `" }
+`)
+	for _, mp := range []string{csProvManifest, csWebManifest} {
+		lm, err := ldr.LoadFile(mp)
+		if err != nil {
+			t.Fatalf("AC-8.3 LoadFile %s: %v", mp, err)
+		}
+		if _, _, err := pol.RegisterBay(admin.ID, lm); err != nil {
+			t.Fatalf("AC-8.3 RegisterBay %s: %v", mp, err)
+		}
+	}
+	eng, _ := cordis.MustUse[engseam.Scheduler](ctx, engseam.ServiceKey)
+	// 1. Happy path: cs-payments-api (provider) merged BEFORE cs-web-app (dependent)!
 	cs1, err := cs.Create(csseam.CreateRequest{
 		Title:     "Bump Payments v2 across API and Web App",
 		CreatedBy: op.ID,
-		Bays:      []string{"web-app", "payments-api"}, // intentionally reversed to prove topo-sort!
+		Bays:      []string{"cs-web-app", "cs-payments-api"}, // intentionally reversed to prove topo-sort!
 	})
 	if err != nil {
 		t.Fatalf("AC-8.3 Create changeset: %v", err)
 	}
-	if len(cs1.Members) != 2 || cs1.Members[0].BayID != "payments-api" || cs1.Members[1].BayID != "web-app" {
-		t.Fatalf("AC-8.3 expected strict dependency order [payments-api, web-app], got %+v", cs1.Members)
+	if len(cs1.Members) != 2 || cs1.Members[0].BayID != "cs-payments-api" || cs1.Members[1].BayID != "cs-web-app" {
+		t.Fatalf("AC-8.3 expected strict dependency order [cs-payments-api, cs-web-app], got %+v", cs1.Members)
+	}
+	for _, m := range cs1.Members {
+		wantBranch := "faktri/" + m.BayID + "/" + cs1.ID
+		if m.BranchName != wantBranch {
+			t.Fatalf("AC-8.3/item 09 expected branch %q, got %q", wantBranch, m.BranchName)
+		}
+		if m.RunID == "" {
+			t.Fatalf("AC-8.3/item 09 expected real member RunID for %s", m.BayID)
+		}
+		if r, rErr := eng.RunDetail(m.RunID); rErr != nil || r == nil {
+			t.Fatalf("AC-8.3/item 09 expected scheduler run %s for %s: %v", m.RunID, m.BayID, rErr)
+		}
 	}
 	// Merging before bundle approval must fail!
 	if _, err := cs.MergeInOrder(cs1.ID, op.ID); err == nil {
@@ -217,7 +287,7 @@ max_assembly_lines_per_bay = 4
 	cs2, err := cs.Create(csseam.CreateRequest{
 		Title:     "Partial failure rollback test",
 		CreatedBy: op.ID,
-		Bays:      []string{"payments-api", "web-app"},
+		Bays:      []string{"cs-payments-api", "cs-web-app"},
 	})
 	if err != nil {
 		t.Fatalf("AC-8.3 Create cs2: %v", err)
@@ -225,7 +295,7 @@ max_assembly_lines_per_bay = 4
 	if _, err := cs.ApproveBundle(cs2.ID, cs2.BoundDigest, appr.ID, "Approve cs2"); err != nil {
 		t.Fatalf("ApproveBundle cs2: %v", err)
 	}
-	abortedCS, err := cs.MergeInOrder(cs2.ID, op.ID, "web-app")
+	abortedCS, err := cs.MergeInOrder(cs2.ID, op.ID, "cs-web-app")
 	if err == nil || abortedCS.Status != "aborted" || abortedCS.ReleasesEmitted != 0 {
 		t.Fatalf("AC-8.3 partial failure must abort with 0 releases emitted, got %+v (%v)", abortedCS, err)
 	}
@@ -366,17 +436,27 @@ harnesses:
 	}
 	evLM, _ := ldr.LoadFile(evManifestPath)
 	_, _, _ = pol.RegisterBay(admin.ID, evLM)
-	eng, _ := cordis.MustUse[engseam.Scheduler](ctx, engseam.ServiceKey)
 
-	cleanEp, _ := mem.Record(memseam.RecordRequest{BayID: "evolve-demo", Tier: "episodic", Key: "ok1", Content: "verified fast build"})
+	var cleanEpIDs []string
+	for i := 0; i < 5; i++ {
+		ce, _ := mem.Record(memseam.RecordRequest{BayID: "evolve-demo", Tier: "episodic", Key: "ok-" + string(rune('a'+i)), Content: "verified fast build"})
+		cleanEpIDs = append(cleanEpIDs, ce.ID)
+	}
 	if err := ev.Enable(true, 3, admin.ID); err != nil {
 		t.Fatalf("Enable evolve: %v", err)
 	}
-	// 1. Improved proposal measured from a real run with overlay -> adopted via PR + trust!
+	// Item 11: 1-episode proposal must be rejected.
+	if _, err := ev.Propose(evseam.ProposeRequest{
+		Scope: "bay", BayID: "evolve-demo", Title: "Too few episodes", Summary: "Rejected",
+		TargetKind: "faktri-yml", TargetPath: "faktri.yml", Patch: `{}`, EpisodeIDs: cleanEpIDs[:1],
+	}); err == nil {
+		t.Fatal("AC-8.6/item 11 proposal with 1 episode must be rejected")
+	}
+	// 1. Improved proposal measured from 5 real runs with overlay -> adopted via PR + trust!
 	pGood, err := ev.Propose(evseam.ProposeRequest{
 		Scope: "bay", BayID: "evolve-demo", Title: "Cache Go build modules", Summary: "Speeds up verify stage",
 		TargetKind: "faktri-yml", TargetPath: "faktri.yml", Patch: `{"stage_commands":{"verify":"` + testutil.CmdTrue() + `"}}`,
-		EpisodeIDs: []string{cleanEp.ID}, AIConfidence: 0.99, AIRequiresAdmin: false,
+		EpisodeIDs: cleanEpIDs, AIConfidence: 0.99, AIRequiresAdmin: false,
 	})
 	if err != nil {
 		t.Fatalf("AC-8.6 Propose pGood: %v", err)
@@ -384,12 +464,14 @@ harnesses:
 	if _, err := ev.StartTrial(pGood.ID, op.ID); err != nil {
 		t.Fatalf("StartTrial pGood: %v", err)
 	}
-	if _, err := eng.Enqueue(engseam.EnqueueRequest{BayID: "evolve-demo", TriggerType: "cli", InitiatorID: op.ID}); err != nil {
-		t.Fatalf("real trial run pGood failed: %v", err)
+	for i := 1; i <= 5; i++ {
+		if _, err := eng.Enqueue(engseam.EnqueueRequest{BayID: "evolve-demo", TriggerType: "cli", InitiatorID: op.ID}); err != nil {
+			t.Fatalf("real trial run %d pGood failed: %v", i, err)
+		}
 	}
 	pGoodAfter, err := ev.Get(pGood.ID)
 	if err != nil || pGoodAfter.Verdict != "improved" {
-		t.Fatalf("AC-8.6 expected auto-measured improved verdict, got %+v (%v)", pGoodAfter, err)
+		t.Fatalf("AC-8.6 expected auto-measured improved verdict after 5 runs, got %+v (%v)", pGoodAfter, err)
 	}
 	// Adoption without PR+trust must fail (R4)!
 	if _, err := ev.Adopt(pGood.ID, admin.ID, false, false); err == nil {
@@ -400,11 +482,11 @@ harnesses:
 		t.Fatalf("AC-8.6 Adopt with PR + trust failed: %+v (%v)", adopted, err)
 	}
 
-	// 2. Regressing proposal measured from a real failing trial overlay -> auto-reverts!
+	// 2. Regressing proposal stays trial/pending after run 1 -> auto-reverts and records negative episode after run 5!
 	pBad, err := ev.Propose(evseam.ProposeRequest{
 		Scope: "bay", BayID: "evolve-demo", Title: "Aggressive verify timeout", Summary: "Regresses",
 		TargetKind: "template", TargetPath: "go-http-api", Patch: `{"stage_commands":{"verify":"` + testutil.CmdFalse() + `"}}`,
-		EpisodeIDs: []string{cleanEp.ID}, AIRequiresAdmin: false,
+		EpisodeIDs: cleanEpIDs, AIRequiresAdmin: false,
 	})
 	if err != nil {
 		t.Fatalf("AC-8.6 Propose pBad: %v", err)
@@ -416,8 +498,26 @@ harnesses:
 		t.Fatalf("StartTrial pBad: %v", err)
 	}
 	_, _ = eng.Enqueue(engseam.EnqueueRequest{BayID: "evolve-demo", TriggerType: "cli", InitiatorID: admin.ID})
+	midBad, _ := ev.Get(pBad.ID)
+	if midBad.Status != "trial" || midBad.Verdict != "pending" {
+		t.Fatalf("AC-8.6/item 11 run 1/5 must stay status=trial verdict=pending, got %+v", midBad)
+	}
+	for i := 2; i <= 5; i++ {
+		_, _ = eng.Enqueue(engseam.EnqueueRequest{BayID: "evolve-demo", TriggerType: "cli", InitiatorID: admin.ID})
+	}
 	reverted, err := ev.Get(pBad.ID)
 	if err != nil || reverted.Verdict != "regressed" || reverted.Status != "reverted" {
-		t.Fatalf("AC-8.6 regression from real trial run must auto-revert, got %+v (%v)", reverted, err)
+		t.Fatalf("AC-8.6 regression after 5 trial runs must auto-revert, got %+v (%v)", reverted, err)
+	}
+	negEps, _ := mem.Query(memseam.QueryOptions{BayID: "evolve-demo", Tier: "episodic"})
+	foundNeg := false
+	for _, e := range negEps {
+		if e.Key == "evolve-reverted-"+pBad.ID {
+			foundNeg = true
+			break
+		}
+	}
+	if !foundNeg {
+		t.Fatalf("AC-8.6/item 11 expected negative episodic entry evolve-reverted-%s", pBad.ID)
 	}
 }

@@ -169,24 +169,31 @@ func TestPhase01Acceptance(t *testing.T) {
 			}
 			return p
 		}
-		pOn := write("onkey/faktri.yml", "apiVersion: faktri/v1\nbay: { id: on-key-bay, name: On Key }\ndeps: [{ bay: api-service, alias: api, on: [release], mode: approve }]\nflow: [{ id: verify, role: verify, harness: s, command: 'true', allow_failure: false }]\n")
+		pOn := write("onkey/faktri.yml", "apiVersion: faktri/v1\nbay: { id: on-key-bay, name: On Key }\ndeps: [{ bay: api-service, alias: api, on: [release], mode: approve }]\nflow: [{ id: verify, role: verify, harness: shell, command: 'true', allow_failure: false }]\n")
 		if out, errOut, code := runCLI(t, bin, root, "validate", pOn, "--ci"); code != 0 {
 			t.Fatalf("P5 on: key exit %d: %s %s", code, out, errOut)
 		}
 		for _, tc := range []struct{ name, body, rule string }{
-			{"S2", "apiVersion: faktri/v1\nbay: { id: neg-bay, name: Neg }\nflow: [{ id: v, role: verify, harness: s, command: 'echo ${inputs.x}', allow_failure: false }]\n", "S2"},
-			{"S4", "apiVersion: faktri/v1\nbay: { id: neg-bay, name: Neg }\nflow: [{ id: v, role: verify, harness: s, command: 'true', allow_failure: true }]\n", "S4"},
-			{"S14", "apiVersion: faktri/v1\nbay: { id: neg-bay, name: Neg, workspace: { sandbox: { isolation: container, image: 'node:22' } } }\nflow: [{ id: v, role: verify, harness: s, command: 'true', allow_failure: false }]\n", "S14"},
-			{"S15", "apiVersion: faktri/v1\nbay: { id: neg-bay, name: Neg }\noutputs: { release: { source: '../escape.json' } }\nflow: [{ id: v, role: verify, harness: s, command: 'true', allow_failure: false }]\n", "S15"},
-			{"Q4", "apiVersion: faktri/v1\nbay: { id: neg-bay, name: Neg }\npolicy: { max_concurrent_runs: 1 }\nflow: [{ id: v, role: verify, harness: s, command: 'true', allow_failure: false }]\n", "Q4"},
+			{"S2", "apiVersion: faktri/v1\nbay: { id: neg-bay, name: Neg }\nflow: [{ id: v, role: verify, harness: shell, command: 'echo ${inputs.x}', allow_failure: false }]\n", "S2"},
+			{"S4", "apiVersion: faktri/v1\nbay: { id: neg-bay, name: Neg }\nflow: [{ id: v, role: verify, harness: shell, command: 'true', allow_failure: true }]\n", "S4"},
+			{"S14", "apiVersion: faktri/v1\nbay: { id: neg-bay, name: Neg, workspace: { sandbox: { isolation: container, image: 'node:22' } } }\nflow: [{ id: v, role: verify, harness: shell, command: 'true', allow_failure: false }]\n", "S14"},
+			{"S15", "apiVersion: faktri/v1\nbay: { id: neg-bay, name: Neg }\noutputs: { release: { source: '../escape.json' } }\nflow: [{ id: v, role: verify, harness: shell, command: 'true', allow_failure: false }]\n", "S15"},
+			{"Q4", "apiVersion: faktri/v1\nbay: { id: neg-bay, name: Neg }\npolicy: { max_concurrent_runs: 1 }\nflow: [{ id: v, role: verify, harness: shell, command: 'true', allow_failure: false }]\n", "Q4"},
+			{"Item01_codex_verify", "apiVersion: faktri/v1\nbay: { id: neg-bay, name: Neg }\nharnesses: { my-codex: { type: codex } }\nflow: [{ id: v, role: verify, harness: my-codex, command: 'true' }]\n", "S4"},
+			{"Item02_missing_harness", "apiVersion: faktri/v1\nbay: { id: neg-bay, name: Neg }\nflow: [{ id: v, role: verify, harness: ghost, command: 'true' }]\n", "harness"},
+			{"Item02_self_dep", "apiVersion: faktri/v1\nbay: { id: neg-bay, name: Neg }\ndeps: [{ bay: neg-bay, alias: self, on: [release], mode: notify }]\nflow: [{ id: v, role: verify, harness: shell, command: 'true' }]\n", "deps"},
+			{"Item02_dup_trigger", "apiVersion: faktri/v1\nbay: { id: neg-bay, name: Neg }\ntriggers: [{ id: t1, type: cli }, { id: t1, type: cli }]\nflow: [{ id: v, role: verify, harness: shell, command: 'true' }]\n", "triggers"},
+			{"Item02_4field_cron", "apiVersion: faktri/v1\nbay: { id: neg-bay, name: Neg }\ntriggers: [{ id: c1, type: cron, schedule: '0 9 * *' }]\nflow: [{ id: v, role: verify, harness: shell, command: 'true' }]\n", "triggers"},
+			{"Item03_inplace_maxlines", "apiVersion: faktri/v1\nbay: { id: neg-bay, name: Neg, workspace: { strategy: in-place }, assembly_lines: { max_lines: 2 } }\nflow: [{ id: v, role: verify, harness: shell, command: 'true' }]\n", "F21"},
+			{"Item03_inplace_parallel", "apiVersion: faktri/v1\nbay: { id: neg-bay, name: Neg, workspace: { strategy: in-place }, assembly_lines: { default_mode: parallel } }\nflow: [{ id: v, role: verify, harness: shell, command: 'true' }]\n", "F21"},
 		} {
 			p := write(tc.name+"/faktri.yml", tc.body)
 			if out, errOut, code := runCLI(t, bin, root, "validate", p, "--ci"); code != 2 || !strings.Contains(out, tc.rule) {
 				t.Fatalf("%s expected exit 2 with %s, got %d: %s %s", tc.name, tc.rule, code, out, errOut)
 			}
 		}
-		write("cycle-a/faktri.yml", "apiVersion: faktri/v1\nbay: { id: cyc-a, name: A }\ndeps: [{ bay: cyc-b, alias: b, on: [release] }]\nflow: [{ id: v, role: verify, harness: s, command: 'true' }]\n")
-		write("cycle-b/faktri.yml", "apiVersion: faktri/v1\nbay: { id: cyc-b, name: B }\ndeps: [{ bay: cyc-a, alias: a, on: [release] }]\nflow: [{ id: v, role: verify, harness: s, command: 'true' }]\n")
+		write("cycle-a/faktri.yml", "apiVersion: faktri/v1\nbay: { id: cyc-a, name: A }\ndeps: [{ bay: cyc-b, alias: b, on: [release] }]\nflow: [{ id: v, role: verify, harness: shell, command: 'true' }]\n")
+		write("cycle-b/faktri.yml", "apiVersion: faktri/v1\nbay: { id: cyc-b, name: B }\ndeps: [{ bay: cyc-a, alias: a, on: [release] }]\nflow: [{ id: v, role: verify, harness: shell, command: 'true' }]\n")
 		if out, errOut, code := runCLI(t, bin, root, "graph", "--manifests", filepath.Join(tmp, "cycle-*", "faktri.yml")); code != 2 || !strings.Contains(errOut+out, "cycle") {
 			t.Fatalf("cycle expected exit 2, got %d: %s %s", code, out, errOut)
 		}

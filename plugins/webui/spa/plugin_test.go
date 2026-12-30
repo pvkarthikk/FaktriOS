@@ -275,11 +275,15 @@ func TestPhase8_S18_Templates_Memory_And_Evolution(t *testing.T) {
 		t.Fatal("AC-8.5/R7 pin > 365 days must be rejected")
 	}
 
-	// --- AC-8.6 & AC-8.9 (R3, R4, R8): Evolution off by default + daemon override + direct mutation blocked ---
-	cleanEp, _ := mem.Record(memseam.RecordRequest{BayID: "api-svc", Tier: "episodic", Key: "clean-1", Content: "fast verify"})
+	// --- AC-8.6 & AC-8.9 (R3, R4, R8, item 11): Evolution off by default + thresholds + daemon override + direct mutation blocked ---
+	var cleanEpIDs []string
+	for i := 0; i < 5; i++ {
+		ce, _ := mem.Record(memseam.RecordRequest{BayID: "api-svc", Tier: "episodic", Key: "clean-" + string(rune('a'+i)), Content: "fast verify"})
+		cleanEpIDs = append(cleanEpIDs, ce.ID)
+	}
 	if _, err := ev.Propose(evseam.ProposeRequest{
 		Scope: "bay", BayID: "api-svc", Title: "Disabled test", Summary: "Should fail",
-		TargetKind: "faktri-yml", TargetPath: "faktri.yml", Patch: "+cache: true", EpisodeIDs: []string{cleanEp.ID},
+		TargetKind: "faktri-yml", TargetPath: "faktri.yml", Patch: "+cache: true", EpisodeIDs: cleanEpIDs,
 	}); err == nil {
 		t.Fatal("AC-8.6/R8 evolution must be off by default")
 	}
@@ -290,7 +294,7 @@ func TestPhase8_S18_Templates_Memory_And_Evolution(t *testing.T) {
 	prop, err := ev.Propose(evseam.ProposeRequest{
 		Scope: "factory", Title: "Tune factory ceiling", Summary: "Config tweak",
 		TargetKind: "factory-config", TargetPath: "config.toml", Patch: "+max_daily_usd = 200",
-		EpisodeIDs: []string{cleanEp.ID}, AIConfidence: 0.99, AIRequiresAdmin: false,
+		EpisodeIDs: cleanEpIDs, AIConfidence: 0.99, AIRequiresAdmin: false,
 	})
 	if err != nil {
 		t.Fatalf("Propose: %v", err)

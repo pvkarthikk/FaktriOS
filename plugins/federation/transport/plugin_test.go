@@ -2,6 +2,8 @@ package fedtransport_test
 
 import (
 	"crypto/ed25519"
+	"crypto/tls"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -78,9 +80,22 @@ func TestPhase7_Keys_Ordering_ChatTaint_ConfigR12_RateLimit_Attest_Anchor_And_Un
 		t.Fatalf("AC-7.6 revoked key must immediately fail verification")
 	}
 
-	// AC-7.1 (F16): Incompatible major protocol version rejected!
-	if err := tr.Handshake("factory-b", "faktri.fed/2"); err == nil || !strings.Contains(err.Error(), "426") {
-		t.Fatalf("AC-7.1 expected 426 on faktri.fed/2, got %v", err)
+	// AC-7.1 (F16, item 10): Incompatible/prefix-colliding protocol versions rejected; exact negotiated version accepted!
+	for _, badProto := range []string{"faktri.fed/2", "faktri.fed/10", "faktri.fed/1.0-bogus", ""} {
+		if err := tr.Handshake("factory-b", badProto); err == nil || !strings.Contains(err.Error(), "426") {
+			t.Fatalf("AC-7.1/item 10 expected 426 on %q, got %v", badProto, err)
+		}
+	}
+	epA, err := tr.StartTLS("127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("StartTLS A: %v", err)
+	}
+	_ = epA
+	if err := checkRemoteProtoStatus(epA, "faktri.fed/10", http.StatusUpgradeRequired); err != nil {
+		t.Fatalf("item 10 live HTTP /v1/federation/health must return 426 for faktri.fed/10: %v", err)
+	}
+	if err := checkRemoteProtoStatus(epA, "faktri.fed/1, faktri.fed/2", http.StatusOK); err != nil {
+		t.Fatalf("item 10 live HTTP negotiation failed: %v", err)
 	}
 
 	// Pair mock peer factory-b without chat scope first (AC-7.8 S8), then with chat+configure!
@@ -203,4 +218,29 @@ func TestPhase7_Keys_Ordering_ChatTaint_ConfigR12_RateLimit_Attest_Anchor_And_Un
 	if strings.Contains(fmts, "cloudevents-1.0") || !strings.Contains(fmts, "in-toto-slsa-v1") {
 		t.Fatalf("AC-7.13 expected only in-toto-slsa-v1 active when cloudevents disabled, got %q", fmts)
 	}
+}
+
+func checkRemoteProtoStatus(endpoint, protoHeader string, wantStatus int) error {
+	cli := &http.Client{
+		Transport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion:         tls.VersionTLS13,
+				InsecureSkipVerify: true,
+			},
+		},
+	}
+	req, err := http.NewRequest(http.MethodGet, endpoint+"/v1/federation/health", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("X-Faktri-Protocol", protoHeader)
+	resp, err := cli.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != wantStatus {
+		return fmt.Errorf("proto %q got HTTP %d, want %d", protoHeader, resp.StatusCode, wantStatus)
+	}
+	return nil
 }

@@ -125,8 +125,8 @@ A candidate optimization stays silently in `observing` until **all** configured 
 | `min_impact_pct` | `15` | Filters out trivial 1–2% tweaks that aren't worth operator attention. |
 | `cooldown` | `168h` | Avoids nagging after a user rejects, snoozes, or reverts a similar proposal. |
 | `max_open_proposals` | `3` | Per-bay cap, further clamped by factory-wide **`[evolve].max_open_proposals_factory = 10`** (R8). |
-| `eval_window_runs` | `5` | Defines the post-adoption trial window measuring real vs. baseline metrics. |
-| `auto_revert_on_regression` | `false` | Optional automatic rollback if trial metrics degrade past tolerance. |
+| `eval_window_runs` | `5` | Bounded trial evaluation window measuring real vs. baseline metrics before verdict and adopt/revert. |
+| `auto_revert_on_regression` | `true` | **SPEC-24 resolution:** bounded local trial overlays auto-revert (delete overlay + log negative episode) once `eval_window_runs` complete with `verdict: "regressed"`. Set `false` to retain `status: "trial"` with `verdict: "regressed"`, log the negative episode, block adoption, and require manual `faktri evolve revert`. |
 
 ### 2.2 Hierarchical Reporting Chain
 

@@ -84,6 +84,17 @@ func (s *service) Withdraw(originBay, handoffID, actorID, reason string) (wdseam
 		}
 	}
 
+	// Derive superseded_release_tag from original envelope source or payload (F7, item 08).
+	supersededTag := orig.Source.ReleaseTag
+	if supersededTag == "" && orig.Payload != nil {
+		for _, k := range []string{"release_tag", "version", "api_version"} {
+			if v, ok := orig.Payload[k].(string); ok && v != "" {
+				supersededTag = v
+				break
+			}
+		}
+	}
+
 	// Emit signed withdraw envelope superseding handoffID (triggers dependent rollback stages).
 	wEnv, dels, err := s.handoffs.Emit(hoseam.EmitRequest{
 		BayID:               originBay,
@@ -91,8 +102,9 @@ func (s *service) Withdraw(originBay, handoffID, actorID, reason string) (wdseam
 		Event:               "withdraw",
 		SupersedesHandoffID: handoffID,
 		Payload: map[string]any{
-			"withdrawn_handoff_id": handoffID,
-			"reason":               reason,
+			"withdrawn_handoff_id":   handoffID,
+			"superseded_release_tag": supersededTag,
+			"reason":                 reason,
 		},
 	})
 	if err != nil {

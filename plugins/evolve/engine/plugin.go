@@ -21,7 +21,10 @@ import (
 	authseam "github.com/pvkarthikk/FaktriOS/internal/seams/auth"
 	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
 	evseam "github.com/pvkarthikk/FaktriOS/internal/seams/evolve"
+	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
+	memseam "github.com/pvkarthikk/FaktriOS/internal/seams/memory"
 	metricsseam "github.com/pvkarthikk/FaktriOS/internal/seams/metrics"
+	policyseam "github.com/pvkarthikk/FaktriOS/internal/seams/policy"
 	schemaseam "github.com/pvkarthikk/FaktriOS/internal/seams/schema"
 	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
 	trustseam "github.com/pvkarthikk/FaktriOS/internal/seams/trust"
@@ -40,6 +43,9 @@ func (plugin) Inject() []cordis.Dependency {
 		cordis.Require(schemaseam.ServiceKey),
 		cordis.Require(authseam.ServiceKey),
 		cordis.Require(auditseam.ServiceKey),
+		cordis.Optional(policyseam.ServiceKey),
+		cordis.Optional(mseam.LoaderKey),
+		cordis.Optional(memseam.ServiceKey),
 	}
 }
 
@@ -102,7 +108,7 @@ func newID(prefix string) string {
 }
 
 func (s *service) Config() (enabled bool, maxOpenFactory int) {
-	maxOpenFactory = 5 // default factory-wide cap when enabled (R8)
+	maxOpenFactory = 10 // default factory-wide cap when enabled (R8, spec 12)
 	db, err := s.store.DB()
 	if err != nil {
 		return false, maxOpenFactory
@@ -126,7 +132,7 @@ func (s *service) Enable(enabled bool, maxOpenFactory int, actorID string) error
 		return exitcode.Wrap(exitcode.Auth, fmt.Errorf("R8: admin role required to enable/configure evolution"))
 	}
 	if maxOpenFactory <= 0 {
-		maxOpenFactory = 5
+		maxOpenFactory = 10
 	}
 	db, err := s.store.DB()
 	if err != nil {
@@ -179,6 +185,92 @@ func computeRequiresAdmin(req evseam.ProposeRequest) bool {
 	return false
 }
 
+type evolvePolicy struct {
+	minEpisodes   int
+	minConfidence float64
+	maxOpenBay    int
+	evalWindow    int
+	autoRevert    bool
+}
+
+func (s *service) bayEvolvePolicy(bayID string) evolvePolicy {
+	p := evolvePolicy{
+		minEpisodes:   5,
+		minConfidence: 0.80,
+		maxOpenBay:    3,
+		evalWindow:    5,
+		autoRevert:    true, // SPEC-24
+	}
+	if bayID == "" || s.ctx == nil {
+		return p
+	}
+	pol, ok := cordis.Use[policyseam.Service](s.ctx, policyseam.ServiceKey)
+	if !ok {
+		return p
+	}
+	ldr, ok := cordis.Use[mseam.Loader](s.ctx, mseam.LoaderKey)
+	if !ok {
+		return p
+	}
+	br, err := pol.GetBay(bayID)
+	if err != nil || br == nil || strings.TrimSpace(br.ManifestYAML) == "" {
+		return p
+	}
+	lm, err := ldr.LoadBytes(br.ManifestPath, []byte(br.ManifestYAML))
+	if err != nil || lm.Manifest.Evolve == nil {
+		return p
+	}
+	ev := lm.Manifest.Evolve
+	asInt := func(v any) (int, bool) {
+		switch x := v.(type) {
+		case int:
+			return x, true
+		case int64:
+			return int(x), true
+		case float64:
+			return int(x), true
+		default:
+			return 0, false
+		}
+	}
+	if n, ok := asInt(ev["min_episodes"]); ok && n > 0 {
+		p.minEpisodes = n
+	}
+	if f, ok := ev["min_confidence"].(float64); ok && f >= 0 && f <= 1 {
+		p.minConfidence = f
+	}
+	if n, ok := asInt(ev["max_open_proposals"]); ok && n > 0 {
+		p.maxOpenBay = n
+	}
+	if n, ok := asInt(ev["eval_window_runs"]); ok && n > 0 {
+		p.evalWindow = n
+	}
+	if b, ok := ev["auto_revert_on_regression"].(bool); ok {
+		p.autoRevert = b
+	}
+	return p
+}
+
+func dedupStrings(in []string) []string {
+	seen := make(map[string]bool, len(in))
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	return out
+}
+
+func daemonConfidence(verified int) float64 {
+	if verified <= 0 {
+		return 0.05
+	}
+	return math.Round(math.Min(0.95, float64(verified)/float64(verified+1))*100) / 100
+}
+
 func (s *service) Propose(req evseam.ProposeRequest) (evseam.Proposal, error) {
 	enabled, maxOpen := s.Config()
 	if !enabled {
@@ -192,6 +284,15 @@ func (s *service) Propose(req evseam.ProposeRequest) (evseam.Proposal, error) {
 	_ = db.QueryRow(`SELECT COUNT(*) FROM evolution_proposals WHERE status IN ('open', 'trial')`).Scan(&openCount)
 	if openCount >= maxOpen {
 		return evseam.Proposal{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R8: factory-wide open proposal cap reached (%d/%d)", openCount, maxOpen))
+	}
+
+	ep := s.bayEvolvePolicy(req.BayID)
+	if req.BayID != "" {
+		var bayOpen int
+		_ = db.QueryRow(`SELECT COUNT(*) FROM evolution_proposals WHERE bay_id = ? AND status IN ('open', 'trial')`, req.BayID).Scan(&bayOpen)
+		if bayOpen >= ep.maxOpenBay {
+			return evseam.Proposal{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R8: bay %q open proposal cap reached (%d/%d)", req.BayID, bayOpen, ep.maxOpenBay))
+		}
 	}
 
 	if req.Scope == "" {
@@ -213,11 +314,12 @@ func (s *service) Propose(req evseam.ProposeRequest) (evseam.Proposal, error) {
 	if req.TargetPath == "" {
 		req.TargetPath = "faktri.yml"
 	}
+	req.EpisodeIDs = dedupStrings(req.EpisodeIDs)
 	if len(req.EpisodeIDs) == 0 {
 		return evseam.Proposal{}, fmt.Errorf("R3: at least one supporting episode_id is required")
 	}
 
-	// R3: Daemon computes confidence strictly from verified SQLite memory_entries (NEVER trusts AIConfidence).
+	// R3 / Item 11: Daemon computes confidence strictly from verified unique untainted SQLite memory_entries (NEVER trusts AIConfidence).
 	verified := 0
 	for _, eid := range req.EpisodeIDs {
 		var c int
@@ -225,13 +327,16 @@ func (s *service) Propose(req evseam.ProposeRequest) (evseam.Proposal, error) {
 			verified++
 		}
 	}
-	confidence := math.Round(math.Min(0.95, float64(verified)/5.0)*100) / 100
-	if verified == 0 {
-		confidence = 0.05
+	if verified < ep.minEpisodes {
+		return evseam.Proposal{}, fmt.Errorf("F20/R3: evolution proposal requires at least %d verified untainted episodes (got %d)", ep.minEpisodes, verified)
+	}
+	confidence := daemonConfidence(verified)
+	if confidence < ep.minConfidence {
+		return evseam.Proposal{}, fmt.Errorf("F20/R3: daemon-computed confidence %.2f is below min_confidence %.2f", confidence, ep.minConfidence)
 	}
 	// R3: Daemon computes requires_admin (NEVER trusts AIRequiresAdmin: false!).
 	reqAdmin := computeRequiresAdmin(req)
-	// R3: Verdict starts as "pending" until daemon evaluates trial outcomes against baseline metrics.
+	// R3: Verdict starts as "pending" until daemon evaluates full eval_window_runs against baseline metrics.
 	verdict := "pending"
 
 	id := newID("EV")
@@ -316,10 +421,7 @@ func (s *service) Grade(proposalID string) (evseam.Proposal, error) {
 			verified++
 		}
 	}
-	conf := math.Round(math.Min(0.95, float64(verified)/5.0)*100) / 100
-	if verified == 0 {
-		conf = 0.05
-	}
+	conf := daemonConfidence(verified)
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, err = db.Exec(`UPDATE evolution_proposals SET confidence = ?, updated_at = ? WHERE id = ?`, conf, now, proposalID)
 	if err != nil {
@@ -376,17 +478,18 @@ func (s *service) StartTrial(proposalID, actorID string) (evseam.Proposal, error
 	return *out, nil
 }
 
-// RecordTrialOutcome grades trial performance against baseline and auto-reverts on regression (R3, AC-8.6).
+// RecordTrialOutcome grades trial performance after the full eval_window_runs window,
+// records a negative episodic entry on regression, and honors auto_revert_on_regression (SPEC-24, item 11).
 func (s *service) RecordTrialOutcome(proposalID string, outcome evseam.TrialOutcome) (evseam.Proposal, error) {
 	db, err := s.store.DB()
 	if err != nil {
 		return evseam.Proposal{}, err
 	}
-	var status, overlay string
+	var bayID, status, overlay string
 	var baseline float64
 	var runs, succ int
-	err = db.QueryRow(`SELECT status, trial_overlay_path, baseline_success_rate, trial_runs, trial_successes
-		FROM evolution_proposals WHERE id = ?`, proposalID).Scan(&status, &overlay, &baseline, &runs, &succ)
+	err = db.QueryRow(`SELECT bay_id, status, trial_overlay_path, baseline_success_rate, trial_runs, trial_successes
+		FROM evolution_proposals WHERE id = ?`, proposalID).Scan(&bayID, &status, &overlay, &baseline, &runs, &succ)
 	if err != nil {
 		return evseam.Proposal{}, fmt.Errorf("proposal %q not found", proposalID)
 	}
@@ -398,18 +501,42 @@ func (s *service) RecordTrialOutcome(proposalID string, outcome evseam.TrialOutc
 		succ++
 	}
 	rate := float64(succ) / float64(runs)
-	verdict := "neutral"
+	ep := s.bayEvolvePolicy(bayID)
+
+	verdict := "pending"
 	nextStatus := "trial"
 	revertReason := ""
-	if rate < baseline-0.05 {
-		verdict = "regressed"
-		nextStatus = "reverted"
-		revertReason = fmt.Sprintf("auto-reverted: trial success rate %.2f < baseline %.2f", rate, baseline)
-		if overlay != "" {
-			_ = os.Remove(overlay)
+	if runs >= ep.evalWindow {
+		if rate < baseline-0.05 {
+			verdict = "regressed"
+			memBay := bayID
+			if memBay == "" {
+				memBay = "factory"
+			}
+			msg := fmt.Sprintf("%s reverted due to regression: trial success rate %.2f < baseline %.2f (%d/%d runs)", proposalID, rate, baseline, succ, runs)
+			if mem, ok := cordis.Use[memseam.Store](s.ctx, memseam.ServiceKey); ok {
+				_, _ = mem.Record(memseam.RecordRequest{
+					BayID:   memBay,
+					Tier:    "episodic",
+					Key:     "evolve-reverted-" + proposalID,
+					Content: msg,
+				})
+			}
+			if ep.autoRevert {
+				nextStatus = "reverted"
+				revertReason = "auto-reverted: " + msg
+				if overlay != "" {
+					_ = os.Remove(overlay)
+				}
+			} else {
+				nextStatus = "trial"
+				revertReason = "regressed (auto_revert_on_regression=false; manual revert required): " + msg
+			}
+		} else if rate > baseline+0.02 {
+			verdict = "improved"
+		} else {
+			verdict = "inconclusive"
 		}
-	} else if rate > baseline+0.02 {
-		verdict = "improved"
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 	_, err = db.Exec(`UPDATE evolution_proposals SET trial_runs = ?, trial_successes = ?, trial_success_rate = ?, verdict = ?, status = ?, revert_reason = ?, updated_at = ? WHERE id = ?`,
@@ -417,11 +544,18 @@ func (s *service) RecordTrialOutcome(proposalID string, outcome evseam.TrialOutc
 	if err != nil {
 		return evseam.Proposal{}, err
 	}
-	if nextStatus == "reverted" {
-		_, _ = s.audit.Append("svc_evolve", "service", "evolve_auto_reverted", proposalID, map[string]any{
-			"baseline": baseline,
-			"trial":    rate,
-			"reason":   revertReason,
+	if verdict == "regressed" {
+		evKind := "evolve_regressed_manual_revert"
+		if nextStatus == "reverted" {
+			evKind = "evolve_auto_reverted"
+		}
+		_, _ = s.audit.Append("svc_evolve", "service", evKind, proposalID, map[string]any{
+			"baseline":    baseline,
+			"trial":       rate,
+			"runs":        runs,
+			"eval_window": ep.evalWindow,
+			"auto_revert": ep.autoRevert,
+			"reason":      revertReason,
 		})
 	}
 	out, err := s.Get(proposalID)
@@ -431,7 +565,7 @@ func (s *service) RecordTrialOutcome(proposalID string, outcome evseam.TrialOutc
 	return *out, nil
 }
 
-// Adopt enforces R3 (admin check when requires_admin, measured trial runs) and R4 (must land via git-land PR + faktri trust).
+// Adopt enforces R3 (admin check when requires_admin, full eval_window_runs & verdict=improved) and R4 (git-land PR + faktri trust).
 func (s *service) Adopt(proposalID, actorID string, prMerged, trustPinned bool) (evseam.Proposal, error) {
 	p, err := s.Get(proposalID)
 	if err != nil {
@@ -453,10 +587,11 @@ func (s *service) Adopt(proposalID, actorID string, prMerged, trustPinned bool) 
 	if err != nil {
 		return evseam.Proposal{}, err
 	}
+	ep := s.bayEvolvePolicy(p.BayID)
 	var trialRuns int
 	_ = db.QueryRow(`SELECT trial_runs FROM evolution_proposals WHERE id = ?`, proposalID).Scan(&trialRuns)
-	if p.Status == "trial" && trialRuns == 0 {
-		return evseam.Proposal{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R3: cannot adopt trial proposal %s before at least one measured trial run completes", proposalID))
+	if p.Status == "trial" && (trialRuns < ep.evalWindow || p.Verdict != "improved") {
+		return evseam.Proposal{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R3: cannot adopt trial proposal %s before %d measured runs complete with verdict=improved (got runs=%d verdict=%s)", proposalID, ep.evalWindow, trialRuns, p.Verdict))
 	}
 	// P1.21: Verify real trust pin and record verified SHA-256 when trust.service is mounted.
 	prRef := fmt.Sprintf("trusted://%s/evolve-%s", p.BayID, strings.ToLower(p.ID))

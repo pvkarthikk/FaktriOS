@@ -88,6 +88,9 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 					Inputs:         inpMap,
 					AutoApprove:    autoApprove,
 				})
+				if runErr != nil && run.ID == "" {
+					return runErr
+				}
 				if reg.Flags().JSONOut {
 					b, _ := json.MarshalIndent(run, "", "  ")
 					fmt.Fprintln(c.OutOrStdout(), string(b))

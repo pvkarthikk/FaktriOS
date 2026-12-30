@@ -173,7 +173,7 @@ func TestDynamicRulePluginAndDisposal(t *testing.T) {
 	ctx, ldr, val, _ := newManifestContext(t)
 	lm, err := ldr.LoadBytes("x/faktri.yml", []byte(`apiVersion: faktri/v1
 bay: { id: custom-rule, name: Custom Rule }
-flow: [{ id: v, role: verify, harness: s, command: "true" }]
+flow: [{ id: v, role: verify, harness: shell, command: "true" }]
 `))
 	if err != nil {
 		t.Fatal(err)
@@ -232,4 +232,110 @@ func TestSymlinkEscapeAndScaffold(t *testing.T) {
 	if diags := val.Validate(lm, mseam.ValidateOptions{Tier: "v1-core"}); mseam.HasErrors(diags) {
 		t.Fatalf("scaffold invalid: %+v", diags)
 	}
+}
+
+func TestItems01_02_03_ManifestValidationRules(t *testing.T) {
+	_, ldr, val, _ := newManifestContext(t)
+	check := func(name, yaml, wantRule string, wantErr bool) {
+		t.Run(name, func(t *testing.T) {
+			lm, err := ldr.LoadBytes("t/faktri.yml", []byte(yaml))
+			if err != nil {
+				t.Fatalf("LoadBytes: %v", err)
+			}
+			diags := val.Validate(lm, mseam.ValidateOptions{})
+			hasErr := mseam.HasErrors(diags)
+			if hasErr != wantErr {
+				t.Fatalf("wantErr=%v got=%v diags=%+v", wantErr, hasErr, diags)
+			}
+			if wantRule != "" && !hasRule(diags, wantRule) {
+				t.Fatalf("expected rule %s, got diags=%+v", wantRule, diags)
+			}
+		})
+	}
+
+	// Item 01: verify must resolve to a deterministic harness type.
+	check("01 codex alias verify rejected", `apiVersion: faktri/v1
+bay: { id: det-bay, name: Det }
+harnesses:
+  my-verifier: { type: codex }
+flow:
+  - { id: verify, role: verify, harness: my-verifier, command: "true" }
+`, "S4", true)
+	check("01 custom agentic true verify rejected", `apiVersion: faktri/v1
+bay: { id: det-bay, name: Det }
+harnesses:
+  my-custom: { type: custom, agentic: true, plugin_sha256: "0000000000000000000000000000000000000000000000000000000000000000" }
+flow:
+  - { id: verify, role: verify, harness: my-custom, command: "true" }
+`, "S4", true)
+	check("01 custom agentic false verify allowed", `apiVersion: faktri/v1
+bay: { id: det-bay, name: Det }
+harnesses:
+  my-custom: { type: custom, agentic: false, plugin_sha256: "0000000000000000000000000000000000000000000000000000000000000000" }
+flow:
+  - { id: verify, role: verify, harness: my-custom, command: "true" }
+`, "", false)
+
+	// Item 02: missing harness, self-dependency, duplicate trigger IDs, 4-field cron.
+	check("02 missing harness rejected", `apiVersion: faktri/v1
+bay: { id: miss-bay, name: Miss }
+flow:
+  - { id: verify, role: verify, harness: nonexistent, command: "true" }
+`, "harness", true)
+	check("02 self dependency rejected", `apiVersion: faktri/v1
+bay: { id: self-bay, name: Self }
+deps:
+  - { bay: self-bay, alias: me, on: [release], mode: notify }
+flow:
+  - { id: verify, role: verify, harness: shell, command: "true" }
+`, "deps", true)
+	check("02 local-factory self dependency rejected", `apiVersion: faktri/v1
+bay: { id: self-bay, name: Self }
+deps:
+  - { bay: local-factory/self-bay, alias: me, on: [release], mode: notify }
+flow:
+  - { id: verify, role: verify, harness: shell, command: "true" }
+`, "deps", true)
+	check("02 duplicate trigger id rejected", `apiVersion: faktri/v1
+bay: { id: trig-bay, name: Trig }
+triggers:
+  - { id: nightly, type: cron, schedule: "0 9 * * *" }
+  - { id: nightly, type: cli }
+flow:
+  - { id: verify, role: verify, harness: shell, command: "true" }
+`, "triggers", true)
+	check("02 four-field cron rejected", `apiVersion: faktri/v1
+bay: { id: cron-bay, name: Cron }
+triggers:
+  - { id: nightly, type: cron, schedule: "0 9 * *" }
+flow:
+  - { id: verify, role: verify, harness: shell, command: "true" }
+`, "triggers", true)
+	check("02 valid five-field cron allowed", `apiVersion: faktri/v1
+bay: { id: cron-bay, name: Cron }
+triggers:
+  - { id: nightly, type: cron, schedule: "0 9 * * MON-FRI" }
+flow:
+  - { id: verify, role: verify, harness: shell, command: "true" }
+`, "", false)
+
+	// Item 03: in-place workspace rejects max_lines > 1 and default_mode: parallel.
+	check("03 in-place max_lines=2 rejected", `apiVersion: faktri/v1
+bay:
+  id: ip-bay
+  name: InPlace
+  workspace: { strategy: in-place }
+  assembly_lines: { max_lines: 2 }
+flow:
+  - { id: verify, role: verify, harness: shell, command: "true" }
+`, "F21", true)
+	check("03 in-place default_mode=parallel rejected", `apiVersion: faktri/v1
+bay:
+  id: ip-bay
+  name: InPlace
+  workspace: { strategy: in-place }
+  assembly_lines: { default_mode: parallel }
+flow:
+  - { id: verify, role: verify, harness: shell, command: "true" }
+`, "F21", true)
 }

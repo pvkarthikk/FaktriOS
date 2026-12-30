@@ -214,7 +214,7 @@ Optional configuration for the **Bay Manager** agent that owns this Bay, tracks 
 Optional configuration for per-bay 3-tier memory and threshold-gated self-evolution. See [12 — Memory & Governed Self-Evolution](12-memory-and-evolution.md).
 
 - **`memory`:** `enabled` (default `true`), `retention_days` (`90`), `max_episodes` (`1000`), `max_pin_days` (`365`, R7), `redact_secrets` (`true`), `share_patterns_with_factory` (**`false`** opt-in, strictly anonymized numeric aggregates, R7).
-- **`evolve`:** `enabled` (**`false`** opt-in, R8), `min_episodes` (`5`), `min_confidence` (`0.8`), `min_impact_pct` (`15`), `cooldown` (`168h`), `max_open_proposals` (`3`, clamped by factory `[evolve].max_open_proposals_factory = 10`, R8), `eval_window_runs` (`5`), `auto_revert_on_regression` (`false`).
+- **`evolve`:** `enabled` (**`false`** opt-in, R8), `min_episodes` (`5`), `min_confidence` (`0.8`), `min_impact_pct` (`15`), `cooldown` (`168h`), `max_open_proposals` (`3`, clamped by factory `[evolve].max_open_proposals_factory = 10`, R8), `eval_window_runs` (`5`), `auto_revert_on_regression` (`true`).
 
 ---
 

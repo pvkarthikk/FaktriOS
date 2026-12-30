@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"regexp"
 	"sort"
+	"strconv"
+	"strings"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	m "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
@@ -35,6 +37,119 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	return err
 }
 
+func isBuiltinHarness(name string) bool {
+	switch name {
+	case "shell", "docker", "git-land", "human-gate":
+		return true
+	default:
+		return false
+	}
+}
+
+func isDeterministicVerifyHarness(man *m.Manifest, harnessRef string) (bool, string) {
+	if h, declared := man.Harnesses[harnessRef]; declared {
+		switch h.Type {
+		case "shell", "docker":
+			return true, h.Type
+		case "custom":
+			if h.Agentic == nil || !*h.Agentic {
+				return true, h.Type
+			}
+			return false, "custom (agentic: true)"
+		default:
+			return false, h.Type
+		}
+	}
+	if harnessRef == "shell" || harnessRef == "docker" {
+		return true, harnessRef
+	}
+	return false, harnessRef
+}
+
+var (
+	cronMonthNames = map[string]bool{"JAN": true, "FEB": true, "MAR": true, "APR": true, "MAY": true, "JUN": true, "JUL": true, "AUG": true, "SEP": true, "OCT": true, "NOV": true, "DEC": true}
+	cronDOWNames   = map[string]bool{"SUN": true, "MON": true, "TUE": true, "WED": true, "THU": true, "FRI": true, "SAT": true}
+)
+
+func validCronValue(tok string, minV, maxV int, names map[string]bool) bool {
+	if tok == "" {
+		return false
+	}
+	if names != nil && names[strings.ToUpper(tok)] {
+		return true
+	}
+	n, err := strconv.Atoi(tok)
+	if err != nil {
+		return false
+	}
+	return n >= minV && n <= maxV
+}
+
+func validCronField(field string, minV, maxV int, names map[string]bool) bool {
+	if field == "" {
+		return false
+	}
+	for _, part := range strings.Split(field, ",") {
+		if part == "" {
+			return false
+		}
+		stepSplit := strings.Split(part, "/")
+		if len(stepSplit) > 2 {
+			return false
+		}
+		base := stepSplit[0]
+		if len(stepSplit) == 2 {
+			step, err := strconv.Atoi(stepSplit[1])
+			if err != nil || step <= 0 || step > maxV-minV+1 {
+				return false
+			}
+		}
+		if base == "*" {
+			continue
+		}
+		rangeSplit := strings.Split(base, "-")
+		if len(rangeSplit) == 1 {
+			if !validCronValue(rangeSplit[0], minV, maxV, names) {
+				return false
+			}
+			continue
+		}
+		if len(rangeSplit) == 2 {
+			if !validCronValue(rangeSplit[0], minV, maxV, names) || !validCronValue(rangeSplit[1], minV, maxV, names) {
+				return false
+			}
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func validateCronSchedule(sched string) error {
+	fields := strings.Fields(strings.TrimSpace(sched))
+	if len(fields) != 5 {
+		return fmt.Errorf("cron schedule %q must be a standard 5-field expression (got %d fields)", sched, len(fields))
+	}
+	specs := []struct {
+		name  string
+		minV  int
+		maxV  int
+		names map[string]bool
+	}{
+		{"minute", 0, 59, nil},
+		{"hour", 0, 23, nil},
+		{"day-of-month", 1, 31, nil},
+		{"month", 1, 12, cronMonthNames},
+		{"day-of-week", 0, 7, cronDOWNames},
+	}
+	for i, sp := range specs {
+		if !validCronField(fields[i], sp.minV, sp.maxV, sp.names) {
+			return fmt.Errorf("cron schedule %q has invalid %s field %q", sched, sp.name, fields[i])
+		}
+	}
+	return nil
+}
+
 func applyRules(req *m.ValidateRequest) {
 	lm := req.Manifest
 	addErr := func(rule, path, msg string) {
@@ -48,6 +163,50 @@ func applyRules(req *m.ValidateRequest) {
 		}
 	}
 
+	// F21: in-place workspaces forbid max_lines > 1 and default_mode: parallel.
+	if lm.Manifest.Bay.Workspace != nil && lm.Manifest.Bay.Workspace.Strategy == "in-place" && lm.Manifest.Bay.AssemblyLines != nil {
+		if lm.Manifest.Bay.AssemblyLines.MaxLines > 1 {
+			addErr("F21", "$.bay.assembly_lines.max_lines", "workspace.strategy 'in-place' forbids assembly_lines.max_lines > 1")
+		}
+		if lm.Manifest.Bay.AssemblyLines.DefaultMode == "parallel" {
+			addErr("F21", "$.bay.assembly_lines.default_mode", "workspace.strategy 'in-place' forbids assembly_lines.default_mode 'parallel'")
+		}
+	}
+
+	// Item 02: reject self-dependency (local or local-factory/<bay-id>).
+	bayID := lm.Manifest.Bay.ID
+	for i, dep := range lm.Manifest.Deps {
+		if dep.Bay != "" && bayID != "" && (dep.Bay == bayID || dep.Bay == "local-factory/"+bayID) {
+			addErr("deps", fmt.Sprintf("$.deps[%d].bay", i), fmt.Sprintf("bay %q cannot depend on itself", bayID))
+		}
+	}
+
+	// Item 02: reject duplicate trigger IDs and require valid 5-field cron expressions.
+	seenTriggers := map[string]bool{}
+	for i, tr := range lm.Manifest.Triggers {
+		if tr.ID != "" {
+			if seenTriggers[tr.ID] {
+				addErr("triggers", fmt.Sprintf("$.triggers[%d].id", i), fmt.Sprintf("duplicate trigger id %q", tr.ID))
+			}
+			seenTriggers[tr.ID] = true
+		}
+		sched := strings.TrimSpace(tr.Schedule)
+		if tr.Type == "cron" && sched == "" {
+			addErr("triggers", fmt.Sprintf("$.triggers[%d].schedule", i), fmt.Sprintf("cron trigger %q requires a 5-field schedule expression", tr.ID))
+		} else if sched != "" {
+			if err := validateCronSchedule(sched); err != nil {
+				addErr("triggers", fmt.Sprintf("$.triggers[%d].schedule", i), err.Error())
+			}
+		}
+	}
+	if lm.Manifest.Notifications != nil && lm.Manifest.Notifications.DailyDigest != nil {
+		if sched, ok := lm.Manifest.Notifications.DailyDigest["schedule"].(string); ok && strings.TrimSpace(sched) != "" {
+			if err := validateCronSchedule(sched); err != nil {
+				addErr("triggers", "$.notifications.daily_digest.schedule", err.Error())
+			}
+		}
+	}
+
 	// S2: forbidden dynamic interpolation in command/prompt.
 	for i, st := range lm.Manifest.Flow {
 		if hit := s2InterpRe.FindString(st.Command); hit != "" {
@@ -58,7 +217,7 @@ func applyRules(req *m.ValidateRequest) {
 		}
 	}
 
-	// S4: verify allow_failure: false, acyclic flow, transitive verify ancestor.
+	// S4: verify allow_failure: false, deterministic verify harness, missing harness, acyclic flow, transitive verify ancestor.
 	req.Diagnostics = append(req.Diagnostics, checkFlowRules(&lm.Manifest)...)
 
 	// S14: digest-pinned images, plugin_sha256, harness allowlist.
@@ -92,6 +251,17 @@ func checkFlowRules(man *m.Manifest) []m.Diagnostic {
 		}
 		if st.Role == "verify" && st.AllowFailure != nil && *st.AllowFailure {
 			diags = append(diags, m.Diagnostic{Rule: "S4", Path: fmt.Sprintf("$.flow[%d].allow_failure", i), Message: fmt.Sprintf("verify stage %q cannot set allow_failure: true", st.ID), Severity: "error"})
+		}
+		// Item 02: verify stage harness reference exists (declared or built-in).
+		_, declared := man.Harnesses[st.Harness]
+		exists := declared || isBuiltinHarness(st.Harness)
+		if st.Harness == "" || !exists {
+			diags = append(diags, m.Diagnostic{Rule: "harness", Path: fmt.Sprintf("$.flow[%d].harness", i), Message: fmt.Sprintf("stage %q references undeclared harness %q", st.ID, st.Harness), Severity: "error"})
+		} else if st.Role == "verify" {
+			// Item 01 (S4): role: verify MUST resolve to a deterministic harness type.
+			if ok, resolvedType := isDeterministicVerifyHarness(man, st.Harness); !ok {
+				diags = append(diags, m.Diagnostic{Rule: "S4", Path: fmt.Sprintf("$.flow[%d].harness", i), Message: fmt.Sprintf("verify stage %q must use a deterministic harness (shell, docker, or custom with agentic: false); %q resolves to %q", st.ID, st.Harness, resolvedType), Severity: "error"})
+			}
 		}
 	}
 	for i, st := range man.Flow {

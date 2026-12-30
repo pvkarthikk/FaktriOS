@@ -10,12 +10,15 @@ import (
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	appseam "github.com/pvkarthikk/FaktriOS/internal/seams/approval"
 	authseam "github.com/pvkarthikk/FaktriOS/internal/seams/auth"
+	cliseam "github.com/pvkarthikk/FaktriOS/internal/seams/cli"
 	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
 	hoseam "github.com/pvkarthikk/FaktriOS/internal/seams/handoff"
 	pauseseam "github.com/pvkarthikk/FaktriOS/internal/seams/pause"
 	rcseam "github.com/pvkarthikk/FaktriOS/internal/seams/receipt"
 	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
+	wdseam "github.com/pvkarthikk/FaktriOS/internal/seams/withdraw"
 	"github.com/pvkarthikk/FaktriOS/internal/testutil"
+	"github.com/pvkarthikk/FaktriOS/profiles"
 )
 
 // P1.14: mode:approve creates real approval.service records, rejecting emits rejected receipt,
@@ -340,4 +343,137 @@ harnesses:
 		t.Fatalf("P1.16 expected both sibling payloads hydrated into inputs.json and run completed, got %+v (%v)", run, err)
 	}
 	_ = os.RemoveAll(filepath.Join(t.TempDir(), "unused"))
+}
+
+// Items 07 & 08:
+// - Notify-only releases must NEVER update consumer_latest_handoffs or global latest_handoffs.
+// - Withdrawing the sole accepted release evicts latest state; withdrawing v2 restores v1.
+// - Withdraw envelope payload carries superseded_release_tag.
+func TestItems07_08_NotifyLatest_And_WithdrawEvictRestore(t *testing.T) {
+	home := t.TempDir()
+	ctx, err := profiles.NewContext("full")
+	if err != nil {
+		t.Fatalf("mount full: %v", err)
+	}
+	t.Cleanup(ctx.Dispose)
+	reg, _ := cordis.MustUse[cliseam.Registry](ctx, cliseam.ServiceKey)
+	reg.Flags().Home = home
+	au, _ := cordis.MustUse[authseam.Service](ctx, authseam.ServiceKey)
+	_, _ = au.InitAdmin("usr_admin", "solo")
+	hb, _ := cordis.MustUse[hoseam.Bus](ctx, hoseam.ServiceKey)
+	wd, _ := cordis.MustUse[wdseam.Service](ctx, wdseam.ServiceKey)
+
+	registerGitBay(t, ctx, `apiVersion: faktri/v1
+bay:
+  id: w07-prov
+  name: W07 Provider
+  repo: { url: https://github.com/acme/w07-prov, trusted_branch: main, root: . }
+  workspace: { sandbox: { isolation: container, image: ghcr.io/faktrios/base@sha256:4b8c2a9f7e1d3c5b6a8e0f2d4c6b8a0e1f3d5c7b9a2e4f6c8d0a1b3e5f7a9c1d, network: none } }
+harnesses:
+`+testutil.ShellHarnessYAML()+`flow:
+  - { id: verify, role: verify, harness: ci-shell, command: "`+testutil.CmdTrue()+`" }
+`)
+	registerGitBay(t, ctx, `apiVersion: faktri/v1
+bay:
+  id: w07-notify
+  name: W07 Notify Consumer
+  repo: { url: https://github.com/acme/w07-notify, trusted_branch: main, root: . }
+  workspace: { sandbox: { isolation: container, image: ghcr.io/faktrios/base@sha256:4b8c2a9f7e1d3c5b6a8e0f2d4c6b8a0e1f3d5c7b9a2e4f6c8d0a1b3e5f7a9c1d, network: none } }
+deps:
+  - { bay: w07-prov, alias: p, on: [release], mode: notify }
+harnesses:
+`+testutil.ShellHarnessYAML()+`flow:
+  - { id: verify, role: verify, harness: ci-shell, command: "`+testutil.CmdTrue()+`" }
+`)
+
+	// Item 07: With only a notify consumer, emitting a release must NOT update consumer_latest_handoffs OR global latest_handoffs!
+	_, _, err = hb.Emit(hoseam.EmitRequest{
+		BayID: "w07-prov", RunID: "wn1", Event: "release", ReleaseTag: "v1.0.0",
+		Payload: map[string]any{"version": "1.0.0"},
+	})
+	if err != nil {
+		t.Fatalf("Emit notify release: %v", err)
+	}
+	if cl, _ := hb.LatestForConsumer("w07-notify", "w07-prov"); cl != nil {
+		t.Fatalf("item 07 notify-only release must NOT set consumer_latest_handoffs, got %s", cl.HandoffID)
+	}
+	if gl, _ := hb.Latest("w07-prov"); gl != nil {
+		t.Fatalf("item 07 notify-only release must NOT set global latest_handoffs, got %s", gl.HandoffID)
+	}
+
+	// Item 08: Sole auto release -> withdraw evicts latest and sets superseded_release_tag.
+	registerGitBay(t, ctx, `apiVersion: faktri/v1
+bay:
+  id: w08-prov
+  name: W08 Provider
+  repo: { url: https://github.com/acme/w08-prov, trusted_branch: main, root: . }
+  workspace: { sandbox: { isolation: container, image: ghcr.io/faktrios/base@sha256:4b8c2a9f7e1d3c5b6a8e0f2d4c6b8a0e1f3d5c7b9a2e4f6c8d0a1b3e5f7a9c1d, network: none } }
+harnesses:
+`+testutil.ShellHarnessYAML()+`flow:
+  - { id: verify, role: verify, harness: ci-shell, command: "`+testutil.CmdTrue()+`" }
+`)
+	registerGitBay(t, ctx, `apiVersion: faktri/v1
+bay:
+  id: w08-auto
+  name: W08 Auto Consumer
+  repo: { url: https://github.com/acme/w08-auto, trusted_branch: main, root: . }
+  workspace: { sandbox: { isolation: container, image: ghcr.io/faktrios/base@sha256:4b8c2a9f7e1d3c5b6a8e0f2d4c6b8a0e1f3d5c7b9a2e4f6c8d0a1b3e5f7a9c1d, network: none } }
+deps:
+  - { bay: w08-prov, alias: p, on: [release, withdraw], mode: auto }
+harnesses:
+`+testutil.ShellHarnessYAML()+`flow:
+  - { id: verify, role: verify, harness: ci-shell, command: "`+testutil.CmdTrue()+`" }
+`)
+
+	soleEnv, _, err := hb.Emit(hoseam.EmitRequest{
+		BayID: "w08-prov", RunID: "w8_sole", Event: "release", ReleaseTag: "v2.0.0",
+		Payload: map[string]any{"version": "2.0.0"},
+	})
+	if err != nil {
+		t.Fatalf("Emit sole release: %v", err)
+	}
+	wRes, err := wd.Withdraw("w08-prov", soleEnv.HandoffID, "usr_admin", "bad release")
+	if err != nil {
+		t.Fatalf("Withdraw sole release: %v", err)
+	}
+	wEnv, _ := hb.Get(wRes.WithdrawHandoffID)
+	if wEnv == nil || wEnv.Payload["superseded_release_tag"] != "v2.0.0" {
+		t.Fatalf("item 08 expected superseded_release_tag=v2.0.0, got %+v", wEnv)
+	}
+	if cl, _ := hb.LatestForConsumer("w08-auto", "w08-prov"); cl != nil {
+		t.Fatalf("item 08 withdrawing sole accepted release must evict consumer_latest_handoffs, got %s", cl.HandoffID)
+	}
+	if gl, _ := hb.Latest("w08-prov"); gl != nil {
+		t.Fatalf("item 08 withdrawing sole accepted release must evict global latest_handoffs, got %s", gl.HandoffID)
+	}
+
+	// Item 08: Emit v1 then v2, withdraw v2 -> must restore v1!
+	envV1, _, err := hb.Emit(hoseam.EmitRequest{
+		BayID: "w08-prov", RunID: "w8_v1", Event: "release", ReleaseTag: "v1.0.0",
+		Payload: map[string]any{"version": "1.0.0"},
+	})
+	if err != nil {
+		t.Fatalf("Emit v1: %v", err)
+	}
+	envV2, _, err := hb.Emit(hoseam.EmitRequest{
+		BayID: "w08-prov", RunID: "w8_v2", Event: "release", ReleaseTag: "v2.1.0",
+		Payload: map[string]any{"version": "2.1.0"},
+	})
+	if err != nil {
+		t.Fatalf("Emit v2: %v", err)
+	}
+	wRes2, err := wd.Withdraw("w08-prov", envV2.HandoffID, "usr_admin", "rollback v2")
+	if err != nil {
+		t.Fatalf("Withdraw v2: %v", err)
+	}
+	wEnv2, _ := hb.Get(wRes2.WithdrawHandoffID)
+	if wEnv2 == nil || wEnv2.Payload["superseded_release_tag"] != "v2.1.0" {
+		t.Fatalf("item 08 expected superseded_release_tag=v2.1.0, got %+v", wEnv2)
+	}
+	if cl, _ := hb.LatestForConsumer("w08-auto", "w08-prov"); cl == nil || cl.HandoffID != envV1.HandoffID {
+		t.Fatalf("item 08 withdrawing v2 must restore v1 (%s) in consumer_latest_handoffs, got %+v", envV1.HandoffID, cl)
+	}
+	if gl, _ := hb.Latest("w08-prov"); gl == nil || gl.HandoffID != envV1.HandoffID {
+		t.Fatalf("item 08 withdrawing v2 must restore v1 (%s) in global latest_handoffs, got %+v", envV1.HandoffID, gl)
+	}
 }

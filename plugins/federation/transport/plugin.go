@@ -408,11 +408,22 @@ func (t *transport) Handshake(peerID, remoteProtocol string) error {
 	return nil
 }
 
+// SupportedProtocols lists complete federation protocol versions supported by this node (F16, item 10).
+var SupportedProtocols = []string{ProtocolVersion}
+
 func checkProtocolMajor(proto string) error {
-	if !strings.HasPrefix(proto, "faktri.fed/1") {
-		return fmt.Errorf("F16: incompatible federation protocol %q (want faktri.fed/1, HTTP 426 Upgrade Required)", proto)
+	for _, tok := range strings.Split(proto, ",") {
+		cand := strings.TrimSpace(tok)
+		if cand == "" {
+			continue
+		}
+		for _, sup := range SupportedProtocols {
+			if cand == sup {
+				return nil
+			}
+		}
 	}
-	return nil
+	return fmt.Errorf("F16: incompatible federation protocol %q (supported: %s, HTTP 426 Upgrade Required)", proto, strings.Join(SupportedProtocols, ", "))
 }
 
 func (t *transport) RevokePeer(peerID, actorID string) error {
@@ -772,7 +783,12 @@ func (t *transport) buildMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	checkProto := func(w http.ResponseWriter, r *http.Request) bool {
 		if err := checkProtocolMajor(r.Header.Get("X-Faktri-Protocol")); err != nil {
-			http.Error(w, err.Error(), http.StatusUpgradeRequired)
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusUpgradeRequired)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":              err.Error(),
+				"supported_versions": SupportedProtocols,
+			})
 			return false
 		}
 		return true

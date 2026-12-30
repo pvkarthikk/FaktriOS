@@ -9,6 +9,7 @@ import (
 
 	authseam "github.com/pvkarthikk/FaktriOS/internal/seams/auth"
 	csseam "github.com/pvkarthikk/FaktriOS/internal/seams/changeset"
+	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
 	policyseam "github.com/pvkarthikk/FaktriOS/internal/seams/policy"
 	wtseam "github.com/pvkarthikk/FaktriOS/internal/seams/worktree"
@@ -65,6 +66,7 @@ bay:
   name: CS Prov
   repo: { url: https://github.com/acme/cs-prov, trusted_branch: main, root: . }
   workspace: { sandbox: { isolation: container, image: ghcr.io/faktrios/base@sha256:4b8c2a9f7e1d3c5b6a8e0f2d4c6b8a0e1f3d5c7b9a2e4f6c8d0a1b3e5f7a9c1d, network: none } }
+  change_set: { enabled: true }
 harnesses:
 `+testutil.ShellHarnessYAML()+`flow:
   - { id: build, role: build, harness: ci-shell, command: "`+testutil.CmdTrue()+`" }
@@ -76,6 +78,7 @@ bay:
   name: CS Cons
   repo: { url: https://github.com/acme/cs-cons, trusted_branch: main, root: . }
   workspace: { sandbox: { isolation: container, image: ghcr.io/faktrios/base@sha256:4b8c2a9f7e1d3c5b6a8e0f2d4c6b8a0e1f3d5c7b9a2e4f6c8d0a1b3e5f7a9c1d, network: none } }
+  change_set: { enabled: true }
 deps:
   - { bay: cs-prov, alias: p, on: [release], mode: notify }
 harnesses:
@@ -86,6 +89,7 @@ harnesses:
 
 	csSvc, _ := cordis.MustUse[csseam.Coordinator](ctx, csseam.ServiceKey)
 	wt, _ := cordis.MustUse[wtseam.Pool](ctx, wtseam.ServiceKey)
+	eng, _ := cordis.MustUse[engseam.Scheduler](ctx, engseam.ServiceKey)
 
 	provBefore, _ := wt.HeadCommit(provRepo, "main")
 	consBefore, _ := wt.HeadCommit(consRepo, "main")
@@ -94,6 +98,18 @@ harnesses:
 	csFail, err := csSvc.Create(csseam.CreateRequest{Title: "rollback test", CreatedBy: "usr_op", Bays: []string{"cs-cons", "cs-prov"}})
 	if err != nil {
 		t.Fatalf("Create csFail: %v", err)
+	}
+	for _, m := range csFail.Members {
+		wantBranch := "faktri/" + m.BayID + "/" + csFail.ID
+		if m.BranchName != wantBranch {
+			t.Fatalf("item 09 expected branch %q, got %q", wantBranch, m.BranchName)
+		}
+		if m.RunID == "" {
+			t.Fatalf("item 09 expected real scheduler RunID on member %s", m.BayID)
+		}
+		if r, rErr := eng.RunDetail(m.RunID); rErr != nil || r == nil {
+			t.Fatalf("item 09 expected persisted run %s for %s: %v", m.RunID, m.BayID, rErr)
+		}
 	}
 	if strings.Contains(csFail.Members[0].PRURL, "git.local") || !strings.HasPrefix(csFail.Members[0].PRURL, "local-branch://") {
 		t.Fatalf("P0.12 expected real local-branch:// ref, got %q", csFail.Members[0].PRURL)

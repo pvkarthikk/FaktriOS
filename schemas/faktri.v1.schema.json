@@ -834,6 +834,11 @@
           "type": "string",
           "pattern": "^[0-9a-f]{64}$",
           "description": "Mandatory SHA-256 digest pin verified before executing any non-`builtin/*` custom harness plugin (S14)."
+        },
+        "agentic": {
+          "type": "boolean",
+          "default": false,
+          "description": "Whether a custom harness is agentic (must be false for role: verify, S4)."
         }
       }
     },
@@ -1658,12 +1663,12 @@
           "type": "integer",
           "minimum": 1,
           "default": 5,
-          "description": "Post-adoption trial window (in runs) evaluated against baseline metrics."
+          "description": "Bounded trial evaluation window (in runs) evaluated against baseline metrics."
         },
         "auto_revert_on_regression": {
           "type": "boolean",
-          "default": false,
-          "description": "Automatically revert a trial proposal if post-adoption metrics regress past tolerance."
+          "default": true,
+          "description": "Automatically revert a regressed bounded trial overlay after eval_window_runs complete (SPEC-24)."
         }
       }
     }

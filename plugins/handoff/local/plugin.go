@@ -422,6 +422,12 @@ func (b *bus) ingest(env hoseam.Envelope, tainted, allowReplay, deferDelivery bo
 		return nil, err
 	}
 
+	if env.Event == "withdraw" && env.SupersedesHandoffID != "" {
+		if orig, err := b.Get(env.SupersedesHandoffID); err == nil && orig != nil && orig.Source.BayID == env.Source.BayID && orig.Source.FactoryID == env.Source.FactoryID {
+			_ = b.MarkWithdrawn(env.SupersedesHandoffID)
+		}
+	}
+
 	if deferDelivery {
 		return nil, nil
 	}
@@ -492,8 +498,8 @@ func (b *bus) fanOut(env hoseam.Envelope, tainted, allowReplay bool, onlyBays ma
 		}
 	}
 
-	// N3: Update global latest_handoffs ONLY if no consumer was exclusively gated on mode:approve.
-	if onlyBays == nil && (anyNonApprove || len(deliveries) == 0) {
+	// N3 / Item 07 / Item 08: Update global latest_handoffs ONLY for non-withdraw accepted handoffs (not notify-only or approve-only).
+	if onlyBays == nil && env.Event != "withdraw" && (anyNonApprove || len(deliveries) == 0) {
 		b.setLatest(env.Source.BayID, env.HandoffID)
 	}
 	_, _ = b.audit.Append("svc_handoff", "service", "handoff_emitted", env.HandoffID, map[string]any{
@@ -601,10 +607,9 @@ func (b *bus) deliverOne(targetBay string, m mseam.Manifest, dep mseam.Dependenc
 		return del, false
 	}
 
-	// P0.3: mode == notify records notification ONLY and NEVER triggers a consumer run!
+	// P0.3 / Item 07: mode == notify records notification ONLY, NEVER updates latest state, and NEVER triggers a consumer run!
 	if mode == "notify" {
 		del.Status = "notified"
-		b.setConsumerLatest(targetBay, env.Source.BayID, env.HandoffID)
 		b.insertDelivery(del)
 		if ch, ok := cordis.Use[chseam.Registry](b.ctx, chseam.ServiceKey); ok {
 			ch.Notify(notifyTargetsForBay(m.Notifications, "on_release"), chseam.Notification{
@@ -618,7 +623,7 @@ func (b *bus) deliverOne(targetBay string, m mseam.Manifest, dep mseam.Dependenc
 			"target_bay": targetBay,
 			"source_bay": env.Source.BayID,
 		})
-		return del, true
+		return del, false
 	}
 
 	// N3 / P1.14: mode == approve creates a real approval record, pauses as pending_approval, and NEVER updates latest_handoffs!
@@ -629,8 +634,10 @@ func (b *bus) deliverOne(targetBay string, m mseam.Manifest, dep mseam.Dependenc
 		return del, false
 	}
 
-	// P1.16: Update per-consumer latest handoff for accepted auto delivery.
-	b.setConsumerLatest(targetBay, env.Source.BayID, env.HandoffID)
+	// P1.16 / Item 08: Update per-consumer latest handoff for accepted auto release/deploy delivery (never withdraw).
+	if env.Event != "withdraw" {
+		b.setConsumerLatest(targetBay, env.Source.BayID, env.HandoffID)
+	}
 
 	// F3 / P1.16: deps_sync: all waits until every required/wait_for upstream bay has a fresh handoff for this consumer.
 	var siblings map[string]*hoseam.Envelope
@@ -876,7 +883,6 @@ func (b *bus) DrainPausedLink(providerBayID, consumerBayID string) (int, error) 
 		// P1.14: Preserve dependency mode & mappings across pause/resume!
 		switch mode {
 		case "notify":
-			b.setConsumerLatest(it.target, env.Source.BayID, env.HandoffID)
 			_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'notified', mode = 'notify' WHERE id = ?`, it.id)
 			if ch, ok := cordis.Use[chseam.Registry](b.ctx, chseam.ServiceKey); ok {
 				ch.Notify(notifyTargetsForBay(m.Notifications, "on_release"), chseam.Notification{
@@ -892,7 +898,9 @@ func (b *bus) DrainPausedLink(providerBayID, consumerBayID string) (int, error) 
 			_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'pending_approval', mode = 'approve', approval_id = ? WHERE id = ?`, del.ApprovalID, it.id)
 			drained++
 		default:
-			b.setConsumerLatest(it.target, env.Source.BayID, env.HandoffID)
+			if env.Event != "withdraw" {
+				b.setConsumerLatest(it.target, env.Source.BayID, env.HandoffID)
+			}
 			if m.DepsSync != nil && m.DepsSync.Strategy == "all" {
 				ready, sibs := b.checkConsumerSync(it.target, m, *env)
 				if !ready {
@@ -1043,6 +1051,64 @@ func (b *bus) MarkWithdrawn(handoffID string) error {
 		return err
 	}
 	_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'withdrawn' WHERE handoff_id = ? AND status IN ('pending_approval', 'paused_queued', 'waiting_sync')`, handoffID)
+
+	now := time.Now().UTC().Format(time.RFC3339)
+
+	// Item 08: Evict or restore global latest_handoffs rows pointing to the withdrawn handoff.
+	var globalProviders []string
+	if rows, qErr := db.Query(`SELECT provider_bay_id FROM latest_handoffs WHERE handoff_id = ?`, handoffID); qErr == nil {
+		for rows.Next() {
+			var pb string
+			if rows.Scan(&pb) == nil {
+				globalProviders = append(globalProviders, pb)
+			}
+		}
+		_ = rows.Close()
+	}
+	for _, pb := range globalProviders {
+		var prevID string
+		err := db.QueryRow(`SELECT e.handoff_id FROM handoff_envelopes e
+			WHERE e.source_bay_id = ? AND e.handoff_id != ? AND e.withdrawn = 0 AND e.event IN ('release', 'deploy')
+			  AND (
+			    EXISTS (SELECT 1 FROM handoff_deliveries d WHERE d.handoff_id = e.handoff_id AND d.status IN ('delivered', 'waiting_sync'))
+			    OR NOT EXISTS (SELECT 1 FROM handoff_deliveries d WHERE d.handoff_id = e.handoff_id)
+			  )
+			ORDER BY e.rowid DESC LIMIT 1`, pb, handoffID).Scan(&prevID)
+		if err == nil && prevID != "" {
+			_, _ = db.Exec(`UPDATE latest_handoffs SET handoff_id = ?, updated_at = ? WHERE provider_bay_id = ?`, prevID, now, pb)
+		} else {
+			_, _ = db.Exec(`DELETE FROM latest_handoffs WHERE provider_bay_id = ?`, pb)
+		}
+	}
+
+	// Item 08: Evict or restore per-consumer latest rows pointing to the withdrawn handoff.
+	type consumerPair struct{ consumer, provider string }
+	var pairs []consumerPair
+	if rows, qErr := db.Query(`SELECT consumer_bay_id, provider_bay_id FROM consumer_latest_handoffs WHERE handoff_id = ?`, handoffID); qErr == nil {
+		for rows.Next() {
+			var cp consumerPair
+			if rows.Scan(&cp.consumer, &cp.provider) == nil {
+				pairs = append(pairs, cp)
+			}
+		}
+		_ = rows.Close()
+	}
+	for _, cp := range pairs {
+		var prevID string
+		err := db.QueryRow(`SELECT d.handoff_id FROM handoff_deliveries d
+			JOIN handoff_envelopes e ON e.handoff_id = d.handoff_id
+			WHERE d.target_bay_id = ? AND e.source_bay_id = ? AND d.handoff_id != ?
+			  AND e.withdrawn = 0 AND e.event IN ('release', 'deploy')
+			  AND d.status IN ('delivered', 'waiting_sync')
+			ORDER BY e.rowid DESC LIMIT 1`, cp.consumer, cp.provider, handoffID).Scan(&prevID)
+		if err == nil && prevID != "" {
+			_, _ = db.Exec(`UPDATE consumer_latest_handoffs SET handoff_id = ?, updated_at = ? WHERE consumer_bay_id = ? AND provider_bay_id = ?`,
+				prevID, now, cp.consumer, cp.provider)
+		} else {
+			_, _ = db.Exec(`DELETE FROM consumer_latest_handoffs WHERE consumer_bay_id = ? AND provider_bay_id = ?`,
+				cp.consumer, cp.provider)
+		}
+	}
 	return nil
 }
 

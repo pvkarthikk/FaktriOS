@@ -68,6 +68,7 @@ type EnqueueRequest struct {
 	Mode             string         `json:"mode,omitempty"`       // "queue" (default) or "parallel"
 	QueueGate        string         `json:"queue_gate,omitempty"` // "" (manifest default), "wait-merge", "stack"
 	Environment      string         `json:"environment,omitempty"`
+	BranchName       string         `json:"branch_name,omitempty"`
 	Inputs           map[string]any `json:"inputs,omitempty"`
 	Simulate         bool           `json:"simulate,omitempty"`
 	Preflight        bool           `json:"preflight,omitempty"`

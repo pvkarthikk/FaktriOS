@@ -20,6 +20,7 @@ import (
 	auditseam "github.com/pvkarthikk/FaktriOS/internal/seams/audit"
 	authseam "github.com/pvkarthikk/FaktriOS/internal/seams/auth"
 	csseam "github.com/pvkarthikk/FaktriOS/internal/seams/changeset"
+	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
 	graphseam "github.com/pvkarthikk/FaktriOS/internal/seams/graph"
 	hoseam "github.com/pvkarthikk/FaktriOS/internal/seams/handoff"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
@@ -43,6 +44,7 @@ func (plugin) Inject() []cordis.Dependency {
 		cordis.Require(mseam.LoaderKey),
 		cordis.Require(auditseam.ServiceKey),
 		cordis.Require(wtseam.ServiceKey),
+		cordis.Optional(engseam.ServiceKey),
 		cordis.Optional(authseam.ServiceKey),
 		cordis.Optional(hoseam.ServiceKey),
 	}
@@ -80,6 +82,15 @@ type service struct {
 	wt      wtseam.Pool
 	auth    authseam.Service
 	handoff hoseam.Bus
+}
+
+func (s *service) engineSvc() engseam.Scheduler {
+	if s.ctx != nil {
+		if eng, ok := cordis.Use[engseam.Scheduler](s.ctx, engseam.ServiceKey); ok {
+			return eng
+		}
+	}
+	return nil
 }
 
 func (s *service) authSvc() authseam.Service {
@@ -157,6 +168,13 @@ func (s *service) Create(req csseam.CreateRequest) (csseam.ChangeSet, error) {
 		if !ok {
 			return csseam.ChangeSet{}, fmt.Errorf("bay %q is not registered", b)
 		}
+		if strings.TrimSpace(br.ManifestYAML) != "" {
+			if lm, err := s.loader.LoadBytes(br.ManifestPath, []byte(br.ManifestYAML)); err == nil && lm.Manifest.Bay.ChangeSet != nil {
+				if enabled, ok := lm.Manifest.Bay.ChangeSet["enabled"].(bool); ok && !enabled {
+					return csseam.ChangeSet{}, fmt.Errorf("G6: bay %q has change_set.enabled=false", b)
+				}
+			}
+		}
 		if strings.TrimSpace(br.RepoPath) == "" {
 			return csseam.ChangeSet{}, fmt.Errorf("G6/P0.12: bay %q has no repo_path configured", b)
 		}
@@ -197,53 +215,90 @@ func (s *service) Create(req csseam.CreateRequest) (csseam.ChangeSet, error) {
 	var digestBuf strings.Builder
 	digestBuf.WriteString(csID + "|" + req.Title)
 
-	// P0.12: Create a real Git branch + commit in every member bay repository via worktree.pool.
+	eng := s.engineSvc()
+
+	// Item 09 / G6 / P0.12: Queue real member runs and create real Git branch `faktri/<bay>/<csID>` with commit in every member repo.
 	for i, bayID := range ordered {
 		br := found[bayID]
 		tb := trustedBranchFor(br)
-		branch := fmt.Sprintf("faktri/%s/%s", csID, bayID)
-		wt, err := s.wt.Acquire(bayID, br.RepoPath, csID, fmt.Sprintf("cs-%d", i+1), tb, branch)
-		if err != nil {
-			return csseam.ChangeSet{}, fmt.Errorf("G6/P0.12: acquire worktree for %s: %w", bayID, err)
+		branch := fmt.Sprintf("faktri/%s/%s", bayID, csID)
+		baseHead, _ := s.wt.HeadCommit(br.RepoPath, tb)
+
+		memberRunID := ""
+		if eng != nil {
+			memberInputs := make(map[string]any, len(req.Inputs)+3)
+			for k, v := range req.Inputs {
+				memberInputs[k] = v
+			}
+			memberInputs["changeset_id"] = csID
+			memberInputs["changeset_title"] = req.Title
+			memberInputs["changeset_branch"] = branch
+			run, rErr := eng.Enqueue(engseam.EnqueueRequest{
+				BayID:       bayID,
+				TriggerType: "cli",
+				Event:       "changeset",
+				InitiatorID: req.CreatedBy,
+				Mode:        "queue",
+				BranchName:  branch,
+				Inputs:      memberInputs,
+			})
+			if rErr != nil {
+				return csseam.ChangeSet{}, fmt.Errorf("G6: queue member run for bay %s: %w", bayID, rErr)
+			}
+			if run.Status == "failed" || run.Status == "canceled" {
+				return csseam.ChangeSet{}, fmt.Errorf("G6: member run %s for bay %s ended with status %s (%s)", run.ID, bayID, run.Status, run.CancelReason)
+			}
+			memberRunID = run.ID
 		}
-		metaDir := filepath.Join(wt.Path, ".faktri-changesets")
-		if err := os.MkdirAll(metaDir, 0o755); err != nil {
+
+		commitSHA, headErr := s.wt.HeadCommit(br.RepoPath, branch)
+		if headErr != nil || commitSHA == "" || commitSHA == baseHead {
+			wt, err := s.wt.Acquire(bayID, br.RepoPath, csID, fmt.Sprintf("cs-%d", i+1), tb, branch)
+			if err != nil {
+				return csseam.ChangeSet{}, fmt.Errorf("G6/P0.12: acquire worktree for %s: %w", bayID, err)
+			}
+			metaDir := filepath.Join(wt.Path, ".faktri-changesets")
+			if err := os.MkdirAll(metaDir, 0o755); err != nil {
+				_ = s.wt.Release(wt)
+				return csseam.ChangeSet{}, err
+			}
+			metaBytes, _ := json.MarshalIndent(map[string]any{
+				"changeset_id": csID,
+				"title":        req.Title,
+				"bay_id":       bayID,
+				"run_id":       memberRunID,
+				"order_index":  i,
+				"inputs":       req.Inputs,
+				"created_at":   now,
+			}, "", "  ")
+			if err := os.WriteFile(filepath.Join(metaDir, csID+".json"), metaBytes, 0o644); err != nil {
+				_ = s.wt.Release(wt)
+				return csseam.ChangeSet{}, err
+			}
+			newSHA, cErr := s.wt.CommitWithTrailers(wt, fmt.Sprintf("changeset %s: %s", csID, req.Title), map[string]string{
+				"Faktri-ChangeSet": csID,
+				"Faktri-Bay":       bayID,
+			})
+			baseCommit := wt.BaseCommit
 			_ = s.wt.Release(wt)
-			return csseam.ChangeSet{}, err
-		}
-		metaBytes, _ := json.MarshalIndent(map[string]any{
-			"changeset_id": csID,
-			"title":        req.Title,
-			"bay_id":       bayID,
-			"order_index":  i,
-			"inputs":       req.Inputs,
-			"created_at":   now,
-		}, "", "  ")
-		if err := os.WriteFile(filepath.Join(metaDir, csID+".json"), metaBytes, 0o644); err != nil {
-			_ = s.wt.Release(wt)
-			return csseam.ChangeSet{}, err
-		}
-		commitSHA, err := s.wt.CommitWithTrailers(wt, fmt.Sprintf("changeset %s: %s", csID, req.Title), map[string]string{
-			"Faktri-ChangeSet": csID,
-			"Faktri-Bay":       bayID,
-		})
-		baseCommit := wt.BaseCommit
-		_ = s.wt.Release(wt)
-		if err != nil {
-			return csseam.ChangeSet{}, fmt.Errorf("G6/P0.12: commit changeset branch for %s: %w", bayID, err)
-		}
-		if commitSHA == "" || commitSHA == baseCommit {
-			return csseam.ChangeSet{}, fmt.Errorf("G6/P0.12: expected new git commit on changeset branch for %s (HEAD unchanged at %s)", bayID, baseCommit)
+			if cErr != nil {
+				return csseam.ChangeSet{}, fmt.Errorf("G6/P0.12: commit changeset branch for %s: %w", bayID, cErr)
+			}
+			if newSHA == "" || newSHA == baseCommit {
+				return csseam.ChangeSet{}, fmt.Errorf("G6/P0.12: expected new git commit on changeset branch for %s (HEAD unchanged at %s)", bayID, baseCommit)
+			}
+			commitSHA = newSHA
 		}
 		branchRef := fmt.Sprintf("local-branch://%s/%s@%s", bayID, branch, commitSHA)
 		members = append(members, csseam.Member{
 			BayID:      bayID,
+			RunID:      memberRunID,
 			BranchName: branch,
 			PRURL:      branchRef,
 			OrderIndex: i,
 			Status:     "pr_opened",
 		})
-		digestBuf.WriteString("|" + bayID + ":" + branch + "@" + commitSHA)
+		digestBuf.WriteString("|" + bayID + ":" + memberRunID + ":" + branch + "@" + commitSHA)
 	}
 	sum := sha256.Sum256([]byte(digestBuf.String()))
 	boundDigest := "sha256:" + hex.EncodeToString(sum[:])
@@ -428,7 +483,28 @@ func (s *service) MergeInOrder(changesetID, actorID string, simulateFailBay ...s
 		_, _ = db.Exec(`UPDATE changeset_members SET status = 'merged' WHERE changeset_id = ? AND bay_id = ?`, changesetID, m.BayID)
 	}
 
-	// Stage 2: All member Git merges succeeded -> emit real release handoffs.
+	// Stage 1b: Explicitly verify every member's actual Git merge commit and run state before emitting any release handoff (item 09).
+	eng := s.engineSvc()
+	for i, m := range cs.Members {
+		br := bays[m.BayID]
+		tb := trustedBranchFor(br)
+		mc := mergeCommits[m.BayID]
+		if mc == "" || mc == origHeads[m.BayID] {
+			return abortAndRollback(i, m.BayID, fmt.Sprintf("merge commit did not advance %s from %s", tb, origHeads[m.BayID]))
+		}
+		actualHead, err := s.wt.HeadCommit(br.RepoPath, tb)
+		if err != nil || actualHead != mc {
+			return abortAndRollback(i, m.BayID, fmt.Sprintf("expected %s HEAD=%s after merge, got %s (%v)", tb, mc, actualHead, err))
+		}
+		if eng != nil && m.RunID != "" {
+			r, rErr := eng.RunDetail(m.RunID)
+			if rErr != nil || r == nil || r.Status == "failed" || r.Status == "canceled" {
+				return abortAndRollback(i, m.BayID, fmt.Sprintf("member run %s invalid state (%v)", m.RunID, rErr))
+			}
+		}
+	}
+
+	// Stage 2: All member Git merges verified -> emit real release handoffs.
 	emitted := 0
 	for _, m := range cs.Members {
 		if _, _, err := hb.Emit(hoseam.EmitRequest{
