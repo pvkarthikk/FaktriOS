@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/pvkarthikk/FaktriOS/internal/testutil"
 )
 
 func TestPhase03_M1Exit_SingleBayEngine(t *testing.T) {
@@ -73,19 +75,16 @@ bay:
     default_mode: queue
     queue_gate: wait-merge
 harnesses:
-  ci-shell:
-    type: shell
-    command: /bin/sh
-flow:
+` + testutil.ShellHarnessYAML() + `flow:
   - id: implement
     role: build
     harness: ci-shell
-    command: 'if [ -f .faktri/run-context/repair-feedback.json ]; then echo "PASS" > status.txt; else echo "FAIL" > status.txt; fi'
+    command: "` + testutil.CmdRepairBuild(".faktri/run-context/repair-feedback.json", "status.txt", "FAIL", "PASS") + `"
   - id: verify-tests
     role: verify
     harness: ci-shell
     needs: [implement]
-    command: 'grep -q "PASS" status.txt'
+    command: "` + testutil.CmdCheckFileContains("status.txt", "PASS") + `"
     repair:
       target_stage: implement
       max_rounds: 2
@@ -98,7 +97,7 @@ flow:
     role: release
     harness: ci-shell
     needs: [land-pr]
-    command: 'echo "released v1.0.0"'
+    command: "` + testutil.CmdNoop("released v1.0.0") + `"
 `
 	_ = os.WriteFile(mFile, []byte(manifest), 0o644)
 	_ = os.WriteFile(filepath.Join(repo, "status.txt"), []byte("INIT\n"), 0o644)

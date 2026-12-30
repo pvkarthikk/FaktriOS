@@ -135,6 +135,77 @@ func TestPhase8_S18_Templates_Memory_And_Evolution(t *testing.T) {
 		t.Fatal("AC-8.7 non-loopback bind without TLS 1.3 must fail")
 	}
 
+	// 8. K15: Verify /api/ui/snapshot exposes all 12 panels and data keys.
+	reqSnap := httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4173/api/ui/snapshot", nil)
+	reqSnap.Header.Set("Authorization", "Bearer "+loginRes.Token)
+	recSnap := httptest.NewRecorder()
+	h.ServeHTTP(recSnap, reqSnap)
+	if recSnap.Code != http.StatusOK {
+		t.Fatalf("K15 /api/ui/snapshot failed: %d %s", recSnap.Code, recSnap.Body.String())
+	}
+	var snap map[string]any
+	if err := json.Unmarshal(recSnap.Body.Bytes(), &snap); err != nil {
+		t.Fatalf("K15 decode snapshot: %v", err)
+	}
+	for _, k := range []string{"panels", "bays", "runs", "queues", "handoffs", "approvals", "changesets", "threads", "federation", "templates", "memory", "proposals", "audit_events", "audit_valid", "metrics", "pauses"} {
+		if _, ok := snap[k]; !ok {
+			t.Fatalf("K15 /api/ui/snapshot missing key %q", k)
+		}
+	}
+	if panels, ok := snap["panels"].([]any); !ok || len(panels) != 12 {
+		t.Fatalf("K15 expected 12 panels in snapshot, got %T (%v)", snap["panels"], snap["panels"])
+	}
+
+	// 9. K15: Client-side routes serve embedded index.html for SPA router.
+	for _, route := range []string{"/bays", "/runs", "/chat", "/audit", "/memory-evolve"} {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://127.0.0.1:4173"+route, nil))
+		if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "FaktriOS Control Plane") {
+			t.Fatalf("K15 SPA fallback failed for %s: %d", route, rr.Code)
+		}
+	}
+
+	// 10. K15: New mutating endpoints enforce S18 auth (401) and CSRF (403), and /api/ui/pause succeeds with valid CSRF.
+	for _, ep := range []struct {
+		path string
+		body string
+	}{
+		{"/api/ui/run", `{"bay_id":"x","mode":"queue"}`},
+		{"/api/ui/pause", `{"scope_key":"factory","action":"pause","reason":"test"}`},
+		{"/api/ui/chat", `{"thread_id":"factory","message":"hi"}`},
+	} {
+		// Unauthenticated -> 401
+		r401 := httptest.NewRecorder()
+		h.ServeHTTP(r401, httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4173"+ep.path, strings.NewReader(ep.body)))
+		if r401.Code != http.StatusUnauthorized {
+			t.Fatalf("K15 expected 401 unauth on %s, got %d", ep.path, r401.Code)
+		}
+		// Auth without CSRF -> 403
+		req403 := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4173"+ep.path, strings.NewReader(ep.body))
+		req403.Header.Set("Authorization", "Bearer "+loginRes.Token)
+		r403 := httptest.NewRecorder()
+		h.ServeHTTP(r403, req403)
+		if r403.Code != http.StatusForbidden {
+			t.Fatalf("K15 expected 403 missing CSRF on %s, got %d", ep.path, r403.Code)
+		}
+	}
+	reqPause := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4173/api/ui/pause", strings.NewReader(`{"scope_key":"factory","action":"pause","reason":"k15-test"}`))
+	reqPause.Header.Set("Authorization", "Bearer "+loginRes.Token)
+	reqPause.Header.Set("X-Faktri-CSRF", loginRes.CSRF)
+	recPause := httptest.NewRecorder()
+	h.ServeHTTP(recPause, reqPause)
+	if recPause.Code != http.StatusOK {
+		t.Fatalf("K15 expected 200 on authenticated+CSRF /api/ui/pause, got %d %s", recPause.Code, recPause.Body.String())
+	}
+	reqResume := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:4173/api/ui/pause", strings.NewReader(`{"scope_key":"factory","action":"resume"}`))
+	reqResume.Header.Set("Authorization", "Bearer "+loginRes.Token)
+	reqResume.Header.Set("X-Faktri-CSRF", loginRes.CSRF)
+	recResume := httptest.NewRecorder()
+	h.ServeHTTP(recResume, reqResume)
+	if recResume.Code != http.StatusOK {
+		t.Fatalf("K15 expected 200 on /api/ui/pause resume, got %d %s", recResume.Code, recResume.Body.String())
+	}
+
 	// --- AC-8.4 & AC-8.8 (F19, N15, N16, N18, N19): Templates ---
 	list, err := tpl.List()
 	if err != nil || len(list) != 8 {

@@ -130,7 +130,6 @@ environments:
 harnesses:
   ci-shell:
     type: shell
-    command: /bin/sh
 flow:
   - id: build
     role: build

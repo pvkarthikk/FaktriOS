@@ -789,7 +789,7 @@
         },
         "type": {
           "type": "string",
-          "enum": ["shell", "docker", "claude-code", "codex", "openhands", "acp", "custom"],
+          "enum": ["shell", "docker", "claude-code", "codex", "copilot", "openhands", "acp", "custom"],
           "description": "Adapter implementation used to execute stages referencing this harness."
         },
         "image": {

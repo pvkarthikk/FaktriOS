@@ -73,8 +73,8 @@ func defaultCeilings() policyseam.Ceilings {
 		MaxDepMode:               "auto",
 		RequireGateBeforeRelease: true,
 		AllowSelfApproval:        true,
-		AllowedHarnessTypes:      []string{"shell", "docker", "git-land", "human-gate", "claude-code", "codex", "acp"},
-		AllowedModelProviders:    []string{"anthropic", "openai", "local"},
+		AllowedHarnessTypes:      []string{"shell", "docker", "git-land", "human-gate", "claude-code", "codex", "copilot", "acp"},
+		AllowedModelProviders:    []string{"anthropic", "openai", "github", "local"},
 		AllowedEgressHosts: []string{
 			"api.anthropic.com", "api.openai.com", "api.vercel.com",
 			"registry.npmjs.org", "proxy.golang.org", "sum.golang.org",

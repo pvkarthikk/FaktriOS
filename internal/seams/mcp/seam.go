@@ -9,9 +9,10 @@ const ServiceKey cordis.ServiceKey = "mcp.server"
 
 // ToolSpec describes one exposed MCP tool.
 type ToolSpec struct {
-	Name        string `json:"name"`
-	Description string `json:"description"`
-	MinRole     string `json:"min_role"` // strictly "viewer" or "operator" (never "approver" or "admin")
+	Name        string         `json:"name"`
+	Description string         `json:"description"`
+	InputSchema map[string]any `json:"inputSchema"`
+	MinRole     string         `json:"min_role"` // strictly "viewer" or "operator" (never "approver" or "admin")
 }
 
 // Server exposes JSON-RPC 2.0 MCP tools capped at operator privilege (F18, N2).

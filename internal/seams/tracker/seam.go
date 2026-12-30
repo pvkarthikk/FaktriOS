@@ -24,6 +24,7 @@ type Link struct {
 	IssueID      string   `json:"issue_id"`
 	BayID        string   `json:"bay_id"`
 	RunID        string   `json:"run_id"`
+	IssueURL     string   `json:"issue_url,omitempty"`
 	CommentsSent []string `json:"comments_sent,omitempty"`
 	CreatedAt    string   `json:"created_at"`
 }
@@ -34,6 +35,11 @@ type Adapter interface {
 	VerifySignature(secret string, headers map[string]string, body []byte) error
 	ParseWebhook(body []byte) (Ticket, error)
 	PostComment(issueID, comment string) error
+}
+
+// URLPoster is optionally implemented by adapters that use the stored issue URL to post write-back comments.
+type URLPoster interface {
+	PostCommentForLink(link Link, comment string) error
 }
 
 // Registry manages tracker adapters, verified webhook intake, and PR/receipt write-back.

@@ -1,7 +1,9 @@
-// Package trackergithub implements tracker.registry and the GitHub Issues adapter (G11, S21).
+// Package trackergithub implements tracker.registry and the real GitHub Issues adapter (G11, S21, K8).
 package trackergithub
 
 import (
+	"bytes"
+	"context"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -9,6 +11,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -18,6 +24,8 @@ import (
 	"github.com/pvkarthikk/FaktriOS/internal/exitcode"
 	auditseam "github.com/pvkarthikk/FaktriOS/internal/seams/audit"
 	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
+	ksseam "github.com/pvkarthikk/FaktriOS/internal/seams/keystore"
+	policyseam "github.com/pvkarthikk/FaktriOS/internal/seams/policy"
 	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
 	trseam "github.com/pvkarthikk/FaktriOS/internal/seams/tracker"
 )
@@ -33,6 +41,8 @@ func (plugin) Inject() []cordis.Dependency {
 		cordis.Require(storeseam.ServiceKey),
 		cordis.Require(engseam.ServiceKey),
 		cordis.Require(auditseam.ServiceKey),
+		cordis.Optional(ksseam.ServiceKey),
+		cordis.Optional(policyseam.ServiceKey),
 	}
 }
 
@@ -40,6 +50,8 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	st, _ := cordis.MustUse[storeseam.Store](ctx, storeseam.ServiceKey)
 	eng, _ := cordis.MustUse[engseam.Scheduler](ctx, engseam.ServiceKey)
 	aud, _ := cordis.MustUse[auditseam.Service](ctx, auditseam.ServiceKey)
+	ks, _ := cordis.Use[ksseam.Store](ctx, ksseam.ServiceKey)
+	pol, _ := cordis.Use[policyseam.Service](ctx, policyseam.ServiceKey)
 
 	reg := &registry{
 		store:    st,
@@ -50,7 +62,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	if _, err := ctx.Provide(trseam.ServiceKey, reg); err != nil {
 		return err
 	}
-	ctx.Effect(reg.Register(&githubAdapter{}))
+	ctx.Effect(reg.Register(&githubAdapter{ks: ks, policy: pol}))
 	return nil
 }
 
@@ -134,10 +146,11 @@ func (r *registry) HandleWebhook(provider, secret string, headers map[string]str
 		IssueID:   ticket.IssueID,
 		BayID:     ticket.BayID,
 		RunID:     run.ID,
+		IssueURL:  ticket.URL,
 		CreatedAt: time.Now().UTC().Format(time.RFC3339),
 	}
-	_, err = db.Exec(`INSERT INTO tracker_links (id, provider, issue_id, bay_id, run_id, comments_json, created_at) VALUES (?, ?, ?, ?, ?, '[]', ?)`,
-		link.ID, link.Provider, link.IssueID, link.BayID, link.RunID, link.CreatedAt)
+	_, err = db.Exec(`INSERT INTO tracker_links (id, provider, issue_id, bay_id, run_id, issue_url, comments_json, created_at) VALUES (?, ?, ?, ?, ?, ?, '[]', ?)`,
+		link.ID, link.Provider, link.IssueID, link.BayID, link.RunID, link.IssueURL, link.CreatedAt)
 	return link, err
 }
 
@@ -150,8 +163,18 @@ func (r *registry) WriteBack(linkID, prURL, receiptSummary string) (trseam.Link,
 	r.mu.RLock()
 	a := r.adapters[link.Provider]
 	r.mu.RUnlock()
-	if a != nil {
-		_ = a.PostComment(link.IssueID, comment)
+	if a == nil {
+		return trseam.Link{}, fmt.Errorf("tracker provider %q not registered", link.Provider)
+	}
+	// K8: Really deliver the comment and propagate delivery errors!
+	if up, ok := a.(trseam.URLPoster); ok {
+		if err := up.PostCommentForLink(*link, comment); err != nil {
+			return trseam.Link{}, err
+		}
+	} else {
+		if err := a.PostComment(link.IssueID, comment); err != nil {
+			return trseam.Link{}, err
+		}
 	}
 	link.CommentsSent = append(link.CommentsSent, comment)
 	b, _ := json.Marshal(link.CommentsSent)
@@ -168,8 +191,8 @@ func (r *registry) GetLink(linkID string) (*trseam.Link, error) {
 	}
 	var l trseam.Link
 	var cJSON string
-	err = db.QueryRow(`SELECT id, provider, issue_id, bay_id, run_id, comments_json, created_at FROM tracker_links WHERE id = ?`, linkID).
-		Scan(&l.ID, &l.Provider, &l.IssueID, &l.BayID, &l.RunID, &cJSON, &l.CreatedAt)
+	err = db.QueryRow(`SELECT id, provider, issue_id, bay_id, run_id, issue_url, comments_json, created_at FROM tracker_links WHERE id = ?`, linkID).
+		Scan(&l.ID, &l.Provider, &l.IssueID, &l.BayID, &l.RunID, &l.IssueURL, &cJSON, &l.CreatedAt)
 	if err == sql.ErrNoRows {
 		return nil, nil
 	}
@@ -181,8 +204,8 @@ func (r *registry) GetLink(linkID string) (*trseam.Link, error) {
 }
 
 type githubAdapter struct {
-	mu       sync.Mutex
-	comments []string
+	ks     ksseam.Store
+	policy policyseam.Service
 }
 
 func (*githubAdapter) Provider() string { return "github" }
@@ -240,9 +263,68 @@ func (*githubAdapter) ParseWebhook(body []byte) (trseam.Ticket, error) {
 	}, nil
 }
 
+var ghIssueURLRe = regexp.MustCompile(`github\.com/([^/]+/[^/]+)/issues/(\d+)`)
+
+func (g *githubAdapter) resolveToken() string {
+	if g.ks != nil {
+		if raw, err := g.ks.Get("tracker.github.token"); err == nil && len(raw) > 0 {
+			return strings.TrimSpace(string(raw))
+		}
+	}
+	if tok := strings.TrimSpace(os.Getenv("GH_TOKEN")); tok != "" {
+		return tok
+	}
+	return strings.TrimSpace(os.Getenv("GITHUB_TOKEN"))
+}
+
 func (g *githubAdapter) PostComment(issueID, comment string) error {
-	g.mu.Lock()
-	g.comments = append(g.comments, issueID+": "+comment)
-	g.mu.Unlock()
+	return g.PostCommentForLink(trseam.Link{IssueID: issueID}, comment)
+}
+
+func (g *githubAdapter) PostCommentForLink(link trseam.Link, comment string) error {
+	ownerRepo := strings.TrimSpace(os.Getenv("FAKTRI_GITHUB_REPO"))
+	issueNum := strings.TrimPrefix(strings.TrimSpace(link.IssueID), "#")
+	if m := ghIssueURLRe.FindStringSubmatch(link.IssueURL); len(m) == 3 {
+		if ownerRepo == "" {
+			ownerRepo = m[1]
+		}
+		if issueNum == "" {
+			issueNum = m[2]
+		}
+	}
+	if ownerRepo == "" || issueNum == "" {
+		return fmt.Errorf("K8: cannot resolve GitHub owner/repo and issue number from url=%q id=%q (or set FAKTRI_GITHUB_REPO)", link.IssueURL, link.IssueID)
+	}
+	token := g.resolveToken()
+	apiBase := strings.TrimRight(strings.TrimSpace(os.Getenv("FAKTRI_GITHUB_API_URL")), "/")
+	if apiBase == "" {
+		apiBase = "https://api.github.com"
+		if token == "" {
+			return fmt.Errorf("K8: GitHub token missing; set tracker.github.token in keystore or GH_TOKEN/GITHUB_TOKEN")
+		}
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/issues/%s/comments", apiBase, ownerRepo, issueNum)
+	bodyBytes, _ := json.Marshal(map[string]string{"body": comment})
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(bodyBytes))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("User-Agent", "FaktriOS/1.3")
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		return fmt.Errorf("K8: GitHub comment POST failed: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("K8: GitHub comment POST HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(raw)))
+	}
 	return nil
 }

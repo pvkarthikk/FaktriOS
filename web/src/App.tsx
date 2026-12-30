@@ -1,37 +1,19 @@
-import React, { useEffect, useState } from 'react';
-
-interface Panel {
-  id: string;
-  title: string;
-  path: string;
-  category: string;
-  description: string;
-}
-
-interface ActionCard {
-  id: string;
-  kind: string;
-  approval_id?: string;
-  bound_digest?: string;
-  bay_id?: string;
-  title: string;
-  summary: string;
-  daemon_issued: boolean;
-  signature: string;
-  expires_at?: string;
-}
-
-interface Snapshot {
-  profile: string;
-  panels: Panel[];
-  bays: Array<{ id: string; name: string; status: string; trusted_branch: string }>;
-  approvals: ActionCard[];
-  changesets: Array<{ id: string; title: string; status: string; releases_emitted: number }>;
-  templates: Array<{ id: string; name: string; version: string; lang: string; framework: string; app_type: string }>;
-  proposals: Array<{ proposal_id: string; title: string; status: string; verdict: string; confidence: number; requires_admin: boolean }>;
-  audit_count: number;
-  events: Array<{ time: string; kind: string; detail: string }>;
-}
+import React, { useCallback, useEffect, useState } from 'react';
+import type { Panel, Snapshot } from './types';
+import {
+  ApprovalsView,
+  AuditView,
+  BaysView,
+  ChangeSetsView,
+  ChatView,
+  DashboardView,
+  FederationView,
+  HandoffsView,
+  MemoryEvolveView,
+  QueueView,
+  RunsView,
+  TemplatesView,
+} from './views';
 
 const DEFAULT_PANELS: Panel[] = [
   { id: 'dashboard', title: 'Factory Overview', path: '/', category: 'core', description: 'Live factory status, assembly lines, and health checks.' },
@@ -48,8 +30,16 @@ const DEFAULT_PANELS: Panel[] = [
   { id: 'audit', title: 'Audit & Settings', path: '/audit', category: 'governance', description: 'Tamper-evident hash chain, anchors, and S18 controls.' },
 ];
 
+function panelIdFromPath(pathname: string, panels: Panel[]): string {
+  const clean = pathname === '/' ? '/' : pathname.replace(/\/+$/, '');
+  const match = panels.find((p) => p.path === clean);
+  return match ? match.id : 'dashboard';
+}
+
 export default function App() {
-  const [activeView, setActiveView] = useState<string>('dashboard');
+  const [activeView, setActiveView] = useState<string>(() =>
+    panelIdFromPath(window.location.pathname, DEFAULT_PANELS),
+  );
   const [token, setToken] = useState<string>('');
   const [csrf, setCsrf] = useState<string>('');
   const [username, setUsername] = useState<string>('admin');
@@ -58,7 +48,7 @@ export default function App() {
   const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
   const [notice, setNotice] = useState<string>('');
 
-  const loadSnapshot = async (authToken: string) => {
+  const loadSnapshot = useCallback(async (authToken: string) => {
     const res = await fetch('/api/ui/snapshot', {
       headers: { Authorization: `Bearer ${authToken}` },
     });
@@ -72,7 +62,16 @@ export default function App() {
     }
     const data = (await res.json()) as Snapshot;
     setSnapshot(data);
-  };
+  }, []);
+
+  useEffect(() => {
+    const onPop = () => {
+      const list = snapshot?.panels?.length ? snapshot.panels : DEFAULT_PANELS;
+      setActiveView(panelIdFromPath(window.location.pathname, list));
+    };
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, [snapshot]);
 
   useEffect(() => {
     if (!token) return;
@@ -81,7 +80,15 @@ export default function App() {
       loadSnapshot(token).catch(() => {});
     }, 5000);
     return () => clearInterval(timer);
-  }, [token]);
+  }, [token, loadSnapshot]);
+
+  const navigate = (panelId: string, path: string) => {
+    setActiveView(panelId);
+    setError('');
+    if (window.location.pathname !== path) {
+      window.history.pushState({}, '', path);
+    }
+  };
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -105,26 +112,30 @@ export default function App() {
     }
   };
 
-  const handleActionCard = async (card: ActionCard, approve: boolean) => {
-    if (!card.daemon_issued) {
-      setError('Blocked: non-daemon Action Card rejected (S18)');
-      return;
-    }
-    const res = await fetch('/api/ui/action-card', {
+  const apiPost = async (path: string, body: unknown): Promise<unknown> => {
+    setError('');
+    const res = await fetch(path, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${token}`,
         'X-Faktri-CSRF': csrf,
       },
-      body: JSON.stringify({ card_id: card.id, approval_id: card.approval_id, bound_digest: card.bound_digest, approve }),
+      body: JSON.stringify(body),
     });
     if (!res.ok) {
-      setError(await res.text());
-      return;
+      const txt = await res.text();
+      setError(txt || `Request failed (${res.status})`);
+      throw new Error(txt || `HTTP ${res.status}`);
     }
-    setNotice(`Action card ${card.id} ${approve ? 'approved' : 'rejected'}`);
+    const json = await res.json();
     await loadSnapshot(token);
+    return json;
+  };
+
+  const notify = (msg: string) => {
+    setNotice(msg);
+    setError('');
   };
 
   const panels = snapshot?.panels?.length ? snapshot.panels : DEFAULT_PANELS;
@@ -152,6 +163,42 @@ export default function App() {
     );
   }
 
+  const activePanel = panels.find((p) => p.id === activeView) || panels[0];
+
+  const renderView = () => {
+    if (!snapshot) {
+      return <article className="card"><p className="muted">Loading factory snapshot...</p></article>;
+    }
+    switch (activeView) {
+      case 'dashboard':
+        return <DashboardView snapshot={snapshot} onNavigate={navigate} />;
+      case 'bays':
+        return <BaysView snapshot={snapshot} apiPost={apiPost} onNotify={notify} />;
+      case 'runs':
+        return <RunsView snapshot={snapshot} />;
+      case 'queue':
+        return <QueueView snapshot={snapshot} />;
+      case 'handoffs':
+        return <HandoffsView snapshot={snapshot} />;
+      case 'approvals':
+        return <ApprovalsView snapshot={snapshot} apiPost={apiPost} onNotify={notify} />;
+      case 'changesets':
+        return <ChangeSetsView snapshot={snapshot} apiPost={apiPost} onNotify={notify} />;
+      case 'chat':
+        return <ChatView snapshot={snapshot} apiPost={apiPost} onNotify={notify} />;
+      case 'federation':
+        return <FederationView snapshot={snapshot} />;
+      case 'templates':
+        return <TemplatesView snapshot={snapshot} />;
+      case 'memory-evolve':
+        return <MemoryEvolveView snapshot={snapshot} apiPost={apiPost} onNotify={notify} />;
+      case 'audit':
+        return <AuditView snapshot={snapshot} />;
+      default:
+        return <DashboardView snapshot={snapshot} onNavigate={navigate} />;
+    }
+  };
+
   return (
     <div className="app-shell">
       <aside className="sidebar">
@@ -164,7 +211,7 @@ export default function App() {
             <button
               key={p.id}
               className={activeView === p.id ? 'nav-btn active' : 'nav-btn'}
-              onClick={() => setActiveView(p.id)}
+              onClick={() => navigate(p.id, p.path)}
             >
               {p.title}
             </button>
@@ -173,86 +220,17 @@ export default function App() {
       </aside>
       <main className="content">
         <header className="topbar">
-          <h2>{panels.find((p) => p.id === activeView)?.title || 'FaktriOS'}</h2>
+          <div>
+            <h2>{activePanel.title}</h2>
+            <p className="muted topbar-desc">{activePanel.description}</p>
+          </div>
           <div className="topbar-actions">
             {notice && <span className="notice">{notice}</span>}
             {error && <span className="error-inline">{error}</span>}
-            <button onClick={() => setToken('')}>Sign Out</button>
+            <button className="secondary" onClick={() => setToken('')}>Sign Out</button>
           </div>
         </header>
-
-        <section className="grid">
-          <article className="card">
-            <h3>Registered Bays ({snapshot?.bays.length ?? 0})</h3>
-            <ul>
-              {(snapshot?.bays ?? []).map((b) => (
-                <li key={b.id}>
-                  <strong>{b.id}</strong> — {b.status} (<code>{b.trusted_branch}</code>)
-                </li>
-              ))}
-            </ul>
-          </article>
-
-          <article className="card">
-            <h3>Daemon-Only Action Cards ({snapshot?.approvals.length ?? 0})</h3>
-            {(snapshot?.approvals ?? []).map((c) => (
-              <div key={c.id} className="action-card">
-                <div className="action-card-head">
-                  <strong>{c.title}</strong>
-                  <span className="pill">{c.daemon_issued ? 'daemon-signed' : 'untrusted'}</span>
-                </div>
-                <p>{c.summary}</p>
-                <div className="action-card-buttons">
-                  <button onClick={() => handleActionCard(c, true)}>Approve</button>
-                  <button className="secondary" onClick={() => handleActionCard(c, false)}>Reject</button>
-                </div>
-              </div>
-            ))}
-          </article>
-
-          <article className="card">
-            <h3>Linked Change Sets ({snapshot?.changesets.length ?? 0})</h3>
-            <ul>
-              {(snapshot?.changesets ?? []).map((cs) => (
-                <li key={cs.id}>
-                  <strong>{cs.id}</strong>: {cs.title} — <em>{cs.status}</em> (releases: {cs.releases_emitted})
-                </li>
-              ))}
-            </ul>
-          </article>
-
-          <article className="card">
-            <h3>Template Catalog ({snapshot?.templates.length ?? 0})</h3>
-            <ul>
-              {(snapshot?.templates ?? []).map((t) => (
-                <li key={t.id}>
-                  <strong>{t.id}</strong> ({t.version}) — {t.lang}/{t.framework}/{t.app_type}
-                </li>
-              ))}
-            </ul>
-          </article>
-
-          <article className="card">
-            <h3>Governed Evolution ({snapshot?.proposals.length ?? 0})</h3>
-            <ul>
-              {(snapshot?.proposals ?? []).map((p) => (
-                <li key={p.proposal_id}>
-                  <strong>{p.proposal_id}</strong>: {p.title} — {p.status} / {p.verdict} (conf: {p.confidence})
-                </li>
-              ))}
-            </ul>
-          </article>
-
-          <article className="card">
-            <h3>Audit Chain &amp; Live Events</h3>
-            <p>Verified audit entries: <strong>{snapshot?.audit_count ?? 0}</strong></p>
-            <ul>
-              {(snapshot?.events ?? []).slice(-6).map((ev, idx) => (
-                <li key={idx}><code>{ev.kind}</code> — {ev.detail}</li>
-              ))}
-            </ul>
-          </article>
-        </section>
+        {renderView()}
       </main>
     </div>
   );

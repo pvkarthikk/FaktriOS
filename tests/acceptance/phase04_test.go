@@ -69,7 +69,6 @@ bay:
 harnesses:
   ci-shell:
     type: shell
-    command: /bin/sh
 flow:
   - id: build
     role: build
@@ -97,7 +96,6 @@ bay:
 harnesses:
   ci-shell:
     type: shell
-    command: /bin/sh
 deps:
   - bay: api-svc
     alias: api

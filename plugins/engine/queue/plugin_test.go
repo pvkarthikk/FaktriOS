@@ -21,6 +21,7 @@ import (
 	policyseam "github.com/pvkarthikk/FaktriOS/internal/seams/policy"
 	sbseam "github.com/pvkarthikk/FaktriOS/internal/seams/sandbox"
 	trustseam "github.com/pvkarthikk/FaktriOS/internal/seams/trust"
+	"github.com/pvkarthikk/FaktriOS/internal/testutil"
 	"github.com/pvkarthikk/FaktriOS/profiles"
 )
 
@@ -117,19 +118,16 @@ bay:
     default_mode: queue
     queue_gate: wait-merge
 harnesses:
-  ci-shell:
-    type: shell
-    command: /bin/sh
-flow:
+` + testutil.ShellHarnessYAML() + `flow:
   - id: implement
     role: build
     harness: ci-shell
-    command: 'if [ -f .faktri/run-context/repair-feedback.json ]; then echo "FIXED" > app.txt; else echo "BUG" > app.txt; fi'
+    command: "` + testutil.CmdRepairBuild(".faktri/run-context/repair-feedback.json", "app.txt", "BUG", "FIXED") + `"
   - id: verify-tests
     role: verify
     harness: ci-shell
     needs: [implement]
-    command: 'grep -q "FIXED" app.txt'
+    command: "` + testutil.CmdCheckFileContains("app.txt", "FIXED") + `"
     repair:
       target_stage: implement
       max_rounds: 2
@@ -142,7 +140,7 @@ flow:
     role: release
     harness: ci-shell
     needs: [land-pr]
-    command: 'mkdir -p .faktri/outputs && echo "{\"version\":\"1.0.0\"}" > .faktri/outputs/release.json'
+    command: "` + testutil.CmdWriteOutputsJSON(".faktri/outputs", ".faktri/outputs/release.json", `{\"version\":\"1.0.0\"}`) + `"
     outputs_file: .faktri/outputs/release.json
 `
 	repo := initGitBay(t, ctx, yaml, map[string]string{"app.txt": "INIT\n"})
@@ -237,19 +235,16 @@ bay:
     max_stack_depth: 2
     on_conflict: rebase
 harnesses:
-  ci-shell:
-    type: shell
-    command: /bin/sh
-flow:
+` + testutil.ShellHarnessYAML() + `flow:
   - id: build
     role: build
     harness: ci-shell
-    command: 'echo ok > out.txt'
+    command: "` + testutil.CmdWriteFile("out.txt", "ok") + `"
   - id: verify
     role: verify
     harness: ci-shell
     needs: [build]
-    command: 'test -f out.txt'
+    command: "` + testutil.CmdCheckFileExists("out.txt") + `"
   - id: land
     role: land
     harness: git-land
@@ -308,10 +303,7 @@ bay:
       image: ghcr.io/faktrios/base@sha256:4b8c2a9f7e1d3c5b6a8e0f2d4c6b8a0e1f3d5c7b9a2e4f6c8d0a1b3e5f7a9c1d
       network: none
 harnesses:
-  ci-shell:
-    type: shell
-    command: /bin/sh
-policy:
+` + testutil.ShellHarnessYAML() + `policy:
   immutable_paths:
     - Makefile
   protected_paths:
@@ -320,12 +312,12 @@ flow:
   - id: build
     role: build
     harness: ci-shell
-    command: 'echo hacked >> Makefile'
+    command: "` + testutil.CmdAppendFile("Makefile", "hacked") + `"
   - id: verify
     role: verify
     harness: ci-shell
     needs: [build]
-    command: 'true'
+    command: "` + testutil.CmdTrue() + `"
 `
 	initGitBay(t, ctx, n5YAML, map[string]string{"Makefile": "all:\n", "package.json": "{}\n"})
 	n5Run, err := eng.Enqueue(engseam.EnqueueRequest{BayID: "n5-bay", InitiatorID: "usr_admin"})
@@ -348,14 +340,11 @@ bay:
       image: ghcr.io/faktrios/base@sha256:4b8c2a9f7e1d3c5b6a8e0f2d4c6b8a0e1f3d5c7b9a2e4f6c8d0a1b3e5f7a9c1d
       network: none
 harnesses:
-  ci-shell:
-    type: shell
-    command: /bin/sh
-flow:
+` + testutil.ShellHarnessYAML() + `flow:
   - id: build
     role: build
     harness: ci-shell
-    command: 'echo v1 > bundle.txt'
+    command: "` + testutil.CmdWriteFile("bundle.txt", "v1") + `"
     produces:
       artifacts:
         - name: bundle
@@ -367,7 +356,7 @@ flow:
     consumes:
       - from_stage: build
         artifact: bundle
-    command: 'grep -q v1 bundle.txt'
+    command: "` + testutil.CmdCheckFileContains("bundle.txt", "v1") + `"
 `
 	initGitBay(t, ctx, f10YAML, nil)
 	artRun, err := eng.Enqueue(engseam.EnqueueRequest{BayID: "art-bay", InitiatorID: "usr_admin", AutoApprove: true})
@@ -411,20 +400,17 @@ bay:
       image: ghcr.io/faktrios/base@sha256:4b8c2a9f7e1d3c5b6a8e0f2d4c6b8a0e1f3d5c7b9a2e4f6c8d0a1b3e5f7a9c1d
       network: none
 harnesses:
-  ci-shell:
-    type: shell
-    command: /bin/sh
-flow:
+` + testutil.ShellHarnessYAML() + `flow:
   - id: build
     role: build
     harness: ci-shell
     timeout: 100ms
-    command: 'sleep 2'
+    command: "` + testutil.CmdSleep(2) + `"
   - id: verify
     role: verify
     harness: ci-shell
     needs: [build]
-    command: 'true'
+    command: "` + testutil.CmdTrue() + `"
 `
 	initGitBay(t, ctx, toYAML, nil)
 	_, toErr := eng.Enqueue(engseam.EnqueueRequest{BayID: "timeout-bay", InitiatorID: "usr_admin"})
@@ -499,4 +485,48 @@ type dummyHarness struct{}
 func (dummyHarness) Type() string { return "dummy-test" }
 func (dummyHarness) Run(_ context.Context, _ hseam.Request) (hseam.Result, error) {
 	return hseam.Result{}, nil
+}
+
+func TestK12_MissingSecretFailsFast(t *testing.T) {
+	ctx, _ := setupEngineCtx(t, "solo")
+	eng, _ := cordis.MustUse[engseam.Scheduler](ctx, engseam.ServiceKey)
+	y := `apiVersion: faktri/v1
+bay:
+  id: sec-bay
+  name: Secret Bay
+  repo:
+    url: https://github.com/acme/sec-bay
+    trusted_branch: main
+    root: .
+  workspace:
+    sandbox:
+      isolation: container
+      image: ghcr.io/faktrios/base@sha256:4b8c2a9f7e1d3c5b6a8e0f2d4c6b8a0e1f3d5c7b9a2e4f6c8d0a1b3e5f7a9c1d
+      network: none
+harnesses:
+` + testutil.ShellHarnessYAML() + `flow:
+  - id: build
+    role: build
+    harness: ci-shell
+    command: "` + testutil.CmdWriteFile("built.txt", "ok") + `"
+  - id: verify
+    role: verify
+    harness: ci-shell
+    needs: [build]
+    command: "` + testutil.CmdCheckFileExists("built.txt") + `"
+  - id: deploy
+    role: deploy
+    harness: ci-shell
+    needs: [verify]
+    command: "` + testutil.CmdWriteFile("should_not_exist.txt", "bad") + `"
+    secrets: [MISSING_DEPLOY_KEY]
+`
+	initGitBay(t, ctx, y, nil)
+	run, err := eng.Enqueue(engseam.EnqueueRequest{BayID: "sec-bay", InitiatorID: "usr_admin", AutoApprove: true})
+	if err == nil || exitcode.Code(err) != exitcode.Auth {
+		t.Fatalf("K12 expected exit code 4 (Auth) on missing secret, got err=%v run=%+v", err, run)
+	}
+	if !strings.Contains(err.Error(), "MISSING_DEPLOY_KEY") {
+		t.Fatalf("K12 error should name missing secret, got: %v", err)
+	}
 }

@@ -2,6 +2,25 @@
 
 All notable changes to FaktriOS are documented in this file.
 
+## [Unreleased] — Real Implementations & Cross-Platform Hardening (K1–K15)
+
+### Fixed & Replaced Stubs with Real Implementations
+- **K1 (Sandbox & Egress Enforcement):** Added `internal/egressproxy` forward HTTP/HTTPS `CONNECT` proxy enforcing per-role `allowed_hosts` (returning `403` + `X-Faktri-Egress: blocked`), wired into `plugins/sandbox/os` and `plugins/sandbox/container` with hardened Docker flags (`--cap-drop=ALL`, `--security-opt=no-new-privileges`, `--pids-limit=256`, `--network none` or `host.docker.internal` egress proxy, `FAKTRI_REQUIRE_DOCKER=1`).
+- **K2 (Real Agent CLIs & Copilot Harness):** Removed invented success/cost fallbacks from `claude-code`, `codex`, and `openhands` (fail exit `127` when missing, parse real JSON usage/cost); added `plugins/harness/copilot` (`copilot` / `gh copilot -- -p`) and enabled `"copilot"` in schema, ceilings, and profiles.
+- **K3 (Real Git Push & GitHub PR Landing):** Upgraded `plugins/harness/gitland` to execute real `git push -u origin` and create real GitHub PRs via REST API (`gh pr create` fallback), using `local-branch://` only when no `origin` remote exists.
+- **K4 (Windows PowerShell Default):** Switched `plugins/harness/shell` and `plugins/sandbox/os` to default to PowerShell (`pwsh` → `powershell.exe -NoProfile -NonInteractive -Command`) on Windows and added `internal/testutil` cross-platform command builders so tests run natively on Windows without Git Bash/`sh`.
+- **K5 (Real Manager LLM Providers):** Added `plugins/manager/factory/llm.go` supporting Anthropic (`/v1/messages`), OpenAI (`/v1/chat/completions`), GitHub Models, and OpenAI-compatible `FAKTRI_LLM_BASE_URL` while enforcing `AllowedModelProviders` and failing honestly when unconfigured.
+- **K6 (Real MCP `2024-11-05` Server):** Upgraded `plugins/mcp/server` with full `initialize` handshake, silent notifications, `ping`, `resources/*`, `prompts/list`, and 22 viewer/operator tools with `inputSchema` and `CallToolResult` (preserving the Sealed `N2` operator cap).
+- **K7 (Real Bidirectional ACP v1 Client):** Upgraded `plugins/harness/acp` to an interactive JSON-RPC 2.0 ACP v1 client (`initialize` → `session/new` dynamic `sessionId` → `session/prompt`, handling `session/update`, jailed `fs/read_text_file`, `fs/write_text_file`, `session/request_permission`).
+- **K8 (Real Tracker Write-Back):** Implemented real HTTP comment write-back in `plugins/tracker/github` and `plugins/tracker/extra` (Jira ADF and Linear GraphQL `commentCreate`), propagating delivery errors.
+- **K9 (Real Chat Notifiers):** Implemented real HTTP webhook/API delivery in `plugins/channel/extra` for Slack, Discord, and Telegram.
+- **K10 (Real External Watchers):** Implemented real HTTP watchers in `plugins/watcher/registry` for GitHub Releases, npm, PyPI, crates.io, and Go module proxy.
+- **K11 (Real Windows DPAPI Keystore):** Added `plugins/keystore/os/protect_windows.go` calling Win32 DPAPI (`crypt32.dll` `CryptProtectData`/`CryptUnprotectData` + `LocalFree` writing `keystore.dpapi`), Unix Argon2id/file-key fallback (`protect_unix.go`), and honest OS-aware backend reporting.
+- **K12 (Fail-Fast Missing Secrets):** Removed placeholder substitution in `plugins/engine/runner`; missing stage secrets now fail fast with exit code `4` (`Auth`) and an audit event. Added `faktri secret set/has/delete` CLI commands in `plugins/cli/cmd-ops`.
+- **K13 (Real OTLP/HTTP Telemetry Exporter):** Upgraded `plugins/telemetry/otlp` with real OTLP/HTTP JSON (`POST /v1/traces`) batch span export, periodic flush, and clean `ctx.Effect` drain.
+- **K14 (Real Background Scheduler):** Added `internal/seams/scheduler` and `plugins/scheduler/cron` running 5-field cron/`@hourly`/`@daily` bay triggers, `F14` approval reminders, daily digests, and external watcher polling inside `daemon/core` `ServeForeground()`.
+- **K15 (12-View Embedded React Web UI):** Expanded `plugins/webui/spa` snapshot and S18 CSRF-protected action routes (`/api/ui/run`, `/api/ui/chat`, `/api/ui/pause`, `/api/ui/changeset/action`, `/api/ui/memory/approve`, `/api/ui/evolve/action`) and implemented all 12 dedicated interactive views with URL routing under `web/src/` (rebuilt into embedded `web/dist/`).
+
 ## [v1.3.0] — 2026-12-29 (Phase 8 — M4 Exit: Embedded Web UI, Linked Change Sets, Templates, Memory & Governed Evolution)
 
 ### Added

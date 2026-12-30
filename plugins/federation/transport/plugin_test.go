@@ -2,6 +2,8 @@ package fedtransport_test
 
 import (
 	"crypto/ed25519"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -37,6 +39,15 @@ func newFactoryNode(t *testing.T, id string) *cordis.Context {
 }
 
 func TestPhase7_Keys_Ordering_ChatTaint_ConfigR12_RateLimit_Attest_Anchor_And_Unloading(t *testing.T) {
+	// K5: Real OpenAI-compatible HTTP LLM endpoint so remote chat executes cleanly and triggers S8 taint lock.
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"remote reply acknowledged"}}]}`))
+	}))
+	defer llmSrv.Close()
+	t.Setenv("FAKTRI_LLM_BASE_URL", llmSrv.URL)
+	t.Setenv("OPENAI_API_KEY", "sk-test-fed")
+
 	ctx := newFactoryNode(t, "factory-a")
 	km, _ := cordis.MustUse[fedseam.KeyManager](ctx, fedseam.KeysKey)
 	tr, _ := cordis.MustUse[fedseam.Transport](ctx, fedseam.TransportKey)

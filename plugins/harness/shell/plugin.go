@@ -1,4 +1,5 @@
-// Package harnessshell implements the type: shell harness Cordis plugin (B7).
+// Package harnessshell implements the type: shell harness Cordis plugin (B7, K4).
+// Defaults to PowerShell on Windows (pwsh -> powershell.exe) and /bin/sh on Unix.
 package harnessshell
 
 import (
@@ -6,7 +7,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strings"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	hseam "github.com/pvkarthikk/FaktriOS/internal/seams/harness"
@@ -35,19 +39,58 @@ type adapter struct{}
 
 func (adapter) Type() string { return "shell" }
 
+// BuildShellArgv builds the OS-appropriate argv for a shell stage command (K4).
+func BuildShellArgv(goos, configuredBin, cmdStr string) []string {
+	bin := strings.TrimSpace(configuredBin)
+	if bin == "" {
+		if goos == "windows" {
+			if cmdStr == "" {
+				cmdStr = "exit 0"
+			}
+			bin = defaultWindowsShell()
+			return []string{bin, "-NoProfile", "-NonInteractive", "-Command", cmdStr}
+		}
+		if cmdStr == "" {
+			cmdStr = "true"
+		}
+		return []string{"/bin/sh", "-c", cmdStr}
+	}
+	base := strings.ToLower(strings.TrimSuffix(filepath.Base(strings.ReplaceAll(bin, "\\", "/")), ".exe"))
+	switch base {
+	case "pwsh", "powershell":
+		if cmdStr == "" {
+			cmdStr = "exit 0"
+		}
+		return []string{bin, "-NoProfile", "-NonInteractive", "-Command", cmdStr}
+	case "cmd":
+		if cmdStr == "" {
+			cmdStr = "exit /b 0"
+		}
+		return []string{bin, "/C", cmdStr}
+	default:
+		if cmdStr == "" {
+			cmdStr = "true"
+		}
+		return []string{bin, "-c", cmdStr}
+	}
+}
+
+func defaultWindowsShell() string {
+	if p, err := exec.LookPath("pwsh"); err == nil {
+		return p
+	}
+	if p, err := exec.LookPath("powershell.exe"); err == nil {
+		return p
+	}
+	return "powershell.exe"
+}
+
 func (adapter) Run(ctx context.Context, req hseam.Request) (hseam.Result, error) {
 	if req.Sandbox == nil {
 		return hseam.Result{ExitCode: 1}, fmt.Errorf("shell harness requires sandbox instance")
 	}
-	shellBin := req.HarnessConfig.Command
-	if shellBin == "" {
-		shellBin = "/bin/sh"
-	}
-	cmdStr := req.Stage.Command
-	if cmdStr == "" {
-		cmdStr = "true"
-	}
-	res, err := req.Sandbox.Exec(ctx, []string{shellBin, "-c", cmdStr}, "")
+	argv := BuildShellArgv(runtime.GOOS, req.HarnessConfig.Command, req.Stage.Command)
+	res, err := req.Sandbox.Exec(ctx, argv, "")
 	out := hseam.Result{
 		ExitCode: res.ExitCode,
 		Stdout:   res.Stdout,

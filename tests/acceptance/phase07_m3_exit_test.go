@@ -71,7 +71,6 @@ bay:
 harnesses:
   ci-shell:
     type: shell
-    command: /bin/sh
 deps:
   - bay: core-api
     alias: api

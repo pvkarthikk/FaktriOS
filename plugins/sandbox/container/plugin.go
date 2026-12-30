@@ -1,4 +1,4 @@
-// Package sandboxcontainer implements the default container sandbox.runner Cordis plugin (R2, S3, S10, S14, N1).
+// Package sandboxcontainer implements the default container sandbox.runner Cordis plugin (R2, S3, S10, S14, N1, K1).
 package sandboxcontainer
 
 import (
@@ -6,9 +6,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
+	"github.com/pvkarthikk/FaktriOS/internal/egressproxy"
 	policyseam "github.com/pvkarthikk/FaktriOS/internal/seams/policy"
 	sbseam "github.com/pvkarthikk/FaktriOS/internal/seams/sandbox"
 	sandboxos "github.com/pvkarthikk/FaktriOS/plugins/sandbox/os"
@@ -43,6 +47,40 @@ type containerRunner struct {
 
 func (*containerRunner) Name() string { return "container" }
 
+var (
+	dockerProbeOnce sync.Once
+	dockerProbeOK   bool
+)
+
+func dockerDaemonAvailable() bool {
+	if os.Getenv("FAKTRI_USE_DOCKER") == "1" {
+		if _, err := exec.LookPath("docker"); err != nil {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		return exec.CommandContext(ctx, "docker", "info", "--format", "{{.ServerVersion}}").Run() == nil
+	}
+	dockerProbeOnce.Do(func() {
+		if _, err := exec.LookPath("docker"); err != nil {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		dockerProbeOK = exec.CommandContext(ctx, "docker", "info", "--format", "{{.ServerVersion}}").Run() == nil
+	})
+	return dockerProbeOK
+}
+
+func dockerImagePresent(image string) bool {
+	if image == "" {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "docker", "image", "inspect", image).Run() == nil
+}
+
 func (c *containerRunner) Prepare(spec sbseam.Spec) (sbseam.Instance, error) {
 	ceilings := c.policy.Ceilings()
 	if spec.Isolation == "" {
@@ -73,23 +111,42 @@ func (c *containerRunner) Prepare(spec sbseam.Spec) (sbseam.Instance, error) {
 	if err != nil {
 		return nil, err
 	}
-	useDocker := os.Getenv("FAKTRI_USE_DOCKER") == "1" && spec.Isolation == "container" && spec.Image != ""
-	if useDocker {
-		if _, err := exec.LookPath("docker"); err != nil {
-			useDocker = false
+
+	useDocker := false
+	if spec.Isolation == "container" && spec.Image != "" {
+		avail := dockerDaemonAvailable()
+		if os.Getenv("FAKTRI_REQUIRE_DOCKER") == "1" && !avail {
+			_ = osInst.Cleanup()
+			return nil, fmt.Errorf("sandbox policy (K1): FAKTRI_REQUIRE_DOCKER=1 set but Docker daemon is unavailable")
+		}
+		if avail && (os.Getenv("FAKTRI_USE_DOCKER") == "1" || dockerImagePresent(spec.Image)) {
+			useDocker = true
 		}
 	}
-	return &containerInstance{
+
+	inst := &containerInstance{
 		spec:      osInst.Spec(),
 		inner:     osInst,
 		useDocker: useDocker,
-	}, nil
+	}
+	// K1: When running a container with network=allowlist, start a container-reachable egress proxy
+	// on 0.0.0.0:0 so the container can ONLY reach allowed_hosts via host.docker.internal:<port>.
+	if useDocker && spec.Network == "allowlist" {
+		p, err := egressproxy.New("0.0.0.0:0", osInst.CheckHostAllowed)
+		if err != nil {
+			_ = osInst.Cleanup()
+			return nil, fmt.Errorf("sandbox/container start egress proxy: %w", err)
+		}
+		inst.containerProxy = p
+	}
+	return inst, nil
 }
 
 type containerInstance struct {
-	spec      sbseam.Spec
-	inner     sbseam.Instance
-	useDocker bool
+	spec           sbseam.Spec
+	inner          sbseam.Instance
+	useDocker      bool
+	containerProxy *egressproxy.Server
 }
 
 func (c *containerInstance) Spec() sbseam.Spec { return c.spec }
@@ -100,7 +157,34 @@ func (c *containerInstance) CheckHostAllowed(host string, port int) error {
 
 func (c *containerInstance) Exec(ctx context.Context, argv []string, stdin string) (sbseam.ExecResult, error) {
 	if c.useDocker {
-		dockerArgs := []string{"docker", "run", "--rm", "--network", "none", "-v", c.spec.Workdir + ":/work", "-w", "/work"}
+		dockerArgs := []string{
+			"docker", "run", "--rm",
+			"--cap-drop=ALL",
+			"--security-opt=no-new-privileges",
+			"--pids-limit=256",
+			"-v", c.spec.Workdir + ":/work",
+			"-w", "/work",
+		}
+		if c.spec.Network == "allowlist" && c.containerProxy != nil {
+			proxyAddr := "http://host.docker.internal:" + strconv.Itoa(c.containerProxy.Port())
+			dockerArgs = append(dockerArgs,
+				"--add-host=host.docker.internal:host-gateway",
+				"-e", "HTTP_PROXY="+proxyAddr,
+				"-e", "HTTPS_PROXY="+proxyAddr,
+				"-e", "ALL_PROXY="+proxyAddr,
+				"-e", "http_proxy="+proxyAddr,
+				"-e", "https_proxy="+proxyAddr,
+				"-e", "all_proxy="+proxyAddr,
+				"-e", "NO_PROXY=",
+				"-e", "no_proxy=",
+				"-e", "FAKTRI_SANDBOX_EFFECTIVE=docker-egress-proxy",
+			)
+		} else {
+			dockerArgs = append(dockerArgs,
+				"--network", "none",
+				"-e", "FAKTRI_SANDBOX_EFFECTIVE=docker-network-none",
+			)
+		}
 		if c.spec.StageRole != "build" {
 			for k, v := range c.spec.Secrets {
 				dockerArgs = append(dockerArgs, "-e", k+"="+v)
@@ -114,5 +198,13 @@ func (c *containerInstance) Exec(ctx context.Context, argv []string, stdin strin
 }
 
 func (c *containerInstance) Cleanup() error {
-	return c.inner.Cleanup()
+	var err1 error
+	if c.containerProxy != nil {
+		err1 = c.containerProxy.Close()
+	}
+	err2 := c.inner.Cleanup()
+	if err1 != nil {
+		return err1
+	}
+	return err2
 }

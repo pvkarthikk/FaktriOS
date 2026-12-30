@@ -1,10 +1,14 @@
-// Package watcherreg implements watcher.registry and the git/github/registry external watchers (G4, AC-4.16).
+// Package watcherreg implements watcher.registry and real git/github/registry external watchers (G4, K10, AC-4.16).
 package watcherreg
 
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"os"
 	"os/exec"
 	"sort"
 	"strings"
@@ -20,10 +24,10 @@ import (
 // Plugin provides watcher.registry and mounts the default git watcher.
 var Plugin cordis.Plugin = plugin{}
 
-// GitHubPlugin mounts the "github" external release watcher with a clean Effect-managed poller loop (AC-4.16).
+// GitHubPlugin mounts the "github" external release watcher with a clean Effect-managed poller loop (AC-4.16, K10).
 var GitHubPlugin cordis.Plugin = ghPlugin{}
 
-// RegistryPlugin mounts the "registry" (npm/Go/Cargo) package watcher.
+// RegistryPlugin mounts the "registry" (npm/PyPI/crates.io/Go) package watcher (K10).
 var RegistryPlugin cordis.Plugin = regPlugin{}
 
 type plugin struct{}
@@ -135,6 +139,29 @@ func (r *registry) PollOnce(source, ref, targetBay string) (string, bool, error)
 	return env.HandoffID, true, nil
 }
 
+func (r *registry) pollTrackedSource(source string) {
+	db, err := r.store.DB()
+	if err != nil {
+		return
+	}
+	rows, err := db.Query(`SELECT ref, target_bay_id FROM external_watch_state WHERE source = ?`, source)
+	if err != nil {
+		return
+	}
+	type target struct{ ref, bay string }
+	var targets []target
+	for rows.Next() {
+		var t target
+		if rows.Scan(&t.ref, &t.bay) == nil {
+			targets = append(targets, t)
+		}
+	}
+	_ = rows.Close()
+	for _, t := range targets {
+		_, _, _ = r.PollOnce(source, t.ref, t.bay)
+	}
+}
+
 func sanitizeID(s string) string {
 	s = strings.ToLower(strings.TrimSpace(s))
 	if len(s) < 3 {
@@ -143,7 +170,7 @@ func sanitizeID(s string) string {
 	return s
 }
 
-// gitTagWatcher reads the latest git tag from a local repo path (or returns synthetic tag if ref starts with "tag:").
+// gitTagWatcher reads the latest git tag from a local repo path or remote git URL (via git ls-remote).
 type gitTagWatcher struct{}
 
 func (gitTagWatcher) Source() string { return "git" }
@@ -190,10 +217,13 @@ func (ghPlugin) Apply(ctx *cordis.Context, _ any) error {
 			case <-pollCtx.Done():
 				return
 			case <-t.C:
+				if r, ok := reg.(*registry); ok {
+					r.pollTrackedSource("github")
+				}
 			}
 		}
 	}()
-	unreg := reg.Register(staticSourceWatcher{src: "github"})
+	unreg := reg.Register(githubReleaseWatcher{})
 	ctx.Effect(func() {
 		unreg()
 		cancel()
@@ -214,21 +244,175 @@ func (regPlugin) Apply(ctx *cordis.Context, _ any) error {
 	if err != nil {
 		return err
 	}
-	ctx.Effect(reg.Register(staticSourceWatcher{src: "registry"}))
+	ctx.Effect(reg.Register(packageRegistryWatcher{}))
 	return nil
 }
 
-type staticSourceWatcher struct{ src string }
-
-func (w staticSourceWatcher) Source() string { return w.src }
-func (w staticSourceWatcher) Poll(ref, lastVersion string) (*wseam.Observation, error) {
-	// Supports deterministic ref format "<pkg>@<version>" for offline/CI tests.
-	if idx := strings.LastIndex(ref, "@"); idx > 0 && idx < len(ref)-1 {
-		ver := ref[idx+1:]
-		if ver == lastVersion {
-			return nil, nil
-		}
-		return &wseam.Observation{Source: w.src, Ref: ref[:idx], Version: ver}, nil
+func httpGetJSON(endpoint string, headers map[string]string, dst any) error {
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return err
 	}
-	return nil, nil
+	req.Header.Set("User-Agent", "FaktriOS/1.3")
+	req.Header.Set("Accept", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 2<<20))
+	if resp.StatusCode >= 300 {
+		return fmt.Errorf("HTTP %d from %s: %s", resp.StatusCode, endpoint, strings.TrimSpace(string(raw)))
+	}
+	return json.Unmarshal(raw, dst)
+}
+
+// githubReleaseWatcher calls the real GitHub Releases API (GET /repos/{owner}/{repo}/releases/latest) (K10).
+type githubReleaseWatcher struct{}
+
+func (githubReleaseWatcher) Source() string { return "github" }
+func (githubReleaseWatcher) Poll(ref, lastVersion string) (*wseam.Observation, error) {
+	ownerRepo := strings.Trim(strings.TrimSpace(ref), "/")
+	if !strings.Contains(ownerRepo, "/") {
+		return nil, fmt.Errorf("K10: github watcher ref %q must be owner/repo", ref)
+	}
+	apiBase := strings.TrimRight(strings.TrimSpace(os.Getenv("FAKTRI_GITHUB_API_URL")), "/")
+	if apiBase == "" {
+		apiBase = "https://api.github.com"
+	}
+	headers := map[string]string{"Accept": "application/vnd.github+json"}
+	if tok := strings.TrimSpace(os.Getenv("GH_TOKEN")); tok != "" {
+		headers["Authorization"] = "Bearer " + tok
+	} else if tok := strings.TrimSpace(os.Getenv("GITHUB_TOKEN")); tok != "" {
+		headers["Authorization"] = "Bearer " + tok
+	}
+	var rel struct {
+		TagName     string `json:"tag_name"`
+		HTMLURL     string `json:"html_url"`
+		Body        string `json:"body"`
+		PublishedAt string `json:"published_at"`
+	}
+	if err := httpGetJSON(fmt.Sprintf("%s/repos/%s/releases/latest", apiBase, ownerRepo), headers, &rel); err != nil {
+		return nil, fmt.Errorf("K10: GitHub release poll failed: %w", err)
+	}
+	if rel.TagName == "" || rel.TagName == lastVersion {
+		return nil, nil
+	}
+	return &wseam.Observation{
+		Source:  "github",
+		Ref:     ownerRepo,
+		Version: rel.TagName,
+		Payload: map[string]any{
+			"html_url":     rel.HTMLURL,
+			"published_at": rel.PublishedAt,
+			"notes":        rel.Body,
+		},
+	}, nil
+}
+
+// packageRegistryWatcher polls real npm, PyPI, crates.io, and Go module proxy endpoints (K10).
+// Ref format: "npm:<pkg>", "pypi:<pkg>", "crates:<pkg>", "go:<module>", or bare "<pkg>" (defaults to npm).
+type packageRegistryWatcher struct{}
+
+func (packageRegistryWatcher) Source() string { return "registry" }
+func (packageRegistryWatcher) Poll(ref, lastVersion string) (*wseam.Observation, error) {
+	ref = strings.TrimSpace(ref)
+	eco := "npm"
+	pkg := ref
+	if idx := strings.Index(ref, ":"); idx > 0 {
+		eco = strings.ToLower(ref[:idx])
+		pkg = strings.TrimSpace(ref[idx+1:])
+	}
+	if pkg == "" {
+		return nil, fmt.Errorf("K10: empty package name in ref %q", ref)
+	}
+
+	var version string
+	var meta map[string]any
+	switch eco {
+	case "npm":
+		base := strings.TrimRight(strings.TrimSpace(os.Getenv("FAKTRI_NPM_REGISTRY_URL")), "/")
+		if base == "" {
+			base = "https://registry.npmjs.org"
+		}
+		var doc struct {
+			Version     string `json:"version"`
+			Description string `json:"description"`
+		}
+		if err := httpGetJSON(fmt.Sprintf("%s/%s/latest", base, pkg), nil, &doc); err != nil {
+			return nil, fmt.Errorf("K10: npm poll %q failed: %w", pkg, err)
+		}
+		version = doc.Version
+		meta = map[string]any{"ecosystem": "npm", "description": doc.Description}
+
+	case "pypi":
+		base := strings.TrimRight(strings.TrimSpace(os.Getenv("FAKTRI_PYPI_URL")), "/")
+		if base == "" {
+			base = "https://pypi.org"
+		}
+		var doc struct {
+			Info struct {
+				Version string `json:"version"`
+				Summary string `json:"summary"`
+			} `json:"info"`
+		}
+		if err := httpGetJSON(fmt.Sprintf("%s/pypi/%s/json", base, pkg), nil, &doc); err != nil {
+			return nil, fmt.Errorf("K10: pypi poll %q failed: %w", pkg, err)
+		}
+		version = doc.Info.Version
+		meta = map[string]any{"ecosystem": "pypi", "summary": doc.Info.Summary}
+
+	case "crates", "cargo":
+		base := strings.TrimRight(strings.TrimSpace(os.Getenv("FAKTRI_CRATES_URL")), "/")
+		if base == "" {
+			base = "https://crates.io"
+		}
+		var doc struct {
+			Crate struct {
+				MaxStableVersion string `json:"max_stable_version"`
+				NewestVersion    string `json:"newest_version"`
+			} `json:"crate"`
+		}
+		if err := httpGetJSON(fmt.Sprintf("%s/api/v1/crates/%s", base, pkg), nil, &doc); err != nil {
+			return nil, fmt.Errorf("K10: crates.io poll %q failed: %w", pkg, err)
+		}
+		version = doc.Crate.MaxStableVersion
+		if version == "" {
+			version = doc.Crate.NewestVersion
+		}
+		meta = map[string]any{"ecosystem": "crates"}
+
+	case "go", "gomod":
+		base := strings.TrimRight(strings.TrimSpace(os.Getenv("FAKTRI_GOPROXY_URL")), "/")
+		if base == "" {
+			base = "https://proxy.golang.org"
+		}
+		var doc struct {
+			Version string `json:"Version"`
+			Time    string `json:"Time"`
+		}
+		if err := httpGetJSON(fmt.Sprintf("%s/%s/@latest", base, pkg), nil, &doc); err != nil {
+			return nil, fmt.Errorf("K10: Go proxy poll %q failed: %w", pkg, err)
+		}
+		version = doc.Version
+		meta = map[string]any{"ecosystem": "go", "time": doc.Time}
+
+	default:
+		return nil, fmt.Errorf("K10: unsupported registry ecosystem %q (use npm:, pypi:, crates:, or go:)", eco)
+	}
+
+	if version == "" || version == lastVersion {
+		return nil, nil
+	}
+	return &wseam.Observation{
+		Source:  "registry",
+		Ref:     ref,
+		Version: version,
+		Payload: meta,
+	}, nil
 }

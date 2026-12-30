@@ -17,6 +17,7 @@ import (
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	daemonseam "github.com/pvkarthikk/FaktriOS/internal/seams/daemon"
 	ipcseam "github.com/pvkarthikk/FaktriOS/internal/seams/ipc"
+	schedseam "github.com/pvkarthikk/FaktriOS/internal/seams/scheduler"
 	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
 )
 
@@ -30,6 +31,7 @@ func (plugin) Inject() []cordis.Dependency {
 	return []cordis.Dependency{
 		cordis.Require(storeseam.ServiceKey),
 		cordis.Require(ipcseam.ServiceKey),
+		cordis.Optional(schedseam.ServiceKey),
 	}
 }
 
@@ -42,11 +44,12 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	if err != nil {
 		return err
 	}
-	_, err = ctx.Provide(daemonseam.ServiceKey, &service{store: st, ipc: ipc})
+	_, err = ctx.Provide(daemonseam.ServiceKey, &service{ctx: ctx, store: st, ipc: ipc})
 	return err
 }
 
 type service struct {
+	ctx   *cordis.Context
 	store storeseam.Store
 	ipc   ipcseam.Server
 }
@@ -174,6 +177,11 @@ func (s *service) ServeForeground() error {
 		<-sigCh
 		_ = s.ipc.Shutdown()
 	}()
+
+	if sched, ok := cordis.Use[schedseam.Service](s.ctx, schedseam.ServiceKey); ok {
+		sched.Start(30 * time.Second)
+		defer sched.Stop()
+	}
 
 	return s.ipc.Serve()
 }

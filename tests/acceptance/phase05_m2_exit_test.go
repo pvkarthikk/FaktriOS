@@ -3,6 +3,8 @@
 package acceptance
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,11 +22,20 @@ import (
 	rcseam "github.com/pvkarthikk/FaktriOS/internal/seams/receipt"
 	traceseam "github.com/pvkarthikk/FaktriOS/internal/seams/trace"
 	trustseam "github.com/pvkarthikk/FaktriOS/internal/seams/trust"
+	"github.com/pvkarthikk/FaktriOS/internal/testutil"
 	"github.com/pvkarthikk/FaktriOS/profiles"
 )
 
 // TestPhase05_M2Exit_CoreOnly executes the official M2 / v1-core GA Exit Test (AC-5.1 .. AC-5.11).
 func TestPhase05_M2Exit_CoreOnly(t *testing.T) {
+	llmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"m2 exit manager reply ok"}}]}`))
+	}))
+	defer llmSrv.Close()
+	t.Setenv("FAKTRI_LLM_BASE_URL", llmSrv.URL)
+	t.Setenv("OPENAI_API_KEY", "sk-test-m2")
+
 	bin, root := buildTestBinary(t)
 	home := t.TempDir()
 
@@ -63,7 +74,7 @@ func TestPhase05_M2Exit_CoreOnly(t *testing.T) {
 	if out, code := run("chat", "-m", "hello factory"); code != 0 || !strings.Contains(out, "svc_manager:factory") {
 		t.Fatalf("AC-5.2 factory chat failed (%d): %s", code, out)
 	}
-	if out, code := run("chat", "api-service", "-m", "check bay"); code != 0 || !strings.Contains(out, "bay-manager:api-service") {
+	if out, code := run("chat", "api-service", "-m", "check bay"); code != 0 || !strings.Contains(out, "svc_manager:api-service") || !strings.Contains(out, "m2 exit manager reply ok") {
 		t.Fatalf("AC-5.2 bay chat failed (%d): %s", code, out)
 	}
 
@@ -135,7 +146,6 @@ bay:
 harnesses:
   ci-shell:
     type: shell
-    command: /bin/sh
 flow:
   - id: build
     role: build
@@ -169,10 +179,7 @@ bay:
     queue_gate: stack
     max_stack_depth: 2
 harnesses:
-  ci-shell:
-    type: shell
-    command: /bin/sh
-deps:
+` + testutil.ShellHarnessYAML() + `deps:
   - bay: api-service
     alias: api
     on: [release]
@@ -181,12 +188,12 @@ flow:
   - id: sync-deps
     role: build
     harness: ci-shell
-    command: 'echo synced >> sdk.txt'
+    command: "` + testutil.CmdAppendFile("sdk.txt", "synced") + `"
   - id: verify-build
     role: verify
     harness: ci-shell
     needs: [sync-deps]
-    command: 'test -f sdk.txt'
+    command: "` + testutil.CmdCheckFileExists("sdk.txt") + `"
   - id: land-pr
     role: land
     harness: git-land

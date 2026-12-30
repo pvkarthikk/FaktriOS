@@ -6,21 +6,20 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	auditseam "github.com/pvkarthikk/FaktriOS/internal/seams/audit"
 	authseam "github.com/pvkarthikk/FaktriOS/internal/seams/auth"
 	ipcseam "github.com/pvkarthikk/FaktriOS/internal/seams/ipc"
+	ksseam "github.com/pvkarthikk/FaktriOS/internal/seams/keystore"
 	mgrseam "github.com/pvkarthikk/FaktriOS/internal/seams/manager"
 	policyseam "github.com/pvkarthikk/FaktriOS/internal/seams/policy"
 	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
 )
 
-// Plugin provides manager.bus and default deterministic manager.llm.
+// Plugin provides manager.bus and real HTTP manager.llm (K5).
 var Plugin cordis.Plugin = plugin{}
 
 type plugin struct{}
@@ -32,6 +31,7 @@ func (plugin) Inject() []cordis.Dependency {
 		cordis.Require(authseam.ServiceKey),
 		cordis.Require(policyseam.ServiceKey),
 		cordis.Require(auditseam.ServiceKey),
+		cordis.Optional(ksseam.ServiceKey),
 		cordis.Optional(ipcseam.ServiceKey),
 	}
 }
@@ -41,9 +41,10 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	au, _ := cordis.MustUse[authseam.Service](ctx, authseam.ServiceKey)
 	pol, _ := cordis.MustUse[policyseam.Service](ctx, policyseam.ServiceKey)
 	aud, _ := cordis.MustUse[auditseam.Service](ctx, auditseam.ServiceKey)
+	ks, _ := cordis.Use[ksseam.Store](ctx, ksseam.ServiceKey)
 
 	if _, ok := cordis.Use[mgrseam.LLM](ctx, mgrseam.LLMKey); !ok {
-		_, _ = ctx.Provide(mgrseam.LLMKey, defaultLLM{})
+		_, _ = ctx.Provide(mgrseam.LLMKey, &httpLLM{ks: ks, policy: pol})
 	}
 	b := &bus{ctx: ctx, store: st, auth: au, policy: pol, audit: aud}
 	if _, err := ctx.Provide(mgrseam.BusKey, b); err != nil {
@@ -66,16 +67,6 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 		}))
 	}
 	return nil
-}
-
-type defaultLLM struct{}
-
-func (defaultLLM) Complete(systemPrompt, userPrompt string, contextData map[string]any) (string, error) {
-	scope, _ := contextData["scope"].(string)
-	if scope == "" {
-		scope = "factory"
-	}
-	return fmt.Sprintf("[%s manager] Received: %s", scope, strings.TrimSpace(userPrompt)), nil
 }
 
 type bus struct {
@@ -165,7 +156,11 @@ func (b *bus) SendChat(req mgrseam.ChatRequest) (mgrseam.ChatResponse, error) {
 		reply = m.Reply
 		if reply == "" {
 			if llm, ok := cordis.Use[mgrseam.LLM](b.ctx, mgrseam.LLMKey); ok {
-				reply, _ = llm.Complete("Bay Manager "+req.BayID, req.Message, map[string]any{"scope": "bay:" + req.BayID})
+				var llmErr error
+				reply, llmErr = llm.Complete("Bay Manager "+req.BayID, req.Message, map[string]any{"scope": "bay:" + req.BayID})
+				if llmErr != nil {
+					return mgrseam.ChatResponse{}, llmErr
+				}
 			}
 		}
 		m.Reply = reply
@@ -176,7 +171,11 @@ func (b *bus) SendChat(req mgrseam.ChatRequest) (mgrseam.ChatResponse, error) {
 	} else {
 		bays, _ := b.policy.ListBays()
 		if llm, ok := cordis.Use[mgrseam.LLM](b.ctx, mgrseam.LLMKey); ok {
-			reply, _ = llm.Complete("Factory Manager", req.Message, map[string]any{"scope": "factory", "bay_count": len(bays)})
+			var llmErr error
+			reply, llmErr = llm.Complete("Factory Manager", req.Message, map[string]any{"scope": "factory", "bay_count": len(bays)})
+			if llmErr != nil {
+				return mgrseam.ChatResponse{}, llmErr
+			}
 		}
 		m := mgrseam.ManagerMsg{
 			MsgVersion: "faktri.msg/v1",

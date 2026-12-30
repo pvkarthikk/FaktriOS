@@ -69,6 +69,7 @@ import (
 	harnessacp "github.com/pvkarthikk/FaktriOS/plugins/harness/acp"
 	harnessclaudecode "github.com/pvkarthikk/FaktriOS/plugins/harness/claudecode"
 	harnesscodex "github.com/pvkarthikk/FaktriOS/plugins/harness/codex"
+	harnesscopilot "github.com/pvkarthikk/FaktriOS/plugins/harness/copilot"
 	harnessdocker "github.com/pvkarthikk/FaktriOS/plugins/harness/docker"
 	harnessextra "github.com/pvkarthikk/FaktriOS/plugins/harness/extra"
 	harnessgitland "github.com/pvkarthikk/FaktriOS/plugins/harness/gitland"
@@ -110,6 +111,7 @@ import (
 	cmdfull "github.com/pvkarthikk/FaktriOS/plugins/cli/cmd-full"
 	evolveengine "github.com/pvkarthikk/FaktriOS/plugins/evolve/engine"
 	memorystore "github.com/pvkarthikk/FaktriOS/plugins/memory/store"
+	schedulercron "github.com/pvkarthikk/FaktriOS/plugins/scheduler/cron"
 	templatecatalog "github.com/pvkarthikk/FaktriOS/plugins/template/catalog"
 	watcherreg "github.com/pvkarthikk/FaktriOS/plugins/watcher/registry"
 	webuispa "github.com/pvkarthikk/FaktriOS/plugins/webui/spa"
@@ -205,6 +207,7 @@ func DefaultLoader() *cordis.Loader {
 			{Plugin: enginerepair.Plugin},
 			{Plugin: harnessclaudecode.Plugin},
 			{Plugin: harnesscodex.Plugin},
+			{Plugin: harnesscopilot.Plugin},
 			{Plugin: harnesshumangate.Plugin},
 			{Plugin: harnessgitland.Plugin},
 			{Plugin: harnessdocker.Plugin},
@@ -249,6 +252,7 @@ func DefaultLoader() *cordis.Loader {
 			{Plugin: backupaesgcm.Plugin},
 			{Plugin: doctorcore.Plugin},
 			{Plugin: reminderdigest.Plugin},
+			{Plugin: schedulercron.Plugin},
 			{Plugin: monoreposcanner.Plugin},
 			{Plugin: envpromote.Plugin},
 			{Plugin: rolloutstaged.Plugin},

@@ -251,6 +251,7 @@ type Harness struct {
 type Trigger struct {
 	ID                  string   `json:"id"`
 	Type                string   `json:"type"`
+	Schedule            string   `json:"schedule,omitempty"`
 	Events              []string `json:"events,omitempty"`
 	Branch              string   `json:"branch,omitempty"`
 	Paths               []string `json:"paths,omitempty"`

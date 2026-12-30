@@ -1,6 +1,8 @@
 package handofflocal_test
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,7 @@ import (
 	cseam "github.com/pvkarthikk/FaktriOS/internal/seams/contract"
 	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
 	hoseam "github.com/pvkarthikk/FaktriOS/internal/seams/handoff"
+	ksseam "github.com/pvkarthikk/FaktriOS/internal/seams/keystore"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
 	metricsseam "github.com/pvkarthikk/FaktriOS/internal/seams/metrics"
 	pauseseam "github.com/pvkarthikk/FaktriOS/internal/seams/pause"
@@ -24,6 +27,7 @@ import (
 	traceseam "github.com/pvkarthikk/FaktriOS/internal/seams/trace"
 	trustseam "github.com/pvkarthikk/FaktriOS/internal/seams/trust"
 	wseam "github.com/pvkarthikk/FaktriOS/internal/seams/watcher"
+	"github.com/pvkarthikk/FaktriOS/internal/testutil"
 	"github.com/pvkarthikk/FaktriOS/profiles"
 )
 
@@ -93,6 +97,10 @@ func TestPhase4_Handoffs_Receipts_Preflight_Pause_Watchers_Metrics_Trace_And_Q3(
 	tr, _ := cordis.MustUse[traceseam.Recorder](ctx, traceseam.ServiceKey)
 	ch, _ := cordis.MustUse[chseam.Registry](ctx, chseam.ServiceKey)
 	eng, _ := cordis.MustUse[engseam.Scheduler](ctx, engseam.ServiceKey)
+	ks, _ := cordis.MustUse[ksseam.Store](ctx, ksseam.ServiceKey)
+	if err := ks.Set("secret.DEPLOY_TOKEN", []byte("tok_test_deploy_123")); err != nil {
+		t.Fatalf("seed DEPLOY_TOKEN: %v", err)
+	}
 
 	providerYAML := `apiVersion: faktri/v1
 bay:
@@ -111,10 +119,7 @@ budget:
   max_daily_usd: 1.00
   on_exceed: pause-bay
 harnesses:
-  ci-shell:
-    type: shell
-    command: /bin/sh
-flow:
+` + testutil.ShellHarnessYAML() + `flow:
   - id: build
     role: build
     harness: ci-shell
@@ -139,10 +144,7 @@ bay:
       image: ghcr.io/faktrios/base@sha256:4b8c2a9f7e1d3c5b6a8e0f2d4c6b8a0e1f3d5c7b9a2e4f6c8d0a1b3e5f7a9c1d
       network: none
 harnesses:
-  ci-shell:
-    type: shell
-    command: /bin/sh
-deps:
+` + testutil.ShellHarnessYAML() + `deps:
   - bay: api-svc
     alias: api
     on: [release]
@@ -153,7 +155,7 @@ flow:
   - id: build
     role: build
     harness: ci-shell
-    command: 'test -f .faktri/run-context/inputs.json && if [ -f .faktri/run-context/migration-brief.json ]; then echo BRIEF_OK; fi'
+    command: "` + testutil.CmdCheckInputsAndBrief() + `"
   - id: verify
     role: verify
     harness: ci-shell
@@ -180,10 +182,7 @@ bay:
       image: ghcr.io/faktrios/base@sha256:4b8c2a9f7e1d3c5b6a8e0f2d4c6b8a0e1f3d5c7b9a2e4f6c8d0a1b3e5f7a9c1d
       network: none
 harnesses:
-  ci-shell:
-    type: shell
-    command: /bin/sh
-deps:
+` + testutil.ShellHarnessYAML() + `deps:
   - bay: api-svc
     alias: api
     on: [release]
@@ -326,8 +325,18 @@ flow:
 		t.Fatalf("AC-4.5 expected 1 drained delivery, got %d (%v)", drained, err)
 	}
 
-	// AC-4.7 (G4): External watcher synthesizes tainted envelope!
-	hid, changed, err := wr.PollOnce("registry", "lodash@4.17.22", "ext-lodash")
+	// AC-4.7 (G4, K10): External watcher polls real npm HTTP endpoint and synthesizes tainted envelope!
+	npmSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/lodash/latest" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":"4.17.22","description":"lodash mock"}`))
+	}))
+	defer npmSrv.Close()
+	t.Setenv("FAKTRI_NPM_REGISTRY_URL", npmSrv.URL)
+	hid, changed, err := wr.PollOnce("registry", "npm:lodash", "ext-lodash")
 	if err != nil || !changed || hid == "" {
 		t.Fatalf("AC-4.7 watcher poll failed: hid=%q changed=%v err=%v", hid, changed, err)
 	}
