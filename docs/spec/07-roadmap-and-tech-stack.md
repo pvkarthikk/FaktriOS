@@ -136,14 +136,14 @@ Before adding more controls or features, every existing security control (`S1–
 
 | ID | Feature | Tier | Milestone / Scope Note |
 | --- | --- | :---: | --- |
-| `G1` | CI-only mode (`validate`/`check-contracts`/`plan --ci`) | `v1-core` | M1 (stateless single binary, GitHub Actions / GitLab CI) |
+| `G1` | CI-only mode (`validate`/`check-contracts`/`plan <bay> --ci`) | `v1-core` | M1 (stateless single binary, GitHub Actions / GitLab CI) |
 | `G2` | Contract adapters (`openapi`, `protobuf`, `graphql`, `ts-types`) | `v1-core` | M1 (`openapi`); M2 (`protobuf`, `graphql`, `ts-types`) |
 | `G3` | Downstream pre-flight (`faktri preflight`) | `v1-core` | M2 (local dependents); M3 (remote federated pre-flight) |
 | `G4` | One-sided adoption (`deps[].external` watchers) | `v1-core` | M2 (tags, GitHub/GitLab releases, npm/PyPI/crates/Go proxy) |
 | `G5` | Structured Migration Brief (`migration_brief`) | `v1-core` | M2 (schema diff, before/after examples, untrusted data) |
 | `G6` | Linked change sets (linked PRs, dependency-order merge) | `later` | M4 (multi-repo coordination on top of F6/F7) |
 | `G7` | Staged rollout with auto-withdraw | `later` | M3 (needs receipts F6 and withdraw F7) |
-| `G8` | Impact comment on provider PR | `v1-core` | M1 (`plan --ci` comment); M2 (check run, optional pre-flight) |
+| `G8` | Impact comment on provider PR | `v1-core` | M1 (`plan <bay> --ci` comment); M2 (check run, optional pre-flight) |
 | `G9` | in-toto/SLSA attestation and CloudEvents export | `later` | M3 (needs key lifecycle S6) |
 | `G10` | OpenTelemetry trace per cascade | `later` | M3 (local `faktri trace` ships in M2) |
 | `G11` | Tracker intake and write-back | `v1-core` | M2 (GitHub Issues); Jira/Linear `later` (M3) |

@@ -3,6 +3,7 @@ package federation
 
 import (
 	"crypto/ed25519"
+	"time"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	hoseam "github.com/pvkarthikk/FaktriOS/internal/seams/handoff"
@@ -34,12 +35,12 @@ type InboundContext struct {
 
 // KeyRecord represents one Ed25519 key in active -> retiring -> revoked lifecycle (S6).
 type KeyRecord struct {
-	KeyID      string `json:"key_id"`
-	Status     string `json:"status"` // "active", "retiring", "revoked"
-	PublicHex  string `json:"public_hex"`
-	CreatedAt  string `json:"created_at"`
-	RotatedAt  string `json:"rotated_at,omitempty"`
-	RevokedAt  string `json:"revoked_at,omitempty"`
+	KeyID     string `json:"key_id"`
+	Status    string `json:"status"` // "active", "retiring", "revoked"
+	PublicHex string `json:"public_hex"`
+	CreatedAt string `json:"created_at"`
+	RotatedAt string `json:"rotated_at,omitempty"`
+	RevokedAt string `json:"revoked_at,omitempty"`
 }
 
 // KeyManager manages Ed25519 signing keys with rotation grace windows and instant revocation (S6).
@@ -66,15 +67,17 @@ type Invite struct {
 
 // Peer describes a paired remote factory node.
 type Peer struct {
-	PeerID        string   `json:"peer_id"`
-	Endpoint      string   `json:"endpoint"`
-	PubKeyHex     string   `json:"pubkey_hex"`
-	KeyID         string   `json:"key_id"`
-	Scopes        []string `json:"scopes"`
-	Status        string   `json:"status"` // "pending", "online", "offline", "revoked"
-	Protocol      string   `json:"protocol"`
-	StreamActive  bool     `json:"stream_active"`
-	CreatedAt     string   `json:"created_at"`
+	PeerID       string   `json:"peer_id"`
+	Endpoint     string   `json:"endpoint"`
+	PubKeyHex    string   `json:"pubkey_hex"`
+	KeyID        string   `json:"key_id"`
+	Scopes       []string `json:"scopes"`
+	Status       string   `json:"status"` // "pending", "online", "offline", "revoked"
+	LastSeenAt   string   `json:"last_seen_at,omitempty"`
+	Health       string   `json:"health,omitempty"` // "online", "degraded", "offline" (see ClassifyHealth)
+	Protocol     string   `json:"protocol"`
+	StreamActive bool     `json:"stream_active"`
+	CreatedAt    string   `json:"created_at"`
 }
 
 // ConfigPatch represents a remote bay config overlay (S9, R12).
@@ -102,4 +105,23 @@ type Transport interface {
 	SendRemoteChat(peerID, threadID, message string) (tainted bool, reply string, err error)
 	ApplyRemoteConfig(peerID, bayID string, patch ConfigPatch) error
 	RemotePreflight(peerID, providerBay, ref string) (pfseam.Report, error)
+}
+
+// Peer health thresholds (spec 05 §health).
+const (
+	HealthDegradedAfter = 45 * time.Second
+	HealthOfflineAfter  = 120 * time.Second
+)
+
+// ClassifyHealth derives peer health from the age of the last successful probe and the dead-letter queue:
+// age > 120s is offline; otherwise age >= 45s or a nonempty dead-letter queue is degraded; otherwise online.
+func ClassifyHealth(age time.Duration, deadLetters int) string {
+	switch {
+	case age > HealthOfflineAfter:
+		return "offline"
+	case age >= HealthDegradedAfter || deadLetters > 0:
+		return "degraded"
+	default:
+		return "online"
+	}
 }

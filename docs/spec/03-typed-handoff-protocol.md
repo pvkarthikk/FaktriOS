@@ -105,7 +105,7 @@ Before releasing a Provider Bay, `faktri check-contracts` compares every Depende
 
 Teams can adopt FaktriOS in ten minutes as a stateless CI step in **GitHub Actions** or **GitLab CI** — **zero daemon, zero login, zero AI agents**:
 
-- **Commands:** `faktri validate --ci`, `faktri check-contracts --ci --manifests "<glob>"`, and `faktri plan --ci --manifests "<glob>"`.
+- **Commands:** `faktri validate --ci`, `faktri check-contracts --ci --manifests "<glob>"`, and `faktri plan <provider-bay-id> --ci --manifests "<glob>"` (e.g. `faktri plan api-service --ci --manifests "examples/core-only/*/faktri.yml"`).
 - **Output formats (`--format`):** `text`, `json`, `github-pr-comment` (Markdown table), `gitlab-mr` (Markdown table), or `sarif` (code-scanning upload).
 - **Exit codes:** `0` compatible, `2` invalid manifest/cycle, `3` breaking contract change.
 - **Multi-repo checkout (T2):** `--ci` mode only sees manifests present in the checked-out workspace. In multi-repo setups, the CI job must also check out dependent repositories (e.g., sibling directories matched by `--manifests`) or pass a fetched manifests directory; when zero dependent bays match, `--ci` prints a reminder instead of assuming none exist.
@@ -361,7 +361,7 @@ Before merge, the provider's PR shows which dependents would break.
 
 - **Trigger:** `pull_request` events from the Bay's `git` trigger (opened, synchronize). Runs `check-contracts` of the **PR head contract** (schema or adapter, G2) against each dependent's `input_schema`/`map` read from their `trusted_branch` manifests. With `include_preflight: true` it also runs zero-secret pre-flight against the PR head (never for fork PRs, S13).
 - **Output:** One upserted comment (hidden marker `<!-- faktri-impact -->`) and/or a check run (`mode: comment | check | both`): table of dependents with `ok`, `warning`, `breaking`, `unknown`, the exact symbols that break (from the Migration Brief diff, G5), required approvals, and the current release badge (G14). `block_merge_on_break: true` makes the check fail on `breaking`.
-- **Stateless variant (G1):** `faktri plan --ci --format github-pr-comment` produces the same table inside GitHub Actions/GitLab CI with no daemon.
+- **Stateless variant (G1):** `faktri plan <provider-bay-id> --ci --format github-pr-comment` produces the same table inside GitHub Actions/GitLab CI with no daemon.
 - **Public-repo privacy (`visibility: counts-only`, T5):** Set `bay.impact_comment.visibility: counts-only` (or pass `--counts-only` to `impact`, `plan`, or `check-contracts`) to emit only aggregate counts (total impacted, breaking, compatible, approvals required) without naming private dependent bays.
 - **Safety:** Text is composed only from daemon-computed fields; PR title/body are never echoed raw (S2, S18); the comment carries no approval buttons; the bot token is scoped to PR comments/checks (N21); capped at `max_impact_comment_bytes` (S19).
 

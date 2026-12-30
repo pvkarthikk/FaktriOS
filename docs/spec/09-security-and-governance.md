@@ -1,8 +1,8 @@
 # 09 — Security & Governance
 
-This document is the authoritative security contract for FaktriOS. Every feature — local CLI runs, Manager Agents, typed handoffs, PR landing, and multi-factory federation — MUST enforce **S1 through S20** below.
+This document is the authoritative security contract for FaktriOS. Every feature — local CLI runs, Manager Agents, typed handoffs, PR landing, and multi-factory federation — MUST enforce **S1 through S21** below.
 
-> **Implementation scope (R5):** Controls are tiered into **`v1-core`** (`S1–S5`, `S10`, `S11`, `S13–S17`) and **`later`** (`S6–S9`, `S12`, `S18–S20`). See the [Scope Tier Matrix](07-roadmap-and-tech-stack.md#4-scope-tier-matrix-v1-core-vs-later-r5).
+> **Implementation scope (R5):** Controls are tiered into **`v1-core`** (`S1–S5`, `S10`, `S11`, `S13–S17`, `S21`: 13 controls) and **`later`** (`S6–S9`, `S12`, `S18–S20`: 8 controls). See the [Scope Tier Matrix](07-roadmap-and-tech-stack.md#4-scope-tier-matrix-v1-core-vs-later-r5).
 
 ---
 

@@ -379,6 +379,7 @@ func (t *transport) reconnectLoop(streamCtx context.Context, peerID string) {
 			_ = resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
 				if db, dErr := t.store.DB(); dErr == nil {
+					_, _ = db.Exec(`UPDATE remote_peers SET last_seen_at = ? WHERE peer_id = ?`, time.Now().UTC().Format(time.RFC3339Nano), peerID)
 					if p.Status != "online" {
 						_, _ = db.Exec(`UPDATE remote_peers SET status = 'online' WHERE peer_id = ? AND status != 'revoked'`, peerID)
 					}
@@ -469,7 +470,7 @@ func (t *transport) ListPeers() ([]fedseam.Peer, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := db.Query(`SELECT peer_id, endpoint, pubkey_hex, key_id, scopes_json, status, protocol, created_at FROM remote_peers ORDER BY peer_id ASC`)
+	rows, err := db.Query(`SELECT peer_id, endpoint, pubkey_hex, key_id, scopes_json, status, protocol, created_at, last_seen_at FROM remote_peers ORDER BY peer_id ASC`)
 	if err != nil {
 		return nil, err
 	}
@@ -478,15 +479,44 @@ func (t *transport) ListPeers() ([]fedseam.Peer, error) {
 	for rows.Next() {
 		var p fedseam.Peer
 		var scJSON string
-		if rows.Scan(&p.PeerID, &p.Endpoint, &p.PubKeyHex, &p.KeyID, &scJSON, &p.Status, &p.Protocol, &p.CreatedAt) == nil {
+		var lastSeen sql.NullString
+		if rows.Scan(&p.PeerID, &p.Endpoint, &p.PubKeyHex, &p.KeyID, &scJSON, &p.Status, &p.Protocol, &p.CreatedAt, &lastSeen) == nil {
 			_ = json.Unmarshal([]byte(scJSON), &p.Scopes)
+			p.LastSeenAt = lastSeen.String
 			t.mu.Lock()
 			_, p.StreamActive = t.streams[p.PeerID]
 			t.mu.Unlock()
 			out = append(out, p)
 		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	_ = rows.Close()
+	now := time.Now()
+	for i := range out {
+		t.applyHealth(db, &out[i], now)
+	}
+	return out, nil
+}
+
+// applyHealth derives Peer.Health (online/degraded/offline) from last probe age and dead-letter outbox rows.
+func (t *transport) applyHealth(db *sql.DB, p *fedseam.Peer, now time.Time) {
+	if p.Status == "revoked" || p.Status == "pending" {
+		return
+	}
+	ref := p.LastSeenAt
+	if ref == "" {
+		ref = p.CreatedAt
+	}
+	seen, err := time.Parse(time.RFC3339Nano, ref)
+	if err != nil {
+		p.Health = "offline"
+		return
+	}
+	var dead int
+	_ = db.QueryRow(`SELECT COUNT(1) FROM federation_outbox WHERE peer_id = ? AND status = 'dead_letter'`, p.PeerID).Scan(&dead)
+	p.Health = fedseam.ClassifyHealth(now.Sub(seen), dead)
 }
 
 func hasScope(scopes []string, want string) bool {
