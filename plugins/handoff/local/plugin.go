@@ -276,10 +276,7 @@ func (b *bus) Emit(req hoseam.EmitRequest) (hoseam.Envelope, []hoseam.Delivery, 
 	sum := sha256.Sum256(payloadBytes)
 	traceHash := sha256.Sum256([]byte(rootID))
 
-	trigger := req.TriggerType
-	if trigger == "" {
-		trigger = "cli"
-	}
+	trigger := normalizeEnvelopeTriggerType(req.TriggerType)
 	if req.External {
 		trigger = "external-watch"
 	}
@@ -1234,4 +1231,15 @@ func max64(a, b int64) int64 {
 		return a
 	}
 	return b
+}
+
+func normalizeEnvelopeTriggerType(raw string) string {
+	switch raw {
+	case "cli", "git", "webhook", "cron", "slack", "discord", "telegram", "bay-handoff", "remote", "external-watch", "tracker":
+		return raw
+	case "handoff":
+		return "bay-handoff"
+	default:
+		return "cli"
+	}
 }

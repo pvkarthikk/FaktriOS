@@ -21,6 +21,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -76,6 +77,12 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 		audit:     aud,
 		factoryID: "local-factory",
 		streams:   map[string]context.CancelFunc{},
+		httpTransport: &http.Transport{
+			TLSClientConfig: &tls.Config{
+				MinVersion:         tls.VersionTLS13,
+				InsecureSkipVerify: true, // Peer trust pinned by Ed25519 public key in remote_peers (S6)
+			},
+		},
 	}
 	if _, err := ctx.Provide(fedseam.TransportKey, tr); err != nil {
 		return err
@@ -107,15 +114,17 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 }
 
 type transport struct {
-	ctx       *cordis.Context
-	store     storeseam.Store
-	keys      fedseam.KeyManager
-	handoffs  hoseam.Bus
-	receipts  rcseam.Ledger
-	preflight pfseam.Runner
-	managers  mgrseam.Bus
-	audit     auditseam.Service
+	ctx           *cordis.Context
+	store         storeseam.Store
+	keys          fedseam.KeyManager
+	handoffs      hoseam.Bus
+	receipts      rcseam.Ledger
+	preflight     pfseam.Runner
+	managers      mgrseam.Bus
+	audit         auditseam.Service
+	httpTransport *http.Transport
 
+	flushMu   sync.Mutex
 	mu        sync.Mutex
 	factoryID string
 	endpoint  string
@@ -185,6 +194,9 @@ func (t *transport) Stop() error {
 		cancel()
 	}
 	t.wg.Wait()
+	if t.httpTransport != nil {
+		t.httpTransport.CloseIdleConnections()
+	}
 	return err
 }
 
@@ -210,15 +222,43 @@ func generateSelfSignedTLS13Cert() (tls.Certificate, error) {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv}, nil
 }
 
-func tlsClient() *http.Client {
-	return &http.Client{
-		Timeout: 5 * time.Second,
-		Transport: &http.Transport{
+func parseDurationEnv(key string, fallback time.Duration) time.Duration {
+	raw := strings.TrimSpace(os.Getenv(key))
+	if raw == "" {
+		return fallback
+	}
+	d, err := time.ParseDuration(raw)
+	if err != nil || d <= 0 {
+		return fallback
+	}
+	return d
+}
+
+func healthTimeout() time.Duration {
+	return 5 * time.Second
+}
+
+func handoffTimeout() time.Duration {
+	return parseDurationEnv("FAKTRI_FEDERATION_TIMEOUT", 60*time.Second)
+}
+
+func preflightTimeout() time.Duration {
+	return parseDurationEnv("FAKTRI_FEDERATION_PREFLIGHT_TIMEOUT", parseDurationEnv("FAKTRI_FEDERATION_TIMEOUT", 120*time.Second))
+}
+
+func (t *transport) tlsClient(timeout time.Duration) *http.Client {
+	tr := t.httpTransport
+	if tr == nil {
+		tr = &http.Transport{
 			TLSClientConfig: &tls.Config{
 				MinVersion:         tls.VersionTLS13,
 				InsecureSkipVerify: true, // Peer trust pinned by Ed25519 public key in remote_peers (S6)
 			},
-		},
+		}
+	}
+	return &http.Client{
+		Timeout:   timeout,
+		Transport: tr,
 	}
 }
 
@@ -327,7 +367,7 @@ func (t *transport) reconnectLoop(streamCtx context.Context, peerID string) {
 				continue
 			}
 			req.Header.Set("X-Faktri-Protocol", ProtocolVersion)
-			resp, err := tlsClient().Do(req)
+			resp, err := t.tlsClient(healthTimeout()).Do(req)
 			if err != nil {
 				if p.Status == "online" {
 					if db, dErr := t.store.DB(); dErr == nil {
@@ -479,7 +519,7 @@ func (t *transport) postHandoffHTTP(p *fedseam.Peer, body []byte) (*rcseam.Recei
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Faktri-Protocol", ProtocolVersion)
 	req.Header.Set("X-Faktri-Peer", t.FactoryID())
-	resp, err := tlsClient().Do(req)
+	resp, err := t.tlsClient(handoffTimeout()).Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -500,6 +540,8 @@ func (t *transport) postHandoffHTTP(p *fedseam.Peer, body []byte) (*rcseam.Recei
 }
 
 func (t *transport) FlushOutbox(peerID string) (int, []rcseam.Receipt, error) {
+	t.flushMu.Lock()
+	defer t.flushMu.Unlock()
 	p, err := t.getPeer(peerID)
 	if err != nil || p == nil {
 		return 0, nil, fmt.Errorf("peer %q not found", peerID)
@@ -593,6 +635,16 @@ func (t *transport) DeliverInboundHandoff(peerID string, env hoseam.Envelope) (s
 		env.Source.FactoryID, env.Source.BayID).Scan(&lastEpoch, &lastSeq)
 	if err == nil {
 		if epoch < lastEpoch || (epoch == lastEpoch && seq <= lastSeq) {
+			var existingStatus string
+			if qErr := db.QueryRow(`SELECT status FROM federation_inbox WHERE handoff_id = ? AND peer_id = ?`, env.HandoffID, peerID).Scan(&existingStatus); qErr == nil && existingStatus == "accepted" {
+				var rcptJSON string
+				if rErr := db.QueryRow(`SELECT receipt_json FROM handoff_receipts WHERE handoff_id = ? ORDER BY rowid DESC LIMIT 1`, env.HandoffID).Scan(&rcptJSON); rErr == nil && rcptJSON != "" {
+					var existingRcpt rcseam.Receipt
+					if json.Unmarshal([]byte(rcptJSON), &existingRcpt) == nil {
+						return "accepted", &existingRcpt, nil
+					}
+				}
+			}
 			_, _ = db.Exec(`INSERT OR IGNORE INTO federation_inbox (handoff_id, peer_id, epoch, sequence, status, received_at) VALUES (?, ?, ?, ?, 'stale_ignored', ?)`,
 				env.HandoffID, peerID, epoch, seq, time.Now().UTC().Format(time.RFC3339))
 			return "stale_ignored", nil, nil
@@ -701,7 +753,7 @@ func (t *transport) RemotePreflight(peerID, providerBay, ref string) (pfseam.Rep
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("X-Faktri-Protocol", ProtocolVersion)
 	req.Header.Set("X-Faktri-Peer", t.FactoryID())
-	resp, err := tlsClient().Do(req)
+	resp, err := t.tlsClient(preflightTimeout()).Do(req)
 	if err != nil {
 		return pfseam.Report{}, err
 	}

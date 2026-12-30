@@ -61,6 +61,7 @@ type EnqueueRequest struct {
 	BayID            string         `json:"bay_id"`
 	RootRunID        string         `json:"root_run_id,omitempty"`
 	TriggerType      string         `json:"trigger_type"` // "cli", "git", "cron", "handoff", "tracker", "preflight", "simulate"
+	Event            string         `json:"event,omitempty"`
 	InitiatorID      string         `json:"initiator_id"`
 	GitAuthorEmail   string         `json:"git_author_email,omitempty"`
 	HandoffID        string         `json:"handoff_id,omitempty"`
@@ -80,6 +81,7 @@ type Run struct {
 	RootRunID        string         `json:"root_run_id"`
 	BayID            string         `json:"bay_id"`
 	TriggerType      string         `json:"trigger_type"`
+	Event            string         `json:"event,omitempty"`
 	InitiatorID      string         `json:"initiator_id"`
 	GitAuthorEmail   string         `json:"git_author_email,omitempty"`
 	HandoffID        string         `json:"handoff_id,omitempty"`

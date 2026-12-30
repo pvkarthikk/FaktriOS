@@ -195,18 +195,33 @@ func (s *scheduler) Enqueue(req engseam.EnqueueRequest) (engseam.Run, error) {
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 
+	inputs := make(map[string]any, len(req.Inputs)+1)
+	for k, v := range req.Inputs {
+		inputs[k] = v
+	}
+	if req.Event != "" {
+		if existing, ok := inputs["event"].(string); !ok || existing == "" {
+			inputs["event"] = req.Event
+		}
+	}
+	var inpOut map[string]any
+	if len(inputs) > 0 {
+		inpOut = inputs
+	}
+
 	run := engseam.Run{
 		ID:             id,
 		RootRunID:      rootID,
 		BayID:          bay.ID,
 		TriggerType:    req.TriggerType,
+		Event:          req.Event,
 		InitiatorID:    req.InitiatorID,
 		GitAuthorEmail: req.GitAuthorEmail,
 		HandoffID:      req.HandoffID,
 		Mode:           mode,
 		QueueGate:      qGate,
 		Status:         "queued",
-		Inputs:         req.Inputs,
+		Inputs:         inpOut,
 		CreatedAt:      now,
 	}
 	if err := s.insertRun(&run, req.Simulate, req.Preflight, req.Environment); err != nil {
@@ -859,6 +874,9 @@ func scanRun(sc scanner) (*engseam.Run, error) {
 	}
 	_ = json.Unmarshal([]byte(inpJSON), &r.Inputs)
 	_ = json.Unmarshal([]byte(outJSON), &r.Outputs)
+	if ev, ok := r.Inputs["event"].(string); ok && ev != "" {
+		r.Event = ev
+	}
 	return &r, nil
 }
 

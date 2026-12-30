@@ -30,6 +30,7 @@ func runGit(t *testing.T, dir string, args ...string) string {
 	cmd.Env = append(os.Environ(),
 		"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
 		"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		"GIT_CONFIG_COUNT=1", "GIT_CONFIG_KEY_0=safe.bareRepository", "GIT_CONFIG_VALUE_0=explicit",
 	)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
@@ -48,7 +49,7 @@ func TestK3_GitLandPushesRealBranchAndCreatesGitHubPR(t *testing.T) {
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	runGit(t, bare, "init", "--bare", "-b", "main")
+	runGit(t, filepath.Dir(bare), "init", "--bare", "-b", "main", bare)
 	runGit(t, repo, "init", "-b", "main")
 	_ = os.WriteFile(filepath.Join(repo, "README.md"), []byte("init\n"), 0o644)
 	runGit(t, repo, "add", "-A")
@@ -120,7 +121,7 @@ func TestK3_GitLandPushesRealBranchAndCreatesGitHubPR(t *testing.T) {
 	}
 
 	// 1. Branch really exists on bare origin remote!
-	branches := runGit(t, bare, "branch", "--list", wt.Branch)
+	branches := runGit(t, filepath.Dir(bare), "--git-dir", bare, "branch", "--list", wt.Branch)
 	if !strings.Contains(branches, wt.Branch) {
 		t.Fatalf("K3 expected branch %q pushed to bare origin, got branches: %q", wt.Branch, branches)
 	}

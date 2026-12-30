@@ -37,7 +37,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	ks, _ := cordis.MustUse[ksseam.Store](ctx, ksseam.ServiceKey)
 	eng, _ := cordis.MustUse[engseam.Scheduler](ctx, engseam.ServiceKey)
 
-	makeRunCmd := func(use, short, triggerType string) *cobra.Command {
+	makeRunCmd := func(use, short, triggerType, lifecycleEvent string) *cobra.Command {
 		var parallel, stackGate, waitMerge, autoApprove bool
 		var envName, gitAuthor string
 		var inputs []string
@@ -79,6 +79,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 				run, runErr := eng.Enqueue(engseam.EnqueueRequest{
 					BayID:          args[0],
 					TriggerType:    triggerType,
+					Event:          lifecycleEvent,
 					InitiatorID:    sess.PrincipalID,
 					GitAuthorEmail: gitAuthor,
 					Mode:           mode,
@@ -112,8 +113,8 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 		return cmd
 	}
 
-	ctx.Effect(reg.RegisterCommand(makeRunCmd("run", "Queue or execute a bay run on an assembly line (F21, Q1-Q4)", "cli")))
-	ctx.Effect(reg.RegisterCommand(makeRunCmd("release", "Trigger a bay release run", "release")))
-	ctx.Effect(reg.RegisterCommand(makeRunCmd("deploy", "Trigger a bay deploy run", "deploy")))
+	ctx.Effect(reg.RegisterCommand(makeRunCmd("run", "Queue or execute a bay run on an assembly line (F21, Q1-Q4)", "cli", "")))
+	ctx.Effect(reg.RegisterCommand(makeRunCmd("release", "Trigger a bay release run", "cli", "release")))
+	ctx.Effect(reg.RegisterCommand(makeRunCmd("deploy", "Trigger a bay deploy run", "cli", "deploy")))
 	return nil
 }

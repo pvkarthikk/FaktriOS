@@ -888,11 +888,14 @@ func (r *Runner) loadAndValidateStageOutput(workdir string, m *mseam.Manifest, s
 }
 
 func buildStageWhenVars(run *engseam.Run, m *mseam.Manifest, statuses map[string]string) map[string]any {
-	event := run.TriggerType
-	if run.Inputs != nil {
+	event := run.Event
+	if event == "" && run.Inputs != nil {
 		if ev, ok := run.Inputs["event"].(string); ok && ev != "" {
 			event = ev
 		}
+	}
+	if event == "" {
+		event = run.TriggerType
 	}
 	var payload any = map[string]any{}
 	if run.Inputs != nil {
