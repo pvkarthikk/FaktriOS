@@ -63,13 +63,12 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 		Short: "Check contract adapter and provider-to-consumer compatibility offline",
 		Args:  cobra.MaximumNArgs(1),
 		RunE: func(c *cobra.Command, args []string) error {
-			_ = strict
 			_ = ci
 			providerID := ""
 			if len(args) == 1 {
 				providerID = args[0]
 			}
-			rep, err := buildReport(ldr, gs, creg, providerID, event, against, spec, manifestsGlob, countsOnly)
+			rep, err := buildReport(ldr, gs, creg, providerID, event, against, spec, manifestsGlob, countsOnly, strict)
 			if err != nil {
 				return err
 			}
@@ -102,7 +101,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	return nil
 }
 
-func buildReport(ldr mseam.Loader, gs gseam.Service, creg cseam.Registry, providerID, event, against, candidateSpec, manifestsGlob string, countsOnlyFlag bool) (iseam.Report, error) {
+func buildReport(ldr mseam.Loader, gs gseam.Service, creg cseam.Registry, providerID, event, against, candidateSpec, manifestsGlob string, countsOnlyFlag, strict bool) (iseam.Report, error) {
 	paths, err := gs.ExpandGlob(manifestsGlob)
 	if err != nil {
 		return iseam.Report{}, exitcode.Wrap(exitcode.Manifest, err)
@@ -125,90 +124,126 @@ func buildReport(ldr mseam.Loader, gs gseam.Service, creg cseam.Registry, provid
 	if _, err := gs.TopoSort(g); err != nil {
 		return iseam.Report{}, exitcode.Wrap(exitcode.Manifest, err)
 	}
-	if providerID == "" {
+
+	// P0.10: When no bay-id is specified, evaluate ALL bays declaring outputs.<event> (never stop at the first).
+	var targetProviders []string
+	if providerID != "" {
+		if _, ok := g.Nodes[providerID]; !ok {
+			return iseam.Report{}, exitcode.Wrap(exitcode.Manifest, fmt.Errorf("bay %q not found in manifests matching %q", providerID, manifestsGlob))
+		}
+		targetProviders = []string{providerID}
+	} else {
 		for _, id := range g.NodeOrder {
 			if _, ok := g.Nodes[id].Manifest.Manifest.Outputs[event]; ok {
-				providerID = id
-				break
+				targetProviders = append(targetProviders, id)
 			}
 		}
-		if providerID == "" && len(g.NodeOrder) > 0 {
-			providerID = g.NodeOrder[0]
+		if len(targetProviders) == 0 && len(g.NodeOrder) > 0 {
+			targetProviders = []string{g.NodeOrder[0]}
 		}
 	}
-	node, ok := g.Nodes[providerID]
-	if !ok {
-		return iseam.Report{}, exitcode.Wrap(exitcode.Manifest, fmt.Errorf("bay %q not found in manifests matching %q", providerID, manifestsGlob))
+
+	label := strings.Join(targetProviders, ",")
+	if len(targetProviders) == 1 {
+		label = targetProviders[0]
 	}
-	provider := node.Manifest
-	countsOnly := countsOnlyFlag || (provider.Manifest.Bay.ImpactComment != nil && provider.Manifest.Bay.ImpactComment.Visibility == "counts-only")
+	countsOnly := countsOnlyFlag
+	for _, pid := range targetProviders {
+		if ic := g.Nodes[pid].Manifest.Manifest.Bay.ImpactComment; ic != nil && ic.Visibility == "counts-only" {
+			countsOnly = true
+		}
+	}
 
 	rep := iseam.Report{
-		Provider:     providerID,
+		Provider:     label,
 		Event:        event,
 		CountsOnly:   countsOnly,
 		ContractDiff: cseam.DiffReport{Compatible: true},
 	}
 
-	if outDef, hasOut := provider.Manifest.Outputs[event]; hasOut && outDef.Adapter != nil {
-		adp, found := creg.Get(outDef.Adapter.Kind)
-		if !found {
-			return iseam.Report{}, exitcode.Wrap(exitcode.Manifest, fmt.Errorf("no contract adapter plugin registered for kind %q (available: %v)", outDef.Adapter.Kind, creg.Kinds()))
-		}
-		if err := mseam.CheckContainedPath(provider.Dir, outDef.Adapter.Spec); err != nil {
-			return iseam.Report{}, exitcode.Wrap(exitcode.Manifest, fmt.Errorf("adapter.spec invalid: %w", err))
-		}
-		candPath := filepath.Join(provider.Dir, filepath.FromSlash(outDef.Adapter.Spec))
-		if candidateSpec != "" {
-			candPath = candidateSpec
-		}
-		if against == "" {
-			if err := adp.ValidateFile(candPath); err != nil {
-				return iseam.Report{}, exitcode.Wrap(exitcode.Manifest, err)
+	for _, pid := range targetProviders {
+		provider := g.Nodes[pid].Manifest
+		providerCompat := true
+		if outDef, hasOut := provider.Manifest.Outputs[event]; hasOut && outDef.Adapter != nil {
+			adp, found := creg.Get(outDef.Adapter.Kind)
+			if !found {
+				return iseam.Report{}, exitcode.Wrap(exitcode.Manifest, fmt.Errorf("no contract adapter plugin registered for kind %q (available: %v)", outDef.Adapter.Kind, creg.Kinds()))
 			}
-		} else if info, statErr := os.Stat(against); statErr == nil && !info.IsDir() {
-			diff, err := adp.DiffFiles(against, candPath)
-			if err != nil {
-				return iseam.Report{}, exitcode.Wrap(exitcode.Manifest, err)
+			if err := mseam.CheckContainedPath(provider.Dir, outDef.Adapter.Spec); err != nil {
+				return iseam.Report{}, exitcode.Wrap(exitcode.Manifest, fmt.Errorf("adapter.spec invalid: %w", err))
 			}
-			rep.ContractDiff = diff
-		} else {
-			diff, err := adp.DiffGitRef(provider.Dir, against, outDef.Adapter.Spec, candPath)
-			if err != nil {
-				return iseam.Report{}, exitcode.Wrap(exitcode.Manifest, err)
+			candPath := filepath.Join(provider.Dir, filepath.FromSlash(outDef.Adapter.Spec))
+			if candidateSpec != "" && len(targetProviders) == 1 {
+				candPath = candidateSpec
 			}
-			rep.ContractDiff = diff
+			if against == "" {
+				if err := adp.ValidateFile(candPath); err != nil {
+					return iseam.Report{}, exitcode.Wrap(exitcode.Manifest, err)
+				}
+			} else if info, statErr := os.Stat(against); statErr == nil && !info.IsDir() {
+				diff, err := adp.DiffFiles(against, candPath)
+				if err != nil {
+					return iseam.Report{}, exitcode.Wrap(exitcode.Manifest, err)
+				}
+				rep.ContractDiff.Breaking = append(rep.ContractDiff.Breaking, diff.Breaking...)
+				rep.ContractDiff.Additive = append(rep.ContractDiff.Additive, diff.Additive...)
+				if !diff.Compatible {
+					providerCompat = false
+					rep.ContractDiff.Compatible = false
+				}
+			} else {
+				diff, err := adp.DiffGitRef(provider.Dir, against, outDef.Adapter.Spec, candPath)
+				if err != nil {
+					return iseam.Report{}, exitcode.Wrap(exitcode.Manifest, err)
+				}
+				rep.ContractDiff.Breaking = append(rep.ContractDiff.Breaking, diff.Breaking...)
+				rep.ContractDiff.Additive = append(rep.ContractDiff.Additive, diff.Additive...)
+				if !diff.Compatible {
+					providerCompat = false
+					rep.ContractDiff.Compatible = false
+				}
+			}
 		}
-	}
 
-	edges := g.DependentsOf(providerID, event)
-	if len(edges) == 0 {
-		rep.Notice = zeroDependentsNotice
+		// In strict mode (default or --strict), also enforce consumer compatibility across every edge.
+		isStrict := strict
+		if outDef, hasOut := provider.Manifest.Outputs[event]; hasOut && outDef.Adapter != nil && outDef.Adapter.CompatMode == "strict" {
+			isStrict = true
+		}
+
+		edges := g.DependentsOf(pid, event)
+		for _, e := range edges {
+			depNode := g.Nodes[e.To]
+			status := iseam.DependentStatus{
+				BayID:            e.To,
+				Alias:            e.Alias,
+				Event:            event,
+				Mode:             e.Mode,
+				Status:           "ok",
+				RequiresApproval: e.Mode == "approve",
+			}
+			for _, dep := range depNode.Manifest.Manifest.Deps {
+				if dep.Bay != pid || dep.Alias != e.Alias {
+					continue
+				}
+				status.Mode = dep.EffectiveMode(event)
+				status.RequiresApproval = status.Mode == "approve"
+				for _, ch := range creg.CheckConsumer(&provider.Manifest, dep, e.To, event) {
+					status.Issues = append(status.Issues, ch.Message)
+					if isStrict {
+						rep.ContractDiff.Breaking = append(rep.ContractDiff.Breaking, ch)
+						rep.ContractDiff.Compatible = false
+					}
+				}
+			}
+			if len(status.Issues) > 0 || !providerCompat {
+				status.Status = "breaking"
+			}
+			rep.Dependents = append(rep.Dependents, status)
+		}
 	}
-	for _, e := range edges {
-		depNode := g.Nodes[e.To]
-		status := iseam.DependentStatus{
-			BayID:            e.To,
-			Alias:            e.Alias,
-			Event:            event,
-			Mode:             e.Mode,
-			Status:           "ok",
-			RequiresApproval: e.Mode == "approve",
-		}
-		for _, dep := range depNode.Manifest.Manifest.Deps {
-			if dep.Bay != providerID || dep.Alias != e.Alias {
-				continue
-			}
-			status.Mode = dep.EffectiveMode(event)
-			status.RequiresApproval = status.Mode == "approve"
-			for _, ch := range creg.CheckConsumer(&provider.Manifest, dep, e.To, event) {
-				status.Issues = append(status.Issues, ch.Message)
-			}
-		}
-		if len(status.Issues) > 0 || !rep.ContractDiff.Compatible {
-			status.Status = "breaking"
-		}
-		rep.Dependents = append(rep.Dependents, status)
+	if len(rep.Dependents) == 0 {
+		rep.Notice = zeroDependentsNotice
 	}
 	return rep, nil
 }

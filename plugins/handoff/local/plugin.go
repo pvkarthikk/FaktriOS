@@ -19,13 +19,16 @@ import (
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	"github.com/pvkarthikk/FaktriOS/internal/exitcode"
+	"github.com/pvkarthikk/FaktriOS/internal/whenexpr"
 	auditseam "github.com/pvkarthikk/FaktriOS/internal/seams/audit"
+	chseam "github.com/pvkarthikk/FaktriOS/internal/seams/channel"
 	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
 	hoseam "github.com/pvkarthikk/FaktriOS/internal/seams/handoff"
 	ksseam "github.com/pvkarthikk/FaktriOS/internal/seams/keystore"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
 	pauseseam "github.com/pvkarthikk/FaktriOS/internal/seams/pause"
 	policyseam "github.com/pvkarthikk/FaktriOS/internal/seams/policy"
+	rcseam "github.com/pvkarthikk/FaktriOS/internal/seams/receipt"
 	redactseam "github.com/pvkarthikk/FaktriOS/internal/seams/redact"
 	schemaseam "github.com/pvkarthikk/FaktriOS/internal/seams/schema"
 	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
@@ -79,7 +82,7 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	}
 
 	// Hook run/pre-stage: Q3 withdrawn handoff cancellation + G5 migration-brief.json writer.
-	_, err := ctx.Waterfall(engseam.EventPreStage, func(_ *cordis.Context, payload any, next cordis.WaterfallNext) (any, error) {
+	if _, err := ctx.Waterfall(engseam.EventPreStage, func(_ *cordis.Context, payload any, next cordis.WaterfallNext) (any, error) {
 		p := payload.(*engseam.StageHookPayload)
 		if p.Run != nil && p.Run.HandoffID != "" && b.IsWithdrawn(p.Run.HandoffID) {
 			p.Cancel = true
@@ -96,6 +99,59 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 					_ = os.WriteFile(mbPath, raw, 0o444)
 				}
 			}
+		}
+		return next(p)
+	}); err != nil {
+		return err
+	}
+
+	// P0.1: Hook run/post-stage to automatically emit release/deploy handoff envelopes.
+	_, err := ctx.Waterfall(engseam.EventPostStage, func(_ *cordis.Context, payload any, next cordis.WaterfallNext) (any, error) {
+		p := payload.(*engseam.StageHookPayload)
+		if !p.Simulate && p.ExitCode == 0 && p.Run != nil && p.Manifest != nil && (p.Stage.Role == "release" || p.Stage.Role == "deploy") {
+			pl := p.Outputs
+			if pl == nil {
+				pl = map[string]any{}
+			}
+			emitReq := hoseam.EmitRequest{
+				BayID:       p.Run.BayID,
+				RunID:       p.Run.ID,
+				RootRunID:   p.Run.RootRunID,
+				Event:       p.Stage.Role,
+				Payload:     pl,
+				TriggerType: p.Run.TriggerType,
+			}
+			if outDef, ok := p.Manifest.Outputs[p.Stage.Role]; ok {
+				emitReq.SchemaVersion = outDef.Version
+				if outDef.Adapter != nil {
+					emitReq.AdapterKind = outDef.Adapter.Kind
+				}
+				if outDef.MigrationBriefFile != "" && p.Workdir != "" {
+					if err := mseam.CheckContainedPath(p.Workdir, outDef.MigrationBriefFile); err == nil {
+						mbFull := filepath.Join(p.Workdir, filepath.FromSlash(outDef.MigrationBriefFile))
+						if raw, err := os.ReadFile(mbFull); err == nil && len(raw) <= 64*1024 {
+							var mb hoseam.MigrationBrief
+							if json.Unmarshal(raw, &mb) == nil {
+								emitReq.MigrationBrief = &mb
+							}
+						}
+					}
+				}
+			}
+			for _, k := range []string{"release_tag", "version", "api_version"} {
+				if v, ok := pl[k].(string); ok && v != "" {
+					emitReq.ReleaseTag = v
+					break
+				}
+			}
+			env, _, err := b.Emit(emitReq)
+			if err != nil {
+				return p, err
+			}
+			if p.Run.Outputs == nil {
+				p.Run.Outputs = map[string]any{}
+			}
+			p.Run.Outputs["_emitted_handoff_id"] = env.HandoffID
 		}
 		return next(p)
 	})
@@ -145,12 +201,9 @@ func (b *bus) currentEpoch() int {
 	if err != nil {
 		return 1
 	}
-	var val string
-	if err := db.QueryRow(`SELECT value FROM factory_config WHERE key = 'epoch'`).Scan(&val); err == nil {
-		var e int
-		if _, err := fmt.Sscanf(val, "%d", &e); err == nil && e >= 1 {
-			return e
-		}
+	var e int
+	if err := db.QueryRow(`SELECT epoch FROM factory_config WHERE id = 1`).Scan(&e); err == nil && e >= 1 {
+		return e
 	}
 	return 1
 }
@@ -206,6 +259,18 @@ func (b *bus) Emit(req hoseam.EmitRequest) (hoseam.Envelope, []hoseam.Delivery, 
 
 	epoch := b.currentEpoch()
 	seq := b.nextSequence(factoryID, req.BayID, epoch)
+	idempotencyKey := fmt.Sprintf("%s:%s:%s:%s:%d", factoryID, req.BayID, runID, event, seq)
+	if req.RunID != "" {
+		// P0.5: Deterministic idempotency key per (factory, bay, run, event) prevents duplicate emissions.
+		idempotencyKey = fmt.Sprintf("%s:%s:%s:%s", factoryID, req.BayID, req.RunID, event)
+		if existingID := b.findEnvelopeByIdempotency(idempotencyKey); existingID != "" {
+			if existingEnv, err := b.Get(existingID); err == nil && existingEnv != nil {
+				dels, _ := b.Deliveries(existingID)
+				return *existingEnv, dels, nil
+			}
+		}
+	}
+
 	hid := newID("ho")
 	sum := sha256.Sum256(payloadBytes)
 	traceHash := sha256.Sum256([]byte(rootID))
@@ -221,7 +286,7 @@ func (b *bus) Emit(req hoseam.EmitRequest) (hoseam.Envelope, []hoseam.Delivery, 
 	env := hoseam.Envelope{
 		EnvelopeVersion:     "faktri.handoff/v1",
 		HandoffID:           hid,
-		IdempotencyKey:      fmt.Sprintf("%s:%s:%s:%s:%d", factoryID, req.BayID, runID, event, seq),
+		IdempotencyKey:      idempotencyKey,
 		Event:               event,
 		SupersedesHandoffID: req.SupersedesHandoffID,
 		Source: hoseam.Source{
@@ -283,8 +348,18 @@ func (b *bus) Emit(req hoseam.EmitRequest) (hoseam.Envelope, []hoseam.Delivery, 
 	}
 
 	tainted := req.Tainted || req.External
-	deliveries, err := b.Ingest(env, tainted)
+	deliveries, err := b.ingest(env, tainted, false)
 	return env, deliveries, err
+}
+
+func (b *bus) findEnvelopeByIdempotency(key string) string {
+	db, err := b.store.DB()
+	if err != nil {
+		return ""
+	}
+	var id string
+	_ = db.QueryRow(`SELECT handoff_id FROM handoff_envelopes WHERE idempotency_key = ? LIMIT 1`, key).Scan(&id)
+	return id
 }
 
 func (b *bus) validateEnvelopeSchema(env hoseam.Envelope) error {
@@ -308,10 +383,24 @@ func (b *bus) validateEnvelopeSchema(env hoseam.Envelope) error {
 }
 
 func (b *bus) Ingest(env hoseam.Envelope, tainted bool) ([]hoseam.Delivery, error) {
+	return b.ingest(env, tainted, false)
+}
+
+func (b *bus) ingest(env hoseam.Envelope, tainted, allowReplay bool) ([]hoseam.Delivery, error) {
 	db, err := b.store.DB()
 	if err != nil {
 		return nil, err
 	}
+	// P0.5: Idempotent delivery — duplicate handoff_id or idempotency_key returns existing deliveries without spawning new runs!
+	if !allowReplay {
+		var existingID string
+		_ = db.QueryRow(`SELECT handoff_id FROM handoff_envelopes WHERE handoff_id = ? OR (idempotency_key != '' AND idempotency_key = ?) LIMIT 1`,
+			env.HandoffID, env.IdempotencyKey).Scan(&existingID)
+		if existingID != "" {
+			return b.Deliveries(existingID)
+		}
+	}
+
 	outAny, err := b.ctx.DispatchWaterfall(hoseam.EventIngest, &env, func(p any) (any, error) { return p, nil })
 	if err != nil {
 		return nil, err
@@ -323,13 +412,12 @@ func (b *bus) Ingest(env hoseam.Envelope, tainted bool) ([]hoseam.Delivery, erro
 	if tainted || env.Source.External {
 		taintI = 1
 	}
-	_, err = db.Exec(`INSERT OR IGNORE INTO handoff_envelopes
+	if _, err := db.Exec(`INSERT OR IGNORE INTO handoff_envelopes
 		(handoff_id, idempotency_key, event, source_factory_id, source_bay_id, source_run_id, root_run_id, epoch, sequence, supersedes_handoff_id, tainted, withdrawn, envelope_json, emitted_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?)`,
 		env.HandoffID, env.IdempotencyKey, env.Event, env.Source.FactoryID, env.Source.BayID,
 		env.Source.RunID, env.Source.RootRunID, maxInt(env.Source.Epoch, 1), max64(env.Source.Sequence, 1),
-		env.SupersedesHandoffID, taintI, string(envBytes), env.Source.EmittedAt)
-	if err != nil {
+		env.SupersedesHandoffID, taintI, string(envBytes), env.Source.EmittedAt); err != nil {
 		return nil, err
 	}
 
@@ -339,7 +427,7 @@ func (b *bus) Ingest(env hoseam.Envelope, tainted bool) ([]hoseam.Delivery, erro
 	}
 
 	var deliveries []hoseam.Delivery
-	anyApprovedOrAuto := false
+	anyNonApprove := false
 	for _, bay := range bays {
 		if bay.Status != "active" || bay.ID == env.Source.BayID {
 			continue
@@ -356,10 +444,16 @@ func (b *bus) Ingest(env hoseam.Envelope, tainted bool) ([]hoseam.Delivery, erro
 				continue
 			}
 
-			mode := dep.EffectiveMode(env.Event)
-			if env.Source.External && mode == "auto" {
-				// External watchers default to tainted; still respect explicit mode.
+			// P0.5: Guard against duplicate delivery rows for the same (handoff_id, target_bay_id).
+			if !allowReplay {
+				var dupCount int
+				_ = db.QueryRow(`SELECT COUNT(1) FROM handoff_deliveries WHERE handoff_id = ? AND target_bay_id = ?`, env.HandoffID, bay.ID).Scan(&dupCount)
+				if dupCount > 0 {
+					continue
+				}
 			}
+
+			mode := dep.EffectiveMode(env.Event)
 			del := hoseam.Delivery{
 				ID:          newID("del"),
 				HandoffID:   env.HandoffID,
@@ -369,12 +463,51 @@ func (b *bus) Ingest(env hoseam.Envelope, tainted bool) ([]hoseam.Delivery, erro
 				CreatedAt:   time.Now().UTC().Format(time.RFC3339),
 			}
 
-			// F4: Evaluate when filter expression if present.
-			if when := dep.EffectiveWhen(env.Event); when != "" && !evalSimpleWhen(when, env) {
-				del.Status = "filtered_out"
-				b.insertDelivery(del)
-				deliveries = append(deliveries, del)
-				continue
+			// P0.4 / N11: Validate consumer input_schema BEFORE triggering any execution or approval!
+			if schemaMap, ok := dep.EffectiveInputSchema(env.Event).(map[string]any); ok && len(schemaMap) > 0 {
+				if findings := b.schemas.ValidateSchema(schemaMap, env.Payload); len(findings) > 0 {
+					var msgs []string
+					for _, f := range findings {
+						msgs = append(msgs, fmt.Sprintf("%s: %s", f.Path, f.Message))
+					}
+					reason := strings.Join(msgs, "; ")
+					del.Status = "schema_mismatch"
+					b.insertDelivery(del)
+					deliveries = append(deliveries, del)
+					_, _ = b.audit.Append("svc_handoff", "service", "handoff_schema_mismatch", del.ID, map[string]any{
+						"handoff_id": env.HandoffID,
+						"target_bay": bay.ID,
+						"reason":     reason,
+					})
+					if ch, ok := cordis.Use[chseam.Registry](b.ctx, chseam.ServiceKey); ok {
+						ch.Notify(notifyTargetsForBay(lm.Manifest.Notifications, "on_failure"), chseam.Notification{
+							Event:   "on_failure",
+							BayID:   bay.ID,
+							Summary: fmt.Sprintf("Handoff %s from %s failed consumer schema validation: %s", env.HandoffID, env.Source.BayID, reason),
+						})
+					}
+					if rc, ok := cordis.Use[rcseam.Ledger](b.ctx, rcseam.ServiceKey); ok {
+						_, _ = rc.Record(rcseam.Receipt{
+							HandoffID:  env.HandoffID,
+							DeliveryID: del.ID,
+							Responder:  rcseam.Responder{BayID: bay.ID},
+							Outcome:    "schema_mismatch",
+							Summary:    reason,
+						})
+					}
+					continue
+				}
+			}
+
+			// F4 / P0.6: Evaluate when filter expression with full JSONPath support (fail closed on syntax error).
+			if when := dep.EffectiveWhen(env.Event); when != "" {
+				matched, err := evalWhenExpr(when, env)
+				if err != nil || !matched {
+					del.Status = "filtered_out"
+					b.insertDelivery(del)
+					deliveries = append(deliveries, del)
+					continue
+				}
 			}
 
 			// F5/N14: Check link/bay/factory pause scope.
@@ -382,6 +515,27 @@ func (b *bus) Ingest(env hoseam.Envelope, tainted bool) ([]hoseam.Delivery, erro
 				del.Status = "paused_queued"
 				b.insertDelivery(del)
 				deliveries = append(deliveries, del)
+				continue
+			}
+
+			// P0.3: mode == notify records notification ONLY and NEVER triggers a consumer run!
+			if mode == "notify" {
+				del.Status = "notified"
+				b.insertDelivery(del)
+				deliveries = append(deliveries, del)
+				anyNonApprove = true
+				if ch, ok := cordis.Use[chseam.Registry](b.ctx, chseam.ServiceKey); ok {
+					ch.Notify(notifyTargetsForBay(lm.Manifest.Notifications, "on_release"), chseam.Notification{
+						Event:   "handoff_notify",
+						BayID:   bay.ID,
+						Summary: fmt.Sprintf("Notified %s of %s handoff %s from %s", bay.ID, env.Event, env.HandoffID, env.Source.BayID),
+					})
+				}
+				_, _ = b.audit.Append("svc_handoff", "service", "handoff_notified", del.ID, map[string]any{
+					"handoff_id": env.HandoffID,
+					"target_bay": bay.ID,
+					"source_bay": env.Source.BayID,
+				})
 				continue
 			}
 
@@ -393,10 +547,9 @@ func (b *bus) Ingest(env hoseam.Envelope, tainted bool) ([]hoseam.Delivery, erro
 				continue
 			}
 
-			anyApprovedOrAuto = true
+			anyNonApprove = true
 			// F3: deps_sync: all waits until every required upstream bay has a latest handoff.
 			if lm.Manifest.DepsSync != nil && lm.Manifest.DepsSync.Strategy == "all" {
-				// Record this provider's latest handoff first, then verify all other upstreams are present.
 				b.setLatest(env.Source.BayID, env.HandoffID)
 				if !b.allRequiredDepsPresent(lm.Manifest.Deps) {
 					del.Status = "waiting_sync"
@@ -407,6 +560,9 @@ func (b *bus) Ingest(env hoseam.Envelope, tainted bool) ([]hoseam.Delivery, erro
 			}
 
 			// Dispatch dependent bay run with mapped inputs + migration_brief (G5).
+			// Insert delivery row first so synchronous auto-receipts (P0.7) resolve the real delivery ID!
+			del.Status = "delivering"
+			b.insertDelivery(del)
 			runID, err := b.dispatchDependentRun(bay.ID, dep, env)
 			if err != nil {
 				del.Status = "failed"
@@ -414,13 +570,13 @@ func (b *bus) Ingest(env hoseam.Envelope, tainted bool) ([]hoseam.Delivery, erro
 				del.Status = "delivered"
 				del.RunID = runID
 			}
-			b.insertDelivery(del)
+			_, _ = db.Exec(`UPDATE handoff_deliveries SET status = ?, run_id = ? WHERE id = ?`, del.Status, del.RunID, del.ID)
 			deliveries = append(deliveries, del)
 		}
 	}
 
-	// N3: Update latest_handoffs ONLY if no consumer was gated on mode:approve (or if auto-delivered/no gated dependents).
-	if anyApprovedOrAuto || len(deliveries) == 0 {
+	// N3: Update latest_handoffs ONLY if no consumer was gated on mode:approve (or if auto/notify/no gated dependents).
+	if anyNonApprove || len(deliveries) == 0 {
 		b.setLatest(env.Source.BayID, env.HandoffID)
 	}
 	_, _ = b.audit.Append("svc_handoff", "service", "handoff_emitted", env.HandoffID, map[string]any{
@@ -431,6 +587,22 @@ func (b *bus) Ingest(env hoseam.Envelope, tainted bool) ([]hoseam.Delivery, erro
 	return deliveries, nil
 }
 
+func notifyTargetsForBay(n *mseam.Notifications, kind string) []string {
+	if n != nil {
+		switch kind {
+		case "on_failure":
+			if len(n.OnFailure) > 0 {
+				return n.OnFailure
+			}
+		case "on_release":
+			if len(n.OnRelease) > 0 {
+				return n.OnRelease
+			}
+		}
+	}
+	return []string{"cli:stdout"}
+}
+
 func (b *bus) dispatchDependentRun(targetBay string, dep mseam.Dependency, env hoseam.Envelope) (string, error) {
 	inputs := map[string]any{
 		"handoff_id": env.HandoffID,
@@ -439,7 +611,8 @@ func (b *bus) dispatchDependentRun(targetBay string, dep mseam.Dependency, env h
 		"payload":    env.Payload,
 	}
 	for k, path := range dep.EffectiveMap(env.Event) {
-		inputs[k] = resolveJSONPath(path, env.Payload)
+		val, _ := resolvePayloadPath(path, env.Payload)
+		inputs[k] = val
 	}
 	if env.MigrationBrief != nil {
 		inputs["migration_brief"] = env.MigrationBrief
@@ -473,9 +646,21 @@ func (b *bus) ApproveDelivery(deliveryID, actorID string) (hoseam.Delivery, erro
 	if err != nil || env == nil {
 		return hoseam.Delivery{}, fmt.Errorf("handoff %q not found", del.HandoffID)
 	}
+	// Resolve matching consumer dependency config so mappings & mode are preserved.
+	depCfg := mseam.Dependency{Mode: "auto"}
+	if bay, err := b.policy.GetBay(del.TargetBayID); err == nil && bay != nil {
+		if lm, err := b.loader.LoadBytes(bay.ManifestPath, []byte(bay.ManifestYAML)); err == nil {
+			for _, d := range lm.Manifest.Deps {
+				if depMatchesProvider(d, env.Source.BayID) && depSubscribesEvent(d, env.Event) {
+					depCfg = d
+					break
+				}
+			}
+		}
+	}
 	// Now that approved, update latest_handoffs (N3) and dispatch dependent run!
 	b.setLatest(env.Source.BayID, env.HandoffID)
-	runID, err := b.dispatchDependentRun(del.TargetBayID, mseam.Dependency{Mode: "auto"}, *env)
+	runID, err := b.dispatchDependentRun(del.TargetBayID, depCfg, *env)
 	if err != nil {
 		return del, err
 	}
@@ -514,7 +699,18 @@ func (b *bus) DrainPausedLink(providerBayID, consumerBayID string) (int, error) 
 		if err != nil || env == nil {
 			continue
 		}
-		runID, err := b.dispatchDependentRun(it.target, mseam.Dependency{Mode: "auto"}, *env)
+		depCfg := mseam.Dependency{Mode: "auto"}
+		if bay, err := b.policy.GetBay(it.target); err == nil && bay != nil {
+			if lm, err := b.loader.LoadBytes(bay.ManifestPath, []byte(bay.ManifestYAML)); err == nil {
+				for _, d := range lm.Manifest.Deps {
+					if depMatchesProvider(d, env.Source.BayID) && depSubscribesEvent(d, env.Event) {
+						depCfg = d
+						break
+					}
+				}
+			}
+		}
+		runID, err := b.dispatchDependentRun(it.target, depCfg, *env)
 		if err == nil {
 			_, _ = db.Exec(`UPDATE handoff_deliveries SET status = 'delivered', run_id = ? WHERE id = ?`, runID, it.id)
 			drained++
@@ -528,7 +724,7 @@ func (b *bus) Replay(handoffID string) ([]hoseam.Delivery, error) {
 	if err != nil || env == nil {
 		return nil, fmt.Errorf("handoff %q not found", handoffID)
 	}
-	return b.Ingest(*env, env.Source.External)
+	return b.ingest(*env, env.Source.External, true)
 }
 
 func (b *bus) Get(handoffID string) (*hoseam.Envelope, error) {
@@ -705,55 +901,34 @@ func depSubscribesEvent(dep mseam.Dependency, event string) bool {
 	return false
 }
 
-func evalSimpleWhen(expr string, env hoseam.Envelope) bool {
-	e := strings.TrimSpace(expr)
-	if e == "" || e == "true" {
-		return true
+func evalWhenExpr(expr string, env hoseam.Envelope) (bool, error) {
+	root := map[string]any{
+		"event":   env.Event,
+		"source":  map[string]any{"bay_id": env.Source.BayID, "factory_id": env.Source.FactoryID, "release_tag": env.Source.ReleaseTag},
+		"payload": env.Payload,
 	}
-	if e == "false" {
-		return false
-	}
-	if strings.Contains(e, "==") {
-		parts := strings.SplitN(e, "==", 2)
-		lhs := resolveExprToken(strings.TrimSpace(parts[0]), env)
-		rhs := strings.Trim(strings.TrimSpace(parts[1]), `"'`)
-		return lhs == rhs
-	}
-	if strings.Contains(e, "!=") {
-		parts := strings.SplitN(e, "!=", 2)
-		lhs := resolveExprToken(strings.TrimSpace(parts[0]), env)
-		rhs := strings.Trim(strings.TrimSpace(parts[1]), `"'`)
-		return lhs != rhs
-	}
-	return true
-}
-
-func resolveExprToken(tok string, env hoseam.Envelope) string {
-	switch tok {
-	case "run.event", "event":
-		return env.Event
-	case "source.bay_id":
-		return env.Source.BayID
-	}
-	if strings.HasPrefix(tok, "payload.") {
-		v := resolveJSONPath("$."+tok, env.Payload)
-		return fmt.Sprintf("%v", v)
-	}
-	return tok
-}
-
-func resolveJSONPath(path string, payload map[string]any) any {
-	clean := strings.TrimPrefix(path, "$.payload.")
-	clean = strings.TrimPrefix(clean, "$.")
-	cur := any(payload)
-	for _, seg := range strings.Split(clean, ".") {
-		m, ok := cur.(map[string]any)
-		if !ok {
-			return nil
+	for k, v := range env.Payload {
+		if _, exists := root[k]; !exists {
+			root[k] = v
 		}
-		cur = m[seg]
 	}
-	return cur
+	vars := map[string]any{
+		"event":         env.Event,
+		"run.event":     env.Event,
+		"trigger.event": env.Event,
+		"source.bay_id": env.Source.BayID,
+		"payload":       env.Payload,
+		"$":             root,
+	}
+	return whenexpr.Eval(expr, vars)
+}
+
+func resolvePayloadPath(path string, payload map[string]any) (any, bool) {
+	p := strings.TrimSpace(path)
+	if strings.HasPrefix(p, "$.payload.") {
+		p = "$." + strings.TrimPrefix(p, "$.payload.")
+	}
+	return whenexpr.ResolveJSONPath(p, payload)
 }
 
 func maxInt(a, b int) int {

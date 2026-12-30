@@ -212,6 +212,12 @@ flow:
 	if err != nil || !rr.Applied || rr.NewEpoch != 2 {
 		t.Fatalf("AC-6.6 restore failed: %+v (%v)", rr, err)
 	}
+	if rr.RollbackBackupPath == "" {
+		t.Fatal("P0.13 expected non-empty RollbackBackupPath after restore")
+	}
+	if _, err := os.Stat(rr.RollbackBackupPath); err != nil {
+		t.Fatalf("P0.13 rollback backup file missing at %q: %v", rr.RollbackBackupPath, err)
+	}
 	// S12 data purge runs secure_delete + VACUUM.
 	if pr, err := bk.Purge("logs", "usr_admin"); err != nil || !pr.Vacuumed {
 		t.Fatalf("AC-6.5 purge failed: %+v (%v)", pr, err)

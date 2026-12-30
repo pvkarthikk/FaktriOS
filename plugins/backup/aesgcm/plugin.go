@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"time"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
@@ -82,11 +81,9 @@ func (s *service) requireAdmin(actorID string) error {
 }
 
 func (s *service) currentEpoch(db *sql.DB) int {
-	var val string
-	if err := db.QueryRow(`SELECT value FROM factory_config WHERE key = 'epoch'`).Scan(&val); err == nil {
-		if n, err := strconv.Atoi(val); err == nil && n >= 1 {
-			return n
-		}
+	var e int
+	if err := db.QueryRow(`SELECT epoch FROM factory_config WHERE id = 1`).Scan(&e); err == nil && e >= 1 {
+		return e
 	}
 	return 1
 }
@@ -279,29 +276,117 @@ func (s *service) Restore(inPath, passphrase, actorID string, opts bkseam.Restor
 		return res, exitcode.Wrap(exitcode.Auth, fmt.Errorf("N20: restore requires --confirm-state-rollback after reviewing --dry-run diffs"))
 	}
 
-	// Close live SQLite, replace file atomically, remove stale WAL/SHM, reopen and bump epoch (R16)!
+	// P0.13 Step A: Stage and validate the restored SQLite database BEFORE touching the live DB.
 	dbPath := s.store.DBPath()
+	var stageRand [6]byte
+	_, _ = rand.Read(stageRand[:])
+	stagePath := filepath.Join(filepath.Dir(dbPath), ".faktri.restore-stage-"+hex.EncodeToString(stageRand[:])+".db")
+	cleanupStage := func() {
+		_ = os.Remove(stagePath)
+		_ = os.Remove(stagePath + "-wal")
+		_ = os.Remove(stagePath + "-shm")
+	}
+	defer cleanupStage()
+
+	if err := os.WriteFile(stagePath, payload.DBBytes, 0o600); err != nil {
+		return res, fmt.Errorf("P0.13: write staged restore db: %w", err)
+	}
+	if err := validateAndPrepareStagedDB(stagePath, newEpoch); err != nil {
+		return res, fmt.Errorf("P0.13: staged restore validation failed (live DB untouched): %w", err)
+	}
+
+	// P0.13 Step B: Checkpoint & close live DB, save rollback backup, and atomically swap.
+	_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	_ = s.store.Close()
 	_ = os.Remove(dbPath + "-wal")
 	_ = os.Remove(dbPath + "-shm")
-	if err := os.WriteFile(dbPath, payload.DBBytes, 0o600); err != nil {
-		return res, err
+
+	rollbackPath := dbPath + ".pre-restore-" + time.Now().UTC().Format("20060102T150405Z") + ".bak"
+	if _, statErr := os.Stat(dbPath); statErr == nil {
+		if err := os.Rename(dbPath, rollbackPath); err != nil {
+			_, _ = s.store.DB()
+			return res, fmt.Errorf("P0.13: create pre-restore rollback backup: %w", err)
+		}
+	} else {
+		rollbackPath = ""
+	}
+	if err := os.Rename(stagePath, dbPath); err != nil {
+		if rollbackPath != "" {
+			_ = os.Rename(rollbackPath, dbPath)
+		}
+		_, _ = s.store.DB()
+		return res, fmt.Errorf("P0.13: atomic swap into live DB failed (rolled back): %w", err)
 	}
 
+	// P0.13 Step C: Reopen, verify quick_check + epoch, and auto-rollback if verification fails.
 	reopened, err := s.store.DB()
 	if err != nil {
-		return res, err
+		if rollbackPath != "" {
+			_ = s.store.Close()
+			_ = os.Remove(dbPath)
+			_ = os.Rename(rollbackPath, dbPath)
+			_, _ = s.store.DB()
+		}
+		return res, fmt.Errorf("P0.13: reopen restored DB failed (rolled back): %w", err)
 	}
-	_, _ = reopened.Exec(`INSERT INTO factory_config (key, value) VALUES ('epoch', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-		strconv.Itoa(newEpoch))
+	var qc string
+	if err := reopened.QueryRow(`PRAGMA quick_check`).Scan(&qc); err != nil || qc != "ok" || s.currentEpoch(reopened) != newEpoch {
+		_ = s.store.Close()
+		_ = os.Remove(dbPath + "-wal")
+		_ = os.Remove(dbPath + "-shm")
+		if rollbackPath != "" {
+			_ = os.Remove(dbPath)
+			_ = os.Rename(rollbackPath, dbPath)
+			_, _ = s.store.DB()
+		}
+		return res, fmt.Errorf("P0.13: post-swap verification failed (quick_check=%q, err=%v); rolled back to %s", qc, err, rollbackPath)
+	}
+
 	_, _ = s.audit.Append(actorID, "admin", "backup_restored", inPath, map[string]any{
-		"previous_epoch": curEpoch,
-		"new_epoch":      newEpoch,
-		"role_diffs":     len(roleDiffs),
-		"baseline_diffs": len(baseDiffs),
+		"previous_epoch":       curEpoch,
+		"new_epoch":            newEpoch,
+		"role_diffs":           len(roleDiffs),
+		"baseline_diffs":       len(baseDiffs),
+		"rollback_backup_path": rollbackPath,
 	})
+	res.RollbackBackupPath = rollbackPath
 	res.Applied = true
 	return res, nil
+}
+
+func validateAndPrepareStagedDB(stagePath string, newEpoch int) error {
+	sdb, err := sql.Open("sqlite", stagePath+"?_pragma=busy_timeout(5000)")
+	if err != nil {
+		return err
+	}
+	sdb.SetMaxOpenConns(1)
+	defer func() { _ = sdb.Close() }()
+
+	var integrity string
+	if err := sdb.QueryRow(`PRAGMA integrity_check`).Scan(&integrity); err != nil {
+		return fmt.Errorf("integrity_check error: %w", err)
+	}
+	if integrity != "ok" {
+		return fmt.Errorf("sqlite integrity_check failed: %s", integrity)
+	}
+	for _, tbl := range []string{"factory_config", "principals", "role_bindings", "audit_events", "bays"} {
+		var name string
+		if err := sdb.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name = ?`, tbl).Scan(&name); err != nil {
+			return fmt.Errorf("missing required table %q in backup archive", tbl)
+		}
+	}
+	res, err := sdb.Exec(`UPDATE factory_config SET epoch = ? WHERE id = 1`, newEpoch)
+	if err != nil {
+		return fmt.Errorf("write epoch into staged db: %w", err)
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		if _, err := sdb.Exec(`INSERT INTO factory_config (id, profile, initialized_at, epoch) VALUES (1, 'solo', ?, ?)`,
+			time.Now().UTC().Format(time.RFC3339), newEpoch); err != nil {
+			return fmt.Errorf("insert epoch into staged db: %w", err)
+		}
+	}
+	_, _ = sdb.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+	return nil
 }
 
 func (s *service) Purge(scope, actorID string) (bkseam.PurgeResult, error) {

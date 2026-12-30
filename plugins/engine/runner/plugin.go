@@ -9,12 +9,14 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
 	"github.com/pvkarthikk/FaktriOS/internal/exitcode"
+	"github.com/pvkarthikk/FaktriOS/internal/whenexpr"
 	appseam "github.com/pvkarthikk/FaktriOS/internal/seams/approval"
 	auditseam "github.com/pvkarthikk/FaktriOS/internal/seams/audit"
 	authseam "github.com/pvkarthikk/FaktriOS/internal/seams/auth"
@@ -24,6 +26,7 @@ import (
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
 	redactseam "github.com/pvkarthikk/FaktriOS/internal/seams/redact"
 	sbseam "github.com/pvkarthikk/FaktriOS/internal/seams/sandbox"
+	schemaseam "github.com/pvkarthikk/FaktriOS/internal/seams/schema"
 	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
 	wtseam "github.com/pvkarthikk/FaktriOS/internal/seams/worktree"
 	enginerepair "github.com/pvkarthikk/FaktriOS/plugins/engine/repair"
@@ -50,6 +53,7 @@ func (plugin) Inject() []cordis.Dependency {
 		cordis.Require(redactseam.ServiceKey),
 		cordis.Require(ksseam.ServiceKey),
 		cordis.Require(enginerepair.ServiceKey),
+		cordis.Optional(schemaseam.ServiceKey),
 	}
 }
 
@@ -65,17 +69,17 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	ks, _ := cordis.MustUse[ksseam.Store](ctx, ksseam.ServiceKey)
 	rep, _ := cordis.MustUse[*enginerepair.Writer](ctx, enginerepair.ServiceKey)
 	_, err := ctx.Provide(ServiceKey, &Runner{
-		ctx:     ctx,
-		store:   st,
-		wt:      wt,
-		sb:      sb,
+		ctx:    ctx,
+		store:  st,
+		wt:     wt,
+		sb:     sb,
 		harness: hr,
-		approv:  ap,
-		auth:    au,
-		audit:   aud,
-		redact:  red,
-		ks:      ks,
-		repair:  rep,
+		approv: ap,
+		auth:   au,
+		audit:  aud,
+		redact: red,
+		ks:     ks,
+		repair: rep,
 	})
 	return err
 }
@@ -93,6 +97,7 @@ type Runner struct {
 	redact  redactseam.Scrubber
 	ks      ksseam.Store
 	repair  *enginerepair.Writer
+	schemas schemaseam.Registry
 }
 
 // ExecuteOpts controls partial/resumed execution of a run.
@@ -114,21 +119,32 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 	wt := opts.Worktree
 	inputsPath, _ := r.repair.WriteInputs(wt.Path, run.Inputs)
 
-	// Determine already-passed stages when resuming after approval or PR merge.
+	// Determine already-passed, skipped, and paused stages when resuming after approval or PR merge.
 	passedStages := map[string]bool{}
 	skippedStages := map[string]bool{}
+	pausedGateStages := map[string]string{} // stageID -> run_stages.id
+	stageStatuses := map[string]string{}
 	for _, stg := range run.Stages {
-		if stg.Status == "passed" {
+		stageStatuses[stg.StageID] = stg.Status
+		switch stg.Status {
+		case "passed":
 			passedStages[stg.StageID] = true
-		} else if stg.Status == "skipped" {
+			delete(pausedGateStages, stg.StageID)
+		case "skipped":
 			skippedStages[stg.StageID] = true
+		case "paused":
+			pausedGateStages[stg.StageID] = stg.ID
 		}
 	}
 
-	// Build stage index by ID for repair loop target lookup.
+	// Build stage index by ID for repair loop target lookup and S4 verify presence check.
 	stageByID := map[string]mseam.Stage{}
+	hasVerifyStage := false
 	for _, s := range m.Flow {
 		stageByID[s.ID] = s
+		if s.Role == "verify" {
+			hasVerifyStage = true
+		}
 	}
 
 	reviewCreated := opts.ResumeApproved || opts.ResumeMerged
@@ -137,22 +153,75 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 		if passedStages[stage.ID] {
 			continue
 		}
+		hType := stage.Harness
+		if cfg, ok := m.Harnesses[stage.Harness]; ok && cfg.Type != "" {
+			hType = cfg.Type
+		}
+		// P0.9: When resuming after approval, advance past a previously paused human-gate stage instead of looping.
+		if opts.ResumeApproved && (stage.Role == "gate" || hType == "human-gate") {
+			if stgRowID, isPaused := pausedGateStages[stage.ID]; isPaused {
+				if db, err := r.store.DB(); err == nil {
+					_, _ = db.Exec(`UPDATE run_stages SET status = 'passed' WHERE id = ?`, stgRowID)
+				}
+				passedStages[stage.ID] = true
+				stageStatuses[stage.ID] = "passed"
+				delete(pausedGateStages, stage.ID)
+				continue
+			}
+		}
 
 		// N12: Simulation or preflight stops before land / release / deploy / rollback.
 		if (opts.Simulate || opts.Preflight) && isSideEffectRole(stage.Role) {
 			r.recordStage(run, stage, 1, "skipped", 0, 0, "skipped in simulation/preflight mode (N12)")
 			skippedStages[stage.ID] = true
+			stageStatuses[stage.ID] = "skipped"
 			continue
 		}
 
-		// N13: Skip propagation when a required `needs` stage was skipped.
-		if shouldSkipFromNeeds(stage, skippedStages) {
+		// N13 / P0.6: Skip propagation honoring needs_policy (all-succeeded vs allow-skipped).
+		if shouldSkipFromNeeds(stage, passedStages, skippedStages) {
 			r.recordStage(run, stage, 1, "skipped", 0, 0, "skipped because upstream dependency was skipped (N13)")
 			skippedStages[stage.ID] = true
+			stageStatuses[stage.ID] = "skipped"
 			continue
 		}
 
-		// Before entering land/release/deploy/gate, enforce combined run_review (R1, S16) if not yet approved.
+		// P0.6: Evaluate stage `when` expression safely before execution.
+		if strings.TrimSpace(stage.When) != "" {
+			okWhen, err := whenexpr.Eval(stage.When, buildStageWhenVars(run, m, stageStatuses))
+			if err != nil {
+				r.recordStage(run, stage, 1, "failed", exitcode.Manifest, 0, fmt.Sprintf("invalid stage when expression %q: %v", stage.When, err))
+				run.Status = "failed"
+				run.CancelReason = "invalid_when_expression"
+				return exitcode.Wrap(exitcode.Manifest, err)
+			}
+			if !okWhen {
+				r.recordStage(run, stage, 1, "skipped", 0, 0, fmt.Sprintf("skipped by when condition: %s", stage.When))
+				skippedStages[stage.ID] = true
+				stageStatuses[stage.ID] = "skipped"
+				continue
+			}
+		}
+
+		// S4 / N13: Require at least one executed passing verify stage before land/release/deploy.
+		if !opts.Simulate && !opts.Preflight && hasVerifyStage && (stage.Role == "land" || stage.Role == "release" || stage.Role == "deploy") {
+			anyVerifyPassed := false
+			for _, stg := range m.Flow {
+				if stg.Role == "verify" && passedStages[stg.ID] {
+					anyVerifyPassed = true
+					break
+				}
+			}
+			if !anyVerifyPassed {
+				msg := fmt.Sprintf("S4: cannot execute %s stage %q without at least one executed passing verify stage", stage.Role, stage.ID)
+				r.recordStage(run, stage, 1, "failed", exitcode.Auth, 0, msg)
+				run.Status = "failed"
+				run.CancelReason = "s4_missing_verify"
+				return exitcode.Wrap(exitcode.Auth, fmt.Errorf("%s", msg))
+			}
+		}
+
+		// Before entering land/release/deploy, enforce combined run_review (R1, S16) if not yet approved.
 		if !opts.Simulate && !opts.Preflight && !reviewCreated && (stage.Role == "land" || stage.Role == "release" || stage.Role == "deploy") {
 			needsReview := m.Bay.Review == nil || m.Bay.Review.Mode != "none"
 			if needsReview {
@@ -262,6 +331,7 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 				Manifest: m,
 				Workdir:  wt.Path,
 				Attempt:  attempt,
+				Simulate: opts.Simulate || opts.Preflight,
 			}
 			_, err := r.ctx.DispatchWaterfall(engseam.EventPreStage, hook, func(p any) (any, error) {
 				return p, nil
@@ -280,6 +350,7 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 			if hook.Skipped {
 				r.recordStage(run, stage, attempt, "skipped", 0, 0, hook.SkipReason)
 				skippedStages[stage.ID] = true
+				stageStatuses[stage.ID] = "skipped"
 				break
 			}
 
@@ -309,6 +380,31 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 				if res.PRURL != "" {
 					run.PRURL = res.PRURL
 				}
+
+				// P0.2: Strictly validate produces.values_file and release/deploy outputs before EventPostStage!
+				if !opts.Simulate && !opts.Preflight {
+					if stage.Produces != nil && stage.Produces.ValuesFile != "" {
+						if err := r.copyValidatedValuesFile(wt.Path, stage.ID, stage.Produces.ValuesFile); err != nil {
+							r.recordStage(run, stage, attempt, "failed", exitcode.Contract, res.CostUSD, logs+"\n"+err.Error())
+							run.Status = "failed"
+							run.CancelReason = "invalid_values_file"
+							return exitcode.Wrap(exitcode.Contract, err)
+						}
+					}
+					if stage.Role == "release" || stage.Role == "deploy" {
+						payloadObj, err := r.loadAndValidateStageOutput(wt.Path, m, stage, res.Outputs)
+						if err != nil {
+							r.recordStage(run, stage, attempt, "failed", exitcode.Contract, res.CostUSD, logs+"\n"+err.Error())
+							run.Status = "failed"
+							run.CancelReason = "invalid_release_output"
+							return exitcode.Wrap(exitcode.Contract, err)
+						}
+						if payloadObj != nil {
+							res.Outputs = payloadObj
+						}
+					}
+				}
+
 				if len(res.Outputs) > 0 {
 					if run.Outputs == nil {
 						run.Outputs = map[string]any{}
@@ -331,6 +427,7 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 					if len(prot) > 0 && !opts.ResumeApproved && !opts.AutoApprove && !opts.Simulate && !opts.Preflight {
 						r.recordStage(run, stage, attempt, "passed", 0, res.CostUSD, logs)
 						passedStages[stage.ID] = true
+						stageStatuses[stage.ID] = "passed"
 						digest, _ := r.computeBoundDigest(wt, m, run)
 						run.BoundDigest = digest
 						apr, err := r.approv.CreateCombined(appseam.CreateRequest{
@@ -351,13 +448,14 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 					}
 				}
 
-				// Run post-stage waterfall (F10 produces artifacts, metrics, etc.).
+				// Run post-stage waterfall (F10 produces artifacts, P0.1 handoff emission, metrics, etc.).
 				postHook := &engseam.StageHookPayload{
 					Run:      run,
 					Stage:    stage,
 					Manifest: m,
 					Workdir:  wt.Path,
 					Attempt:  attempt,
+					Simulate: opts.Simulate || opts.Preflight,
 					ExitCode: 0,
 					CostUSD:  res.CostUSD,
 					Outputs:  res.Outputs,
@@ -373,11 +471,13 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 				if res.Paused {
 					if stage.Role == "land" {
 						r.recordStage(run, stage, attempt, "paused", 0, res.CostUSD, logs)
+						stageStatuses[stage.ID] = "paused"
 						run.Status = "awaiting_pr_merge"
 						r.emitEvent(run, stage.ID, "run_paused", "awaiting_pr_merge", res.CostUSD, map[string]any{"pr_url": run.PRURL})
 						return nil
 					}
 					r.recordStage(run, stage, attempt, "paused", 0, res.CostUSD, logs)
+					stageStatuses[stage.ID] = "paused"
 					digest, _ := r.computeBoundDigest(wt, m, run)
 					run.BoundDigest = digest
 					apr, err := r.approv.CreateCombined(appseam.CreateRequest{
@@ -397,6 +497,7 @@ func (r *Runner) Execute(opts ExecuteOpts) error {
 
 				r.recordStage(run, stage, attempt, "passed", 0, res.CostUSD, logs)
 				passedStages[stage.ID] = true
+				stageStatuses[stage.ID] = "passed"
 				break
 			}
 
@@ -685,15 +786,141 @@ func isSideEffectRole(role string) bool {
 	}
 }
 
-func shouldSkipFromNeeds(stage mseam.Stage, skipped map[string]bool) bool {
+func (r *Runner) copyValidatedValuesFile(workdir, stageID, relPath string) error {
+	if err := mseam.CheckContainedPath(workdir, relPath); err != nil {
+		return fmt.Errorf("S15 values_file invalid: %w", err)
+	}
+	full := filepath.Join(workdir, filepath.FromSlash(relPath))
+	raw, err := os.ReadFile(full)
+	if err != nil {
+		return fmt.Errorf("values_file %q missing or unreadable: %w", relPath, err)
+	}
+	var doc any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return fmt.Errorf("values_file %q is malformed JSON: %w", relPath, err)
+	}
+	dstDir := filepath.Join(workdir, ".faktri", "run-context", "stages", stageID)
+	if err := os.MkdirAll(dstDir, 0o755); err != nil {
+		return err
+	}
+	dst := filepath.Join(dstDir, "values.json")
+	_ = os.Chmod(dst, 0o644)
+	return os.WriteFile(dst, raw, 0o444)
+}
+
+func (r *Runner) loadAndValidateStageOutput(workdir string, m *mseam.Manifest, stage mseam.Stage, existing map[string]any) (map[string]any, error) {
+	outDef, hasOut := m.Outputs[stage.Role]
+	if !hasOut && stage.OutputsFile == "" {
+		return existing, nil
+	}
+	outPath := strings.TrimSpace(stage.OutputsFile)
+	if outPath == "" {
+		outPath = strings.TrimSpace(outDef.Source)
+	}
+	if outPath == "" && stage.Produces != nil {
+		outPath = strings.TrimSpace(stage.Produces.ValuesFile)
+	}
+	if outPath == "" {
+		return nil, fmt.Errorf("P0.2: %s stage %q declares outputs.%s without outputs_file or outputs.%s.source", stage.Role, stage.ID, stage.Role, stage.Role)
+	}
+	if err := mseam.CheckContainedPath(workdir, outPath); err != nil {
+		return nil, fmt.Errorf("S15 output path %q invalid: %w", outPath, err)
+	}
+	full := filepath.Join(workdir, filepath.FromSlash(outPath))
+	raw, err := os.ReadFile(full)
+	if err != nil {
+		return nil, fmt.Errorf("P0.2: required %s output file %q missing or unreadable: %w", stage.Role, outPath, err)
+	}
+	var payloadObj map[string]any
+	if err := json.Unmarshal(raw, &payloadObj); err != nil || payloadObj == nil {
+		return nil, fmt.Errorf("P0.2: %s output file %q must contain a valid JSON object: %w", stage.Role, outPath, err)
+	}
+	if outDef.Schema != nil {
+		sch := r.schemas
+		if sch == nil && r.ctx != nil {
+			sch, _ = cordis.Use[schemaseam.Registry](r.ctx, schemaseam.ServiceKey)
+		}
+		if sch != nil {
+			if findings := sch.ValidateSchema(outDef.Schema, payloadObj); len(findings) > 0 {
+				var msgs []string
+				for _, f := range findings {
+					msgs = append(msgs, fmt.Sprintf("%s: %s", f.Path, f.Message))
+				}
+				return nil, fmt.Errorf("P0.2: %s output failed outputs.%s.schema validation: %s", stage.Role, stage.Role, strings.Join(msgs, "; "))
+			}
+		}
+	}
+	return payloadObj, nil
+}
+
+func buildStageWhenVars(run *engseam.Run, m *mseam.Manifest, statuses map[string]string) map[string]any {
+	event := run.TriggerType
+	if run.Inputs != nil {
+		if ev, ok := run.Inputs["event"].(string); ok && ev != "" {
+			event = ev
+		}
+	}
+	var payload any = map[string]any{}
+	if run.Inputs != nil {
+		if p, ok := run.Inputs["payload"]; ok && p != nil {
+			payload = p
+		}
+	}
+	stageMap := map[string]any{}
+	for id, st := range statuses {
+		stageMap[id] = map[string]any{"status": st}
+	}
+	root := map[string]any{
+		"event":   event,
+		"payload": payload,
+		"inputs":  run.Inputs,
+		"run":     map[string]any{"id": run.ID, "event": event},
+		"trigger": map[string]any{"type": run.TriggerType, "event": event},
+		"bay":     map[string]any{"id": m.Bay.ID},
+		"stage":   stageMap,
+	}
+	vars := map[string]any{
+		"event":         event,
+		"run.event":     event,
+		"trigger.event": event,
+		"trigger.type":  run.TriggerType,
+		"bay.id":        m.Bay.ID,
+		"inputs":        run.Inputs,
+		"payload":       payload,
+		"stage":         stageMap,
+		"$":             root,
+	}
+	for id, st := range statuses {
+		vars["stage."+id+".status"] = st
+	}
+	return vars
+}
+
+func shouldSkipFromNeeds(stage mseam.Stage, passed, skipped map[string]bool) bool {
 	if len(stage.Needs) == 0 {
 		return false
 	}
-	if stage.NeedsPolicy == "any_completed" || stage.NeedsPolicy == "always" {
+	if stage.NeedsPolicy == "allow-skipped" {
+		anyPassed := false
+		for _, n := range stage.Needs {
+			if passed[n] {
+				anyPassed = true
+				continue
+			}
+			if skipped[n] {
+				continue
+			}
+			// Upstream neither passed nor skipped (e.g. failed/unrun).
+			return true
+		}
+		return !anyPassed
+	}
+	if stage.NeedsPolicy == "always" {
 		return false
 	}
+	// Default: all-succeeded — skip if ANY dependency was skipped or did not pass.
 	for _, n := range stage.Needs {
-		if skipped[n] {
+		if skipped[n] || !passed[n] {
 			return true
 		}
 	}

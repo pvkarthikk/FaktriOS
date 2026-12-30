@@ -17,6 +17,7 @@ type Finding struct {
 type Registry interface {
 	ValidateFaktriV1(raw map[string]any) []Finding
 	ValidateNamed(name string, doc any) []Finding
+	ValidateSchema(schemaDoc map[string]any, doc any) []Finding
 	CheckOfflineRefs(rootPath string, v any) []Finding
 	ReadSchema(name string) ([]byte, error)
 }

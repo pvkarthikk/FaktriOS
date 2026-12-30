@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/pvkarthikk/FaktriOS/internal/cordis"
+	engseam "github.com/pvkarthikk/FaktriOS/internal/seams/engine"
 	hoseam "github.com/pvkarthikk/FaktriOS/internal/seams/handoff"
 	ksseam "github.com/pvkarthikk/FaktriOS/internal/seams/keystore"
 	rcseam "github.com/pvkarthikk/FaktriOS/internal/seams/receipt"
@@ -40,7 +41,21 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	sch, _ := cordis.MustUse[schemaseam.Registry](ctx, schemaseam.ServiceKey)
 	ks, _ := cordis.MustUse[ksseam.Store](ctx, ksseam.ServiceKey)
 	hb, _ := cordis.MustUse[hoseam.Bus](ctx, hoseam.ServiceKey)
-	_, err := ctx.Provide(rcseam.ServiceKey, &ledger{store: st, schemas: sch, ks: ks, handoffs: hb})
+	l := &ledger{store: st, schemas: sch, ks: ks, handoffs: hb}
+	if _, err := ctx.Provide(rcseam.ServiceKey, l); err != nil {
+		return err
+	}
+	// P0.7: Automatically generate signed receipts whenever a handoff-triggered run finishes.
+	_, err := ctx.On(engseam.EventRun, func(_ *cordis.Context, payload any) {
+		rp, ok := payload.(engseam.RunEventPayload)
+		if !ok {
+			return
+		}
+		if rp.Kind != "run_completed" && rp.Kind != "run_failed" && rp.Kind != "run_canceled" {
+			return
+		}
+		l.recordAutoReceiptForRun(rp)
+	})
 	return err
 }
 
@@ -49,6 +64,63 @@ type ledger struct {
 	schemas  schemaseam.Registry
 	ks       ksseam.Store
 	handoffs hoseam.Bus
+}
+
+func (l *ledger) recordAutoReceiptForRun(rp engseam.RunEventPayload) {
+	db, err := l.store.DB()
+	if err != nil {
+		return
+	}
+	var handoffID, bayID, cancelReason, prURL string
+	if err := db.QueryRow(`SELECT handoff_id, bay_id, cancel_reason, pr_url FROM runs WHERE id = ?`, rp.RunID).
+		Scan(&handoffID, &bayID, &cancelReason, &prURL); err != nil || handoffID == "" {
+		return
+	}
+	var deliveryID string
+	_ = db.QueryRow(`SELECT id FROM handoff_deliveries WHERE run_id = ? ORDER BY rowid DESC LIMIT 1`, rp.RunID).Scan(&deliveryID)
+	if deliveryID == "" {
+		_ = db.QueryRow(`SELECT id FROM handoff_deliveries WHERE handoff_id = ? AND target_bay_id = ? ORDER BY rowid DESC LIMIT 1`, handoffID, bayID).Scan(&deliveryID)
+	}
+	outcome := "failed"
+	summary := fmt.Sprintf("Run %s ended with %s", rp.RunID, rp.Kind)
+	switch rp.Kind {
+	case "run_completed":
+		var rollbackPassed int
+		_ = db.QueryRow(`SELECT COUNT(1) FROM run_stages WHERE run_id = ? AND role = 'rollback' AND status = 'passed'`, rp.RunID).Scan(&rollbackPassed)
+		if rollbackPassed > 0 {
+			outcome = "rolled_back"
+			summary = fmt.Sprintf("Run %s rolled back successfully", rp.RunID)
+		} else {
+			outcome = "succeeded"
+			summary = fmt.Sprintf("Run %s completed successfully", rp.RunID)
+		}
+	case "run_canceled":
+		if cancelReason == "approval_rejected" {
+			outcome = "rejected"
+			summary = fmt.Sprintf("Run %s rejected at approval gate", rp.RunID)
+		} else {
+			outcome = "failed"
+			if cancelReason != "" {
+				summary = fmt.Sprintf("Run %s canceled: %s", rp.RunID, cancelReason)
+			}
+		}
+	case "run_failed":
+		outcome = "failed"
+		if cancelReason != "" {
+			summary = fmt.Sprintf("Run %s failed: %s", rp.RunID, cancelReason)
+		}
+	}
+	_, _ = l.Record(rcseam.Receipt{
+		HandoffID:  handoffID,
+		DeliveryID: deliveryID,
+		Responder: rcseam.Responder{
+			BayID: bayID,
+			RunID: rp.RunID,
+		},
+		Outcome: outcome,
+		Summary: summary,
+		PRURL:   prURL,
+	})
 }
 
 func (l *ledger) Record(r rcseam.Receipt) (rcseam.Receipt, error) {
@@ -102,6 +174,14 @@ func (l *ledger) Record(r rcseam.Receipt) (rcseam.Receipt, error) {
 		return rcseam.Receipt{}, fmt.Errorf("receipt schema invalid: %s", strings.Join(msgs, "; "))
 	}
 
+	// P0.7: Deduplicate by (handoff_id, delivery_id) or (handoff_id, responder_bay_id, responder_run_id) so auto + manual receipts never double-count in Rollup.
+	if r.DeliveryID != "" && r.DeliveryID != "del_local" {
+		_, _ = db.Exec(`DELETE FROM handoff_receipts WHERE handoff_id = ? AND delivery_id = ?`, r.HandoffID, r.DeliveryID)
+	}
+	if r.Responder.RunID != "" && r.Responder.BayID != "" {
+		_, _ = db.Exec(`DELETE FROM handoff_receipts WHERE handoff_id = ? AND responder_bay_id = ? AND responder_run_id = ?`,
+			r.HandoffID, r.Responder.BayID, r.Responder.RunID)
+	}
 	_, err = db.Exec(`INSERT OR REPLACE INTO handoff_receipts
 		(receipt_id, handoff_id, delivery_id, responder_factory_id, responder_bay_id, responder_run_id, outcome, receipt_json, completed_at)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,

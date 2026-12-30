@@ -34,6 +34,7 @@ type StageHookPayload struct {
 	Manifest    *mseam.Manifest
 	Workdir     string
 	Attempt     int
+	Simulate    bool
 	Skipped     bool
 	SkipReason  string
 	Cancel      bool

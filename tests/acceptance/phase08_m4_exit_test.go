@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -133,20 +134,50 @@ max_assembly_lines_per_bay = 4
 		t.Fatal("AC-8.7 non-loopback bind without TLS 1.3 must be refused")
 	}
 
-	// --- AC-8.2: Showcase manifests validate & register cleanly ---
+	// --- AC-8.2: Showcase manifests validate & register cleanly from real Git repos ---
 	repoRoot, _ := filepath.Abs("../..")
 	payPath := filepath.Join(repoRoot, "examples", "payments-api", "faktri.yml")
 	webPath := filepath.Join(repoRoot, "examples", "web-app", "faktri.yml")
+	initBayRepo := func(srcManifest string) string {
+		t.Helper()
+		raw, err := os.ReadFile(srcManifest)
+		if err != nil {
+			t.Fatalf("read %s: %v", srcManifest, err)
+		}
+		dir := t.TempDir()
+		runGit := func(args ...string) {
+			t.Helper()
+			c := exec.Command("git", args...)
+			c.Dir = dir
+			c.Env = append(os.Environ(), "GIT_AUTHOR_NAME=CI", "GIT_AUTHOR_EMAIL=ci@example.com", "GIT_COMMITTER_NAME=CI", "GIT_COMMITTER_EMAIL=ci@example.com")
+			if out, err := c.CombinedOutput(); err != nil {
+				t.Fatalf("git %v: %v\n%s", args, err, out)
+			}
+		}
+		runGit("init", "-b", "main")
+		dst := filepath.Join(dir, "faktri.yml")
+		if err := os.WriteFile(dst, raw, 0o644); err != nil {
+			t.Fatalf("write %s: %v", dst, err)
+		}
+		runGit("add", "faktri.yml")
+		runGit("commit", "-m", "init bay")
+		return dst
+	}
 	for _, p := range []string{payPath, webPath} {
-		lm, err := ldr.LoadFile(p)
+		lmOrig, err := ldr.LoadFile(p)
 		if err != nil {
 			t.Fatalf("AC-8.2 LoadFile %s: %v", p, err)
 		}
-		diags := val.Validate(lm, mseam.ValidateOptions{Tier: "all"})
+		diags := val.Validate(lmOrig, mseam.ValidateOptions{Tier: "all"})
 		for _, d := range diags {
 			if d.Severity == "error" {
 				t.Fatalf("AC-8.2 Validate %s failed: %+v", p, d)
 			}
+		}
+		gitManifest := initBayRepo(p)
+		lm, err := ldr.LoadFile(gitManifest)
+		if err != nil {
+			t.Fatalf("AC-8.2 LoadFile git repo %s: %v", gitManifest, err)
 		}
 		if _, _, err := pol.RegisterBay(admin.ID, lm); err != nil {
 			t.Fatalf("AC-8.2 RegisterBay %s: %v", p, err)

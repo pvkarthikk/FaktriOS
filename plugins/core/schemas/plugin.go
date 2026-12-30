@@ -93,6 +93,51 @@ func (r *registry) ValidateNamed(name string, doc any) []schemaseam.Finding {
 	return nil
 }
 
+func (r *registry) ValidateSchema(schemaDoc map[string]any, doc any) []schemaseam.Finding {
+	if len(schemaDoc) == 0 {
+		return nil
+	}
+	// S15: Block remote or file:// $refs before compiling arbitrary inline schemas.
+	if refs := r.CheckOfflineRefs("$", schemaDoc); len(refs) > 0 {
+		return refs
+	}
+	norm := func(v any) (any, error) {
+		raw, err := json.Marshal(v)
+		if err != nil {
+			return nil, err
+		}
+		dec := json.NewDecoder(bytes.NewReader(raw))
+		dec.UseNumber()
+		var out any
+		if err := dec.Decode(&out); err != nil {
+			return nil, err
+		}
+		return out, nil
+	}
+	sNorm, err := norm(schemaDoc)
+	if err != nil {
+		return []schemaseam.Finding{{Rule: "schema", Path: "$", Message: err.Error()}}
+	}
+	dNorm, err := norm(doc)
+	if err != nil {
+		return []schemaseam.Finding{{Rule: "schema", Path: "$", Message: err.Error()}}
+	}
+	const inlineID = "https://faktrios.dev/schemas/inline.schema.json"
+	c := jsonschema.NewCompiler()
+	c.UseLoader(offlineLoader{})
+	if err := c.AddResource(inlineID, sNorm); err != nil {
+		return []schemaseam.Finding{{Rule: "schema", Path: "$", Message: err.Error()}}
+	}
+	s, err := c.Compile(inlineID)
+	if err != nil {
+		return []schemaseam.Finding{{Rule: "schema", Path: "$", Message: err.Error()}}
+	}
+	if err := s.Validate(dNorm); err != nil {
+		return formatSchemaError(err)
+	}
+	return nil
+}
+
 func (r *registry) compiled() (*jsonschema.Schema, error) {
 	r.once.Do(func() {
 		raw, err := embedded.FS.ReadFile(embedded.FaktriV1File)

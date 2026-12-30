@@ -23,12 +23,13 @@ type RestoreOptions struct {
 
 // RestoreResult reports role/baseline diffs and the bumped post-restore epoch (R16).
 type RestoreResult struct {
-	Applied       bool     `json:"applied"`
-	DryRun        bool     `json:"dry_run"`
-	PreviousEpoch int      `json:"previous_epoch"`
-	NewEpoch      int      `json:"new_epoch"`
-	RoleDiffs     []string `json:"role_diffs"`
-	BaselineDiffs []string `json:"baseline_diffs"`
+	Applied            bool     `json:"applied"`
+	DryRun             bool     `json:"dry_run"`
+	PreviousEpoch      int      `json:"previous_epoch"`
+	NewEpoch           int      `json:"new_epoch"`
+	RollbackBackupPath string   `json:"rollback_backup_path,omitempty"`
+	RoleDiffs          []string `json:"role_diffs"`
+	BaselineDiffs      []string `json:"baseline_diffs"`
 }
 
 // PurgeResult summarizes a secure_delete + VACUUM purge operation (S12).

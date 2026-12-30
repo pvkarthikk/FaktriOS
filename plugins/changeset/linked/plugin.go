@@ -1,11 +1,15 @@
-// Package changesetlinked implements changeset.coordinator for linked cross-bay PRs (G6).
+// Package changesetlinked implements changeset.coordinator for real Git-backed linked cross-bay PRs (G6, P0.12).
 package changesetlinked
 
 import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"time"
@@ -14,12 +18,14 @@ import (
 	"github.com/pvkarthikk/FaktriOS/internal/exitcode"
 	appseam "github.com/pvkarthikk/FaktriOS/internal/seams/approval"
 	auditseam "github.com/pvkarthikk/FaktriOS/internal/seams/audit"
+	authseam "github.com/pvkarthikk/FaktriOS/internal/seams/auth"
 	csseam "github.com/pvkarthikk/FaktriOS/internal/seams/changeset"
 	graphseam "github.com/pvkarthikk/FaktriOS/internal/seams/graph"
 	hoseam "github.com/pvkarthikk/FaktriOS/internal/seams/handoff"
 	mseam "github.com/pvkarthikk/FaktriOS/internal/seams/manifest"
 	policyseam "github.com/pvkarthikk/FaktriOS/internal/seams/policy"
 	storeseam "github.com/pvkarthikk/FaktriOS/internal/seams/store"
+	wtseam "github.com/pvkarthikk/FaktriOS/internal/seams/worktree"
 )
 
 // Plugin provides changeset.coordinator (G6).
@@ -36,6 +42,8 @@ func (plugin) Inject() []cordis.Dependency {
 		cordis.Require(policyseam.ServiceKey),
 		cordis.Require(mseam.LoaderKey),
 		cordis.Require(auditseam.ServiceKey),
+		cordis.Require(wtseam.ServiceKey),
+		cordis.Optional(authseam.ServiceKey),
 		cordis.Optional(hoseam.ServiceKey),
 	}
 }
@@ -47,34 +55,68 @@ func (plugin) Apply(ctx *cordis.Context, _ any) error {
 	pol, _ := cordis.MustUse[policyseam.Service](ctx, policyseam.ServiceKey)
 	ldr, _ := cordis.MustUse[mseam.Loader](ctx, mseam.LoaderKey)
 	aud, _ := cordis.MustUse[auditseam.Service](ctx, auditseam.ServiceKey)
-	hb, _ := cordis.Use[hoseam.Bus](ctx, hoseam.ServiceKey)
-
+	wt, _ := cordis.MustUse[wtseam.Pool](ctx, wtseam.ServiceKey)
 	_, err := ctx.Provide(csseam.ServiceKey, &service{
-		store:   st,
-		graph:   gr,
-		approv:  ap,
-		policy:  pol,
-		loader:  ldr,
-		audit:   aud,
-		handoff: hb,
+		ctx:    ctx,
+		store:  st,
+		graph:  gr,
+		approv: ap,
+		policy: pol,
+		loader: ldr,
+		audit:  aud,
+		wt:     wt,
 	})
 	return err
 }
 
 type service struct {
+	ctx     *cordis.Context
 	store   storeseam.Store
 	graph   graphseam.Service
 	approv  appseam.Service
 	policy  policyseam.Service
 	loader  mseam.Loader
 	audit   auditseam.Service
+	wt      wtseam.Pool
+	auth    authseam.Service
 	handoff hoseam.Bus
+}
+
+func (s *service) authSvc() authseam.Service {
+	if s.auth != nil {
+		return s.auth
+	}
+	if s.ctx != nil {
+		if au, ok := cordis.Use[authseam.Service](s.ctx, authseam.ServiceKey); ok {
+			return au
+		}
+	}
+	return nil
+}
+
+func (s *service) handoffBus() hoseam.Bus {
+	if s.handoff != nil {
+		return s.handoff
+	}
+	if s.ctx != nil {
+		if hb, ok := cordis.Use[hoseam.Bus](s.ctx, hoseam.ServiceKey); ok {
+			return hb
+		}
+	}
+	return nil
 }
 
 func newID(prefix string) string {
 	b := make([]byte, 6)
 	_, _ = rand.Read(b)
 	return prefix + "_" + hex.EncodeToString(b)
+}
+
+func trustedBranchFor(br policyseam.BayRecord) string {
+	if strings.TrimSpace(br.TrustedBranch) != "" {
+		return strings.TrimSpace(br.TrustedBranch)
+	}
+	return "main"
 }
 
 func (s *service) Create(req csseam.CreateRequest) (csseam.ChangeSet, error) {
@@ -88,7 +130,7 @@ func (s *service) Create(req csseam.CreateRequest) (csseam.ChangeSet, error) {
 		req.CreatedBy = "usr_operator"
 	}
 
-	// Verify all requested bays exist and build their dependency graph for topological merge order.
+	// Verify all requested bays exist and have real Git repositories before creating branches.
 	want := map[string]bool{}
 	for _, b := range req.Bays {
 		want[b] = true
@@ -111,8 +153,15 @@ func (s *service) Create(req csseam.CreateRequest) (csseam.ChangeSet, error) {
 		}
 	}
 	for _, b := range req.Bays {
-		if _, ok := found[b]; !ok {
+		br, ok := found[b]
+		if !ok {
 			return csseam.ChangeSet{}, fmt.Errorf("bay %q is not registered", b)
+		}
+		if strings.TrimSpace(br.RepoPath) == "" {
+			return csseam.ChangeSet{}, fmt.Errorf("G6/P0.12: bay %q has no repo_path configured", b)
+		}
+		if _, err := s.wt.HeadCommit(br.RepoPath, trustedBranchFor(br)); err != nil {
+			return csseam.ChangeSet{}, fmt.Errorf("G6/P0.12: bay %q repo %q is not a valid git repository on %q: %w", b, br.RepoPath, trustedBranchFor(br), err)
 		}
 	}
 
@@ -133,7 +182,6 @@ func (s *service) Create(req csseam.CreateRequest) (csseam.ChangeSet, error) {
 	for _, id := range ordered {
 		seen[id] = true
 	}
-	// Append any remaining requested bays deterministically.
 	var rest []string
 	for _, id := range req.Bays {
 		if !seen[id] {
@@ -148,17 +196,54 @@ func (s *service) Create(req csseam.CreateRequest) (csseam.ChangeSet, error) {
 	members := make([]csseam.Member, 0, len(ordered))
 	var digestBuf strings.Builder
 	digestBuf.WriteString(csID + "|" + req.Title)
+
+	// P0.12: Create a real Git branch + commit in every member bay repository via worktree.pool.
 	for i, bayID := range ordered {
+		br := found[bayID]
+		tb := trustedBranchFor(br)
 		branch := fmt.Sprintf("faktri/%s/%s", csID, bayID)
-		prURL := fmt.Sprintf("https://git.local/%s/pull/%d", bayID, i+1)
+		wt, err := s.wt.Acquire(bayID, br.RepoPath, csID, fmt.Sprintf("cs-%d", i+1), tb, branch)
+		if err != nil {
+			return csseam.ChangeSet{}, fmt.Errorf("G6/P0.12: acquire worktree for %s: %w", bayID, err)
+		}
+		metaDir := filepath.Join(wt.Path, ".faktri-changesets")
+		if err := os.MkdirAll(metaDir, 0o755); err != nil {
+			_ = s.wt.Release(wt)
+			return csseam.ChangeSet{}, err
+		}
+		metaBytes, _ := json.MarshalIndent(map[string]any{
+			"changeset_id": csID,
+			"title":        req.Title,
+			"bay_id":       bayID,
+			"order_index":  i,
+			"inputs":       req.Inputs,
+			"created_at":   now,
+		}, "", "  ")
+		if err := os.WriteFile(filepath.Join(metaDir, csID+".json"), metaBytes, 0o644); err != nil {
+			_ = s.wt.Release(wt)
+			return csseam.ChangeSet{}, err
+		}
+		commitSHA, err := s.wt.CommitWithTrailers(wt, fmt.Sprintf("changeset %s: %s", csID, req.Title), map[string]string{
+			"Faktri-ChangeSet": csID,
+			"Faktri-Bay":       bayID,
+		})
+		baseCommit := wt.BaseCommit
+		_ = s.wt.Release(wt)
+		if err != nil {
+			return csseam.ChangeSet{}, fmt.Errorf("G6/P0.12: commit changeset branch for %s: %w", bayID, err)
+		}
+		if commitSHA == "" || commitSHA == baseCommit {
+			return csseam.ChangeSet{}, fmt.Errorf("G6/P0.12: expected new git commit on changeset branch for %s (HEAD unchanged at %s)", bayID, baseCommit)
+		}
+		branchRef := fmt.Sprintf("local-branch://%s/%s@%s", bayID, branch, commitSHA)
 		members = append(members, csseam.Member{
 			BayID:      bayID,
 			BranchName: branch,
-			PRURL:      prURL,
+			PRURL:      branchRef,
 			OrderIndex: i,
 			Status:     "pr_opened",
 		})
-		digestBuf.WriteString("|" + bayID + ":" + branch)
+		digestBuf.WriteString("|" + bayID + ":" + branch + "@" + commitSHA)
 	}
 	sum := sha256.Sum256([]byte(digestBuf.String()))
 	boundDigest := "sha256:" + hex.EncodeToString(sum[:])
@@ -241,7 +326,19 @@ func (s *service) ApproveBundle(changesetID, boundDigest, actorID, note string) 
 	return *out, nil
 }
 
+func resetRepoToCommit(repoPath, branch, commitSHA string) {
+	co := exec.Command("git", "checkout", branch)
+	co.Dir = repoPath
+	_, _ = co.CombinedOutput()
+	rs := exec.Command("git", "reset", "--hard", commitSHA)
+	rs.Dir = repoPath
+	_, _ = rs.CombinedOutput()
+}
+
 func (s *service) MergeInOrder(changesetID, actorID string, simulateFailBay ...string) (csseam.ChangeSet, error) {
+	if au := s.authSvc(); au != nil && (actorID == "" || au.IsServiceID(actorID)) {
+		return csseam.ChangeSet{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("R10/G6: changeset merge requires a mapped human principal, not %q", actorID))
+	}
 	cs, err := s.Status(changesetID)
 	if err != nil {
 		return csseam.ChangeSet{}, err
@@ -249,6 +346,14 @@ func (s *service) MergeInOrder(changesetID, actorID string, simulateFailBay ...s
 	if cs.Status != "approved" {
 		return csseam.ChangeSet{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("G6: changeset %s requires bundle approval before merge (current status: %s)", changesetID, cs.Status))
 	}
+	if err := s.approv.VerifyBound(cs.ApprovalID, cs.BoundDigest); err != nil {
+		return csseam.ChangeSet{}, exitcode.Wrap(exitcode.Auth, fmt.Errorf("G6: changeset approval verification failed: %w", err))
+	}
+	hb := s.handoffBus()
+	if hb == nil {
+		return csseam.ChangeSet{}, fmt.Errorf("G6/P0.12: handoff.bus service unavailable; refusing to fabricate releases")
+	}
+
 	failBay := ""
 	if len(simulateFailBay) > 0 {
 		failBay = simulateFailBay[0]
@@ -259,55 +364,87 @@ func (s *service) MergeInOrder(changesetID, actorID string, simulateFailBay ...s
 	}
 	now := time.Now().UTC().Format(time.RFC3339)
 
-	// Stage 1: verify/merge strictly in dependency order (order_index ASC).
-	// Do NOT emit any release handoff until every member succeeds (atomic G6 guarantee).
+	// Load bay records and snapshot every member repo's pre-merge HEAD commit for atomic rollback.
+	bays := make(map[string]policyseam.BayRecord, len(cs.Members))
+	origHeads := make(map[string]string, len(cs.Members))
+	for _, m := range cs.Members {
+		br, err := s.policy.GetBay(m.BayID)
+		if err != nil || br == nil {
+			return csseam.ChangeSet{}, fmt.Errorf("G6: bay %q not found", m.BayID)
+		}
+		tb := trustedBranchFor(*br)
+		head, err := s.wt.HeadCommit(br.RepoPath, tb)
+		if err != nil {
+			return csseam.ChangeSet{}, fmt.Errorf("G6/P0.12: read HEAD for %s (%s): %w", m.BayID, tb, err)
+		}
+		bays[m.BayID] = *br
+		origHeads[m.BayID] = head
+	}
+
+	abortAndRollback := func(failedIdx int, failedBay, cause string) (csseam.ChangeSet, error) {
+		for j := 0; j < failedIdx; j++ {
+			prev := cs.Members[j]
+			br := bays[prev.BayID]
+			resetRepoToCommit(br.RepoPath, trustedBranchFor(br), origHeads[prev.BayID])
+		}
+		for j := range cs.Members {
+			st := "aborted"
+			if j == failedIdx {
+				st = "failed"
+			}
+			cs.Members[j].Status = st
+			_, _ = db.Exec(`UPDATE changeset_members SET status = ? WHERE changeset_id = ? AND bay_id = ?`, st, changesetID, cs.Members[j].BayID)
+		}
+		reason := fmt.Sprintf("merge failed on bay %s (%s); rolled back and aborted atomically with 0 releases emitted", failedBay, cause)
+		_, _ = db.Exec(`UPDATE changesets SET status = 'aborted', releases_emitted = 0, abort_reason = ?, updated_at = ? WHERE id = ?`,
+			reason, now, changesetID)
+		_, _ = s.audit.Append(actorID, "operator", "changeset_aborted", changesetID, map[string]any{
+			"failed_bay":       failedBay,
+			"releases_emitted": 0,
+			"cause":            cause,
+		})
+		out, _ := s.Status(changesetID)
+		if out != nil {
+			return *out, fmt.Errorf("G6: %s", reason)
+		}
+		return csseam.ChangeSet{}, fmt.Errorf("G6: %s", reason)
+	}
+
+	// Stage 1: Real Git merge strictly in dependency order (order_index ASC).
+	// Do NOT emit any release handoff until every member merges cleanly (atomic G6 guarantee).
+	mergeCommits := make(map[string]string, len(cs.Members))
 	for i := range cs.Members {
 		m := &cs.Members[i]
 		if failBay != "" && m.BayID == failBay {
-			// Partial failure: abort entire change set, emit ZERO releases!
-			m.Status = "failed"
-			_, _ = db.Exec(`UPDATE changeset_members SET status = 'failed' WHERE changeset_id = ? AND bay_id = ?`, changesetID, m.BayID)
-			for j := range cs.Members {
-				if j != i {
-					cs.Members[j].Status = "aborted"
-					_, _ = db.Exec(`UPDATE changeset_members SET status = 'aborted' WHERE changeset_id = ? AND bay_id = ?`, changesetID, cs.Members[j].BayID)
-				}
-			}
-			reason := fmt.Sprintf("merge failed on bay %s; aborted atomically with 0 releases emitted", m.BayID)
-			_, _ = db.Exec(`UPDATE changesets SET status = 'aborted', releases_emitted = 0, abort_reason = ?, updated_at = ? WHERE id = ?`,
-				reason, now, changesetID)
-			_, _ = s.audit.Append(actorID, "operator", "changeset_aborted", changesetID, map[string]any{
-				"failed_bay":       m.BayID,
-				"releases_emitted": 0,
-			})
-			out, _ := s.Status(changesetID)
-			if out != nil {
-				return *out, fmt.Errorf("G6: %s", reason)
-			}
-			return csseam.ChangeSet{}, fmt.Errorf("G6: %s", reason)
+			return abortAndRollback(i, m.BayID, "simulated merge failure")
 		}
+		br := bays[m.BayID]
+		mergeSHA, err := s.wt.MergeBranch(br.RepoPath, m.BranchName, trustedBranchFor(br), "squash")
+		if err != nil {
+			return abortAndRollback(i, m.BayID, err.Error())
+		}
+		mergeCommits[m.BayID] = mergeSHA
 		m.Status = "merged"
 		_, _ = db.Exec(`UPDATE changeset_members SET status = 'merged' WHERE changeset_id = ? AND bay_id = ?`, changesetID, m.BayID)
 	}
 
-	// Stage 2: all members merged in order -> emit linked releases.
+	// Stage 2: All member Git merges succeeded -> emit real release handoffs.
 	emitted := 0
 	for _, m := range cs.Members {
-		if s.handoff != nil {
-			if _, _, err := s.handoff.Emit(hoseam.EmitRequest{
-				BayID: m.BayID,
-				Event: "release",
-				Payload: map[string]any{
-					"changeset_id": changesetID,
-					"branch":       m.BranchName,
-					"order_index":  m.OrderIndex,
-				},
-			}); err == nil {
-				emitted++
-			}
-		} else {
-			emitted++
+		if _, _, err := hb.Emit(hoseam.EmitRequest{
+			BayID: m.BayID,
+			RunID: fmt.Sprintf("%s_%s", changesetID, m.BayID),
+			Event: "release",
+			Payload: map[string]any{
+				"changeset_id": changesetID,
+				"branch":       m.BranchName,
+				"order_index":  m.OrderIndex,
+				"git_commit":   mergeCommits[m.BayID],
+			},
+		}); err != nil {
+			return csseam.ChangeSet{}, fmt.Errorf("G6/P0.12: emit release handoff for %s after merge: %w", m.BayID, err)
 		}
+		emitted++
 	}
 	_, err = db.Exec(`UPDATE changesets SET status = 'merged', releases_emitted = ?, updated_at = ? WHERE id = ?`, emitted, now, changesetID)
 	if err != nil {
@@ -316,6 +453,7 @@ func (s *service) MergeInOrder(changesetID, actorID string, simulateFailBay ...s
 	_, _ = s.audit.Append(actorID, "operator", "changeset_merged", changesetID, map[string]any{
 		"members":          len(cs.Members),
 		"releases_emitted": emitted,
+		"merge_commits":    mergeCommits,
 	})
 	out, err := s.Status(changesetID)
 	if err != nil {

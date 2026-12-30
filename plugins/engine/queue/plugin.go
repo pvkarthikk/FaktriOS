@@ -116,6 +116,7 @@ type scheduler struct {
 	runner    *enginerunner.Runner
 	mu        sync.Mutex
 	worktrees map[string]*wtseam.Worktree
+	draining  map[string]bool
 }
 
 func newRunID() string {
@@ -238,7 +239,8 @@ func (s *scheduler) scheduleOrHold(run *engseam.Run, bay *policyseam.BayRecord, 
 		return *run, err
 	}
 	usedLines := map[string]bool{}
-	var openPRRun *engseam.Run
+	var blockingPRRun *engseam.Run
+	var blockingActiveRun *engseam.Run
 	for i := range active {
 		if active[i].ID == run.ID {
 			continue
@@ -246,31 +248,43 @@ func (s *scheduler) scheduleOrHold(run *engseam.Run, bay *policyseam.BayRecord, 
 		if active[i].LineID != "" {
 			usedLines[active[i].LineID] = true
 		}
-		if active[i].Status == "awaiting_pr_merge" || active[i].Status == "awaiting_approval" || active[i].Status == "running" {
-			openPRRun = &active[i]
+		if active[i].Status == "awaiting_pr_merge" && active[i].BranchName != "" {
+			blockingPRRun = &active[i]
+		} else if active[i].Status == "running" || active[i].Status == "awaiting_approval" || active[i].Status == "awaiting_pr_merge" {
+			blockingActiveRun = &active[i]
 		}
 	}
 
-	// Default serial queue mode (F21, Q1).
+	// Default serial queue mode (F21, Q1, P0.8).
 	if run.Mode != "parallel" {
-		if openPRRun != nil {
-			if run.QueueGate == "stack" && openPRRun.BranchName != "" {
-				maxStack := 2
-				if m.Bay.AssemblyLines != nil && m.Bay.AssemblyLines.MaxStackDepth > 0 {
-					maxStack = m.Bay.AssemblyLines.MaxStackDepth
-				}
-				if openPRRun.StackDepth+1 <= maxStack && len(usedLines) < maxLines {
-					lineID := nextFreeLine(usedLines, maxLines)
-					run.StackParentRunID = openPRRun.ID
-					run.StackDepth = openPRRun.StackDepth + 1
-					if err := s.startRunNow(run, bay, m, lineID, openPRRun.BranchName, false, false, autoApprove); err != nil {
-						return *run, err
-					}
-					return *run, nil
-				}
+		stackTarget := blockingPRRun
+		if stackTarget == nil && blockingActiveRun != nil && blockingActiveRun.BranchName != "" {
+			stackTarget = blockingActiveRun
+		}
+		if run.QueueGate == "stack" && stackTarget != nil {
+			maxStack := 2
+			if m.Bay.AssemblyLines != nil && m.Bay.AssemblyLines.MaxStackDepth > 0 {
+				maxStack = m.Bay.AssemblyLines.MaxStackDepth
 			}
-			// Q1 wait-merge: hold queued task explicitly referencing the blocking run.
-			run.Status = "awaiting_merge:" + openPRRun.ID
+			if stackTarget.StackDepth+1 <= maxStack && len(usedLines) < maxLines {
+				lineID := nextFreeLine(usedLines, maxLines)
+				run.StackParentRunID = stackTarget.ID
+				run.StackDepth = stackTarget.StackDepth + 1
+				if err := s.startRunNow(run, bay, m, lineID, stackTarget.BranchName, false, false, autoApprove); err != nil {
+					return *run, err
+				}
+				return *run, nil
+			}
+		}
+		if blockingPRRun != nil {
+			// Q1 wait-merge: hold queued task explicitly referencing the open PR run.
+			run.Status = "awaiting_merge:" + blockingPRRun.ID
+			_ = s.updateRun(run)
+			return *run, nil
+		}
+		if blockingActiveRun != nil {
+			// P0.8: Active run has NO open PR — stay queued instead of deadlocking on awaiting_merge!
+			run.Status = "queued"
 			_ = s.updateRun(run)
 			return *run, nil
 		}
@@ -385,8 +399,32 @@ func (s *scheduler) startRunNow(run *engseam.Run, bay *policyseam.BayRecord, m *
 	// Release worktree on terminal state (keep open while awaiting_approval or awaiting_pr_merge).
 	if run.Status == "completed" || run.Status == "failed" || run.Status == "canceled" {
 		s.releaseWorktree(run.ID, wt)
+		s.releaseBlockedAndDrain(run.BayID, run.ID)
 	}
 	return execErr
+}
+
+func (s *scheduler) releaseBlockedAndDrain(bayID, terminalRunID string) {
+	if db, err := s.store.DB(); err == nil && terminalRunID != "" {
+		_, _ = db.Exec(`UPDATE runs SET status = 'queued' WHERE bay_id = ? AND status = ?`, bayID, "awaiting_merge:"+terminalRunID)
+	}
+	s.mu.Lock()
+	if s.draining == nil {
+		s.draining = map[string]bool{}
+	}
+	if s.draining[bayID] {
+		s.mu.Unlock()
+		return
+	}
+	s.draining[bayID] = true
+	s.mu.Unlock()
+
+	defer func() {
+		s.mu.Lock()
+		delete(s.draining, bayID)
+		s.mu.Unlock()
+	}()
+	_, _ = s.ProcessQueue(bayID)
 }
 
 func (s *scheduler) releaseWorktree(runID string, wt *wtseam.Worktree) {
@@ -461,6 +499,33 @@ func (s *scheduler) ResumeAfterApproval(runID string) (engseam.Run, error) {
 			return *run, err
 		}
 	}
+	// P0.9: Mark paused human-gate stage(s) as passed before re-entering runner so approval never loops.
+	if db, err := s.store.DB(); err == nil {
+		for _, stg := range run.Stages {
+			if stg.Status != "paused" {
+				continue
+			}
+			isGate := stg.Role == "gate"
+			if !isGate {
+				for _, ms := range m.Flow {
+					if ms.ID == stg.StageID {
+						if hcfg, ok := m.Harnesses[ms.Harness]; ok && hcfg.Type == "human-gate" {
+							isGate = true
+						} else if ms.Harness == "human-gate" {
+							isGate = true
+						}
+						break
+					}
+				}
+			}
+			if isGate {
+				_, _ = db.Exec(`UPDATE run_stages SET status = 'passed' WHERE id = ?`, stg.ID)
+			}
+		}
+		if refreshed, err := s.RunDetail(runID); err == nil && refreshed != nil {
+			run = refreshed
+		}
+	}
 	wt, err := s.getOrReopenWorktree(run, bay)
 	if err != nil {
 		return *run, err
@@ -477,7 +542,7 @@ func (s *scheduler) ResumeAfterApproval(runID string) (engseam.Run, error) {
 	_ = s.updateRun(run)
 	if run.Status == "completed" || run.Status == "failed" || run.Status == "canceled" {
 		s.releaseWorktree(run.ID, wt)
-		_, _ = s.ProcessQueue(run.BayID)
+		s.releaseBlockedAndDrain(run.BayID, run.ID)
 	}
 	return *run, execErr
 }
@@ -540,10 +605,7 @@ func (s *scheduler) MarkPRMerged(runID, reviewerID string) (engseam.Run, error) 
 	s.releaseWorktree(run.ID, wt)
 
 	// Release any awaiting_merge:<runID> tasks in the bay queue (Q1)!
-	if db, err := s.store.DB(); err == nil {
-		_, _ = db.Exec(`UPDATE runs SET status = 'queued' WHERE bay_id = ? AND status = ?`, run.BayID, "awaiting_merge:"+run.ID)
-	}
-	_, _ = s.ProcessQueue(run.BayID)
+	s.releaseBlockedAndDrain(run.BayID, run.ID)
 	return *run, execErr
 }
 
@@ -575,6 +637,8 @@ func (s *scheduler) Cancel(runID, reason string) error {
 	if err != nil {
 		return err
 	}
+	var bayID string
+	_ = db.QueryRow(`SELECT bay_id FROM runs WHERE id = ?`, runID).Scan(&bayID)
 	now := time.Now().UTC().Format(time.RFC3339)
 	res, err := db.Exec(`UPDATE runs SET status = 'canceled', cancel_reason = ?, finished_at = ? WHERE id = ? AND status NOT IN ('completed', 'failed', 'canceled')`, reason, now, runID)
 	if err != nil {
@@ -584,6 +648,16 @@ func (s *scheduler) Cancel(runID, reason string) error {
 		return fmt.Errorf("run %q not found or already terminal", runID)
 	}
 	s.releaseWorktree(runID, nil)
+	s.ctx.Emit(engseam.EventRun, engseam.RunEventPayload{
+		RunID:  runID,
+		BayID:  bayID,
+		Kind:   "run_canceled",
+		Status: "canceled",
+		Detail: map[string]any{"reason": reason},
+	})
+	if bayID != "" {
+		s.releaseBlockedAndDrain(bayID, runID)
+	}
 	return nil
 }
 
